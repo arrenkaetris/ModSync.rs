@@ -1,13 +1,16 @@
 # Fetch: one transfer for components that share a URL and file
 
 Source: commit `4bf5c54` (PR arrenkaetris/ModSync.rs#2), its review follow-up commit
-`339b3d6`, and a second follow-up on HEAD `339b3d6` (section (b)). The receipt binds
-git HEAD, porcelain and source hashes. `4bf5c54` fixed the pre-existing defect
-recorded in the
+`339b3d6`, a second follow-up `3f0caf4` (merged at `45b3c64`), and a third follow-up on
+HEAD `45b3c64` (section (b)). The receipt binds git HEAD, porcelain and source hashes.
+`4bf5c54` fixed the pre-existing defect recorded in the
 [final S2a quality check](../fomod-s2a-review.md#final-quality-check-of-ae8d7e9-approved).
 An independent review of `4bf5c54` required changes, which `339b3d6` makes. A
 re-review of `339b3d6` found that its grouping was not transitive and that failure
-inheritance ignored which name a member asked for; the second follow-up fixes both.
+inheritance ignored which name a member asked for; `3f0caf4` fixes both. The review
+that approved `3f0caf4` recommended two follow-ups, which the third follow-up makes:
+an unnamed target adopts a file already present under the name its transfer reveals,
+and an unnamed target no longer inherits a named member's failure.
 
 ## (a) Defect at `728fa2f`
 
@@ -55,6 +58,19 @@ problems:
   name selects the file (the Nexus link is chosen by `target.filename`).
 - The probe's `same_manual_no_request` check was vacuous (below).
 
+The review that approved `3f0caf4` recommended two follow-ups:
+
+- **An unnamed target failed on a present file.** When the name its transfer revealed
+  was already present, the target failed with `Download destination already exists`
+  after the transfer and digest were complete, although a named target takes a present
+  file by name (`AlreadyPresent`). This held in a group (A `x.zip` U1, B unnamed U2, C
+  `x.zip` U2: B failed after A published), without a group (A `x.zip` U1 and B unnamed
+  U2 run one after the other), and on every rerun of an unnamed target, since an
+  unnamed target is never `AlreadyPresent`.
+- **An unnamed target inherited a named failure.** Rule 2 below let an unnamed target
+  take the failure of a member with the same sources that asked for a name, although
+  that failure can be specific to the name (the Nexus link is chosen by name).
+
 The current source works as follows:
 
 - **Types.** `src/acquisition.rs:103-130`. `ArchiveTarget` has
@@ -82,7 +98,7 @@ The current source works as follows:
   Since any two targets that may publish one file are in one group, two transfers
   never write one destination at the same time. Results are sorted by
   `targetIndex`, so `report.outcomes` is still one per target in plan order.
-- **Settling a group.** `src/download_orchestrator.rs:686-741`. After the owner,
+- **Settling a group.** `src/download_orchestrator.rs:686-744`. After the owner,
   `acquire_group` takes each linked target in plan order. It keeps a list of the
   members that ran their own sources, and applies the first rule that fits:
   1. **Published file.** An earlier member completed and published this target's
@@ -92,16 +108,21 @@ The current source works as follows:
      registry URL. The target takes that file with no request, subject to its own
      `ContentHashSHA256`.
   2. **Same sources.** An earlier member did not complete, and its source list
-     equals this target's (same URL and the same fallbacks). If this target knows
-     its name, that member must have asked for the same name, ignoring ASCII case: a
-     known name selects the file (Nexus picks the file by `target.filename`), so a
-     member that asked for another name made a different request. The target takes
-     that outcome with no request, because a repeat would ask the same sources for
-     the same file again. `339b3d6` accepted any known name here (`names_404`).
+     equals this target's (same URL and the same fallbacks). That member must have
+     asked for the same name, ignoring ASCII case, or, like this target, for no
+     name (`src/download_orchestrator.rs:719-731`): a known name selects the file
+     (Nexus picks the file by `target.filename`), so a member that asked for
+     another name, or for a name where this target asks for none, made a different
+     request that may have failed for that name alone. The target takes that
+     outcome with no request, because a repeat would ask the same sources for the
+     same file again. `339b3d6` accepted any known name here, and `3f0caf4` let an
+     unnamed target take a named member's failure (`names_404`).
   3. **Otherwise** the target runs its own `acquire_sources`, as an unlinked target
      would. That covers a different URL, or extra Peer/magnet sources, after an
-     owner that did not complete. The target is added to the list.
-- **Taking a result.** `src/download_orchestrator.rs:743-802`. `shared_outcome`
+     owner that did not complete, and an unnamed target after a named member that
+     failed. The target is added to the list. If its transfer reveals a name that an
+     earlier member published, it adopts that file (below).
+- **Taking a result.** `src/download_orchestrator.rs:746-805`. `shared_outcome`
   gives the target its own index, component GUID and registry URL, and sets
   `sharedWith` to the index of the member whose result it took. On success it takes
   the published file name; otherwise it keeps its planned name. The target's own
@@ -109,9 +130,43 @@ The current source works as follows:
   mismatch makes it `failed`. The target gets exactly one event, with its final
   phase (`completed`, `manualRequired`, `cancelled` or `sourceFailed`). The event
   comes from the owner's worker, after the events of the members before it.
+- **Adopting a present file.** When the name an unnamed target's transfer reveals is
+  already present, `fetch_inner` (`src/download.rs:501-510`) no longer fails with
+  text. It returns the typed `DestinationExists { path, sha256 }`
+  (`src/download.rs:110-144`), where `sha256` is the digest of the completed transfer.
+  The temp file is removed on return and nothing is published. `step_from_error`
+  (`src/download_orchestrator.rs:1049-1051`) turns that error into
+  `Step::Present`, and `acquire_sources` (`:941-947`) hands it to `adopt_present`
+  (`:1061-1109`), which applies the rule a named target follows via
+  `AlreadyPresent`: the target's own `ContentHashSHA256` must match the present file,
+  and the present file must pass `archive::verify`. With no authored hash, the present
+  file's SHA-256 must equal the downloaded digest; otherwise nothing says which bytes
+  the component wants, and the target fails with `The present file ... differs from
+  the downloaded bytes, and this component has no ContentHashSHA256 to choose between
+  them; it was not replaced`. A hash mismatch fails with `SHA-256 mismatch: the present
+  file ... does not match this component's ContentHashSHA256; it was not replaced`.
+  Either failure ends the target (`Step::Terminal`), since a later source would find
+  the same file. On success the target is `completed` with the present path and its
+  SHA-256, with no `sharedWith`, because it ran its own source. The present file is
+  never replaced or removed.
+- **The Peer paths do the same.** An unnamed Peer copy learns its name from the
+  torrent. In a race, `PeerStaging::publish` (`src/download_orchestrator.rs:1251-1292`)
+  now returns `DestinationExists` with the staged copy's digest when that name is
+  present, before or at its no-clobber move, instead of `Could not publish the peer
+  copy`; the staged copy is removed with the staging folder. The race
+  (`:1485-1506`, `:1575-1586`, `:1634-1637`) settles on the present file whether Origin
+  or the Peer publish finds it: it stops the other racer, marks the present path as the
+  winner so a loser's cleanup never removes it, and returns `Step::Present`.
+  `origin_denies_peer` (`:872-887`) keeps a waiting Peer from starting after Origin
+  found the name present. Outside a race, `PeerAcquire` (`src/peer_acquire.rs:166-175`)
+  returns `DestinationExists` with the authored digest, which every Peer copy must
+  have, before any transfer, where `p2p::fetch_authored` previously failed with
+  `Download destination already exists`. A Peer source always authors a hash, so
+  `adopt_present` then checks the present file against it. These Peer paths are
+  source-only: no Peer transfer can run here (section (e)).
 - **No explicit different-URL failure.** `4bf5c54`'s `DifferentUrl` failure in
   `acquire_sources` is removed by `339b3d6`.
-- **Other constructors.** `src/download_orchestrator.rs:455,1795`. `plan_url` and
+- **Other constructors.** `src/download_orchestrator.rs:455,1913`. `plan_url` and
   `nxm_target` set `None`.
 
 `record_with`, `collect_fomod_consumers`, `fomod_cli::dispatch` and `main.rs` are
@@ -175,15 +230,31 @@ records it. It deviates on purpose in these ways:
    `transitive_unnamed_first`, B (unnamed, U2) publishes `example.zip`, and A
    (`example.zip`, U1) takes it by name without requesting U1, as a rerun would
    (`AlreadyPresent`); its own hash still applies.
+7. **An unnamed component adopts a present file only when it can tell it is the right
+   one.** C# replaces the file (or, sequentially, finds it by name). Rust never
+   replaces it. After its transfer, an unnamed component takes the present file under
+   its own authored hash, or, with no hash, only if the present bytes equal the bytes
+   it downloaded (`transitive_named_first`, `ungrouped_sequential`, `unnamed_rerun`).
+   Otherwise it fails with a message that names the present file and says it was not
+   replaced (`transitive_named_first_mismatch`, `ungrouped_hash`). C# would keep the
+   last download's bytes instead. Before the third follow-up, it always failed with
+   `Download destination already exists`.
+8. **An unnamed component inherits only an unnamed member's failure.** It asked for no
+   name, so a failure of a member that asked for one can be specific to that name, and
+   the unnamed component makes its own request (`names_404`). Two unnamed components
+   with identical sources still share one outcome (`unnamed_404`).
 
 Out of scope: two unknown names from different URLs that turn out equal still
-collide at publish. So do a known name and an unknown name from different URLs that
-the transfer reveals to be the same, when no third component links them. Within a
-group, an unnamed member that must run its own URL after another URL published the
-same name fails deterministically with `Download destination already exists`, after
-its one request and never concurrently (`transitive_named_first`). A rerun gives the
-same result, since an unnamed target is never `AlreadyPresent`. The desktop download path (`ui.rs`,
-`download::fetch`) does not use this orchestrator and is unchanged.
+collide at publish when their transfers run concurrently. So do a known name and an
+unknown name from different URLs that the transfer reveals to be the same, when no
+third component links them and several workers run them at once. Only a name that is
+already present when the transfer ends is adopted; a publish that loses a concurrent
+no-clobber race still fails with the operating system's `File exists` error. An
+unnamed Nexus target whose name the API reveals before the transfer still fails
+before transferring when that name is present (the pre-transfer check in
+`fetch_inner` for a `Directory` name hint), because no digest exists yet to compare
+without a hash. The desktop download path (`ui.rs`, `download::fetch`) does not use
+this orchestrator and is unchanged.
 
 ## (d) Controlled production proof
 
@@ -231,8 +302,13 @@ checks the recorded rows.
 | `unknown_first`: the reverse order | Plan: B `sameUrl` 0. Exit 0, one request (the name A reveals is B's). Both `completed`, B `sharedWith` 0, both recorded, one file. |
 | `chain`: A (`example.zip`, missing URL X), B (`example.zip`, URL Y), C (no `Files`, URL Y) | Plan: B and C are `differentUrl` 0 (C joins through B). Exit 1. One request each for X and Y. Outcomes `failed`, `completed`, and `completed, sharedWith 1`. B and C are recorded under Y, and the file holds Y's bytes. |
 | `transitive_unnamed_first_w4`, `_w1`: B (no `Files`, U2 serving bytes P), A (`example.zip`, U1 serving other bytes Q), C (`example.zip`, U2), workers 4 and 1 | Plan: B unlinked, A `differentUrl` 0 (through C), C `sameUrl` 0. Exit 0. Requests: U1 0, U2 1. Outcomes `completed`, `completed, sharedWith 0`, `completed, sharedWith 0`, no errors, all with `example.zip` and P's SHA-256. A and C each have one `completed` event. All three recorded under their own URLs. The file holds P. A dry-run rerun plans no target and three `alreadyPresent` skips for `example.zip`, which is the rule A and C followed. |
-| `transitive_named_first_w4`, `_w1`: A (`example.zip`, U1 serving Q), B (no `Files`, U2 serving P), C (`example.zip`, U2), workers 4 and 1 | Plan: A unlinked, B and C `differentUrl` 0. Exit 1. One request each for U1 and U2, and U2's starts at least 0.4 s after U1's (serialized). Outcomes `completed`, `failed` (no `sharedWith`, error `Download destination already exists`), `completed, sharedWith 0`. A and C have `example.zip` and Q's SHA-256. Terminal events `completed`, `sourceFailed`, `completed`. A and C recorded. The file holds Q. A dry-run rerun plans only B (unnamed, unlinked) and `alreadyPresent` for A and C. |
-| `names_404`: A (`a.zip`), B (no `Files`), C (`c.zip`), one missing (404) URL | Plan: B and C `sameUrl` 0 (C through B). Exit 1. **Two** requests, the second at least 0.4 s after the first. Outcomes `failed`, `failed, sharedWith 0` (B asked for no name, so it inherits A's failure), and `failed` with no `sharedWith` (C's name differs from A's, so it made its own request). B has one `sourceFailed` event; C's events start with `resolving` and end with `sourceFailed`. Nothing recorded, no file. |
+| `transitive_named_first_w4`, `_w1`: A (`example.zip`, U1), B (no `Files`, U2), C (`example.zip`, U2), U1 and U2 serving the same bytes, workers 4 and 1 | Plan: A unlinked, B and C `differentUrl` 0. Exit 0. One request each for U1 and U2, and U2's starts at least 0.4 s after U1's (serialized). Outcomes `completed`, `completed` (no `sharedWith`: B ran U2 and adopted the present file), `completed, sharedWith 0`, no errors, all with `example.zip` and the same SHA-256. Terminal events all `completed`. All three recorded under their own URLs. The file holds A's bytes and nothing else is in the mods folder. Recording names B's file, so a dry-run rerun plans no target and three `alreadyPresent` skips. |
+| `transitive_named_first_mismatch_w4`, `_w1`: the same order, U1 serving Q and U2 serving other bytes P, no hash | Plan as above. Exit 1. One request each, serialized. Outcomes `completed`, `failed` (no `sharedWith`), `completed, sharedWith 0`. B's error says the present file differs from the downloaded bytes, that no `ContentHashSHA256` is authored, and that the file was not replaced. A and C have `example.zip` and Q's SHA-256. Terminal events `completed`, `sourceFailed`, `completed`. A and C recorded. The file holds Q and no temp file is left. A dry-run rerun plans only B (unnamed, unlinked) and `alreadyPresent` for A and C. |
+| `names_404`: A (`a.zip`), B (no `Files`), C (`c.zip`), D (`a.zip`), one missing (404) URL | Plan: B, C and D `sameUrl` 0. Exit 1. **Three** requests, each at least 0.4 s after the one before. Outcomes `failed`, `failed` (no `sharedWith`: B asked for no name, A for `a.zip`), `failed` (no `sharedWith`: C's name differs), and `failed, sharedWith 0` (D asked for A's name). B's and C's events start with `resolving` and end with `sourceFailed`; D has one `sourceFailed` event. Nothing recorded, no file. |
+| `unnamed_404`: A and B (both no `Files`), one missing (404) URL | Plan: B `sameUrl` 0. Exit 1, exactly one request. Outcomes `failed` and `failed, sharedWith 0`; B has one `sourceFailed` event. No file. |
+| `ungrouped_sequential`: A (`example.zip`, U1), B (no `Files`, U2 serving the same bytes, B authors their hash), `--workers 1` | Plan: neither linked. Exit 0. One request each, U2 at least 0.4 s after U1. Outcomes both `completed` with no `sharedWith` and no error, both `example.zip` with A's SHA-256. Terminal events `completed`. Both recorded under their own URLs. One file. |
+| `ungrouped_hash`: A (`example.zip`, U1 serving Q), B (no `Files`, U2 serving P, B authors P's hash), `--workers 1` | Exit 1. One request each. Outcomes `completed` and `failed` (no `sharedWith`), B's error `SHA-256 mismatch: the present file ...`, saying it was not replaced. Terminal events `completed`, `sourceFailed`. Only A recorded. The file holds Q. |
+| `unnamed_rerun`: one component, no `Files`, no hash | A first Fetch without `--record`: exit 0, one request, `completed`. A second Fetch with `--record`: exit 0, one request (the name is unknown until the transfer), `completed` with no error, `example.zip` and its SHA-256, terminal event `completed`. Recorded, and the saved `Files` becomes `{"example.zip": true}`. The file keeps its inode, mtime and size (not replaced), and it is the only file. A dry-run rerun plans no target and one `alreadyPresent` skip. |
 
 `same_manual` needs no network: the host class comes from the URL alone, and a
 manual host is never requested. The namespace has no route, so any attempt would
@@ -246,21 +322,51 @@ over Origin.
 
 ## (e) Results (cloud Linux)
 
-- **Post-fix.** `probe.py` passes **266/266 checks** in 42 production invocations,
+- **Post-fix.** `probe.py` passes **354/354 checks** in 56 production invocations,
   exit 0. The default-feature debug binary SHA-256 is
-  `4f003382fed63306d0780a48f40096c36b54fb9238b45c781d440d8a430ee1ce`
+  `912a31106263feec40e0ee3670caa28aa2182919cc196d18be8dadc2531778e8`
   (host-specific), built after the last source edit. The receipt records git HEAD
-  `339b3d6`, with `src/acquisition.rs`, `src/download_orchestrator.rs`, this probe,
-  this README, `COMPATIBILITY.md` and `docs/parity/PROGRESS.md` modified. The
-  sources are bound by hash. `339b3d6` itself passed the earlier 181-check version
-  of this probe (28 invocations, binary
-  `6f5bd1a0e58a1376e377782f8422b0a256f04a983e6e06bfc56c28fa2650eeec`).
-- **Pre-fix at `339b3d6`.** The same 266-check probe ran against a binary built with
+  `45b3c64`, with `src/download.rs`, `src/download_orchestrator.rs`,
+  `src/peer_acquire.rs`, this probe, this README, `COMPATIBILITY.md` and
+  `docs/parity/PROGRESS.md` modified. The sources are bound by hash.
+- **Pre-fix at `45b3c64`.** The same 354-check probe ran against a binary built with
+  `--no-default-features` from a `git archive` of `45b3c64` in its own target
+  directory under the scratchpad (SHA-256
+  `2448f2127e46bae9b25a7f81433726fae090bc6df2bfa11cc19e855031d5d50c`, output
+  `target/cloud-proof/fetch-shared-url-pre45b3c64`, `FETCH_SHARED_ALLOW_UNBOUND=1`).
+  It passes **316/354; 38 checks fail**, all in new or changed cases:
+  - `transitive_named_first_w4` and `_w1`: exit, outcomes, errors, same file,
+    terminal events, recorded, rerun targets and rerun present: 8 checks each. B
+    failed with `Download destination already exists` after its request, although
+    the present file held its bytes, so it was not recorded and a rerun planned it
+    again.
+  - `transitive_named_first_mismatch_w4` and `_w1`: the clear error: 1 check each.
+    B failed with the bare `Download destination already exists`; the outcomes and
+    the kept file already matched.
+  - `names_404`: requests (2, not 3), serialized, outcomes (B `sharedWith` 0) and
+    events: 4 checks. B inherited A's failure for `a.zip` although it asked for no
+    name.
+  - `ungrouped_sequential`: exit, outcomes, errors, same file, terminal events and
+    recorded: 6 checks. B failed on the file A published.
+  - `ungrouped_hash`: the hash error: 1 check.
+  - `unnamed_rerun`: exit, outcomes, errors, file outcome, terminal event, recorded,
+    saved `Files`, rerun targets and rerun present: 9 checks. Every rerun of an
+    unnamed target failed on its own earlier file.
+
+  `unnamed_404` and all older cases pass unchanged.
+- **The 266-check probe of `3f0caf4`.** Before the third follow-up, the probe had 266
+  checks in 42 invocations, and `3f0caf4`'s default-feature binary (SHA-256
+  `4f003382fed63306d0780a48f40096c36b54fb9238b45c781d440d8a430ee1ce`) passed all of
+  them. In that version, `transitive_named_first` served different bytes from U1 and
+  U2 and expected B to fail with `Download destination already exists`, and
+  `names_404` had three components and expected B to inherit A's failure; those
+  expectations are the defects the third follow-up fixes.
+- **Pre-fix at `339b3d6`.** The 266-check probe ran against a binary built with
   `--no-default-features` from a `git archive` of `339b3d6` in its own target
   directory under the scratchpad (SHA-256
   `7d08e0b023699eb9b7173554aa52cb3af2289d81c68c14ec882925eeb694feef`, output
   `target/cloud-proof/fetch-shared-url-pre339b3d6`, `FETCH_SHARED_ALLOW_UNBOUND=1`).
-  It passes **244/266; 22 checks fail**, all in the new cases:
+  It passes **244/266; 22 checks fail**, all in the cases `3f0caf4` added:
   - `transitive_unnamed_first_w4`: plan (A unlinked), exit, requests (U1 1, U2 1),
     outcomes, same file, follower events, errors and recorded: 8 checks. B and A
     raced, and A lost with `File exists (os error 17)`.
@@ -275,9 +381,9 @@ over Origin.
   - `names_404`: requests (1, not 2), serialized, outcomes (C `sharedWith` 0) and
     events: 4 checks. C inherited A's failure although it asked for `c.zip`.
 
-  All older cases pass unchanged.
 - **Earlier probe versions.** The two results below were measured with the
-  181-check probe of `339b3d6`, before the cases above existed.
+  181-check probe of `339b3d6`, before the transitive, `names_404` and later cases
+  existed.
 - **Pre-fix at `4bf5c54`.** The same probe ran against a binary built with
   `--no-default-features` from a `git archive` of `4bf5c54`, in its own target
   directory (SHA-256
@@ -316,7 +422,7 @@ over Origin.
   The first version of this proof (106 checks, before the follow-up) failed 43 of
   them against the same `728fa2f` binary.
 - **Regressions**, each in its own `unshare -Urn` namespace with the post-fix
-  binary of the second follow-up:
+  binary of the third follow-up:
   - S2a `probe.py`: 224/224.
   - S1 `probe.py`: 339/339 (61 cases).
   - `inherited_controller.py`: 41/41.
@@ -328,7 +434,8 @@ over Origin.
   It stopped at `torrent-seed` before any Fetch case: this cloud kernel has no IPv6
   (`/proc/sys/net/ipv6` is absent), and the seeder's UDP tracker socket on
   `[::]:0` fails with `Address family not supported by protocol (os error 97)`. It
-  is not counted as evidence, and it was not retried for either follow-up.
+  is not counted as evidence, and it was not retried for any follow-up. The Peer
+  paths of the third follow-up are therefore covered by source only.
 - **Gates**, all exit 0, run serially with the default build last:
   - `cargo fmt --all -- --check`;
   - `cargo build`, and `cargo clippy -D warnings`, with `--locked --lib --bin
@@ -345,9 +452,9 @@ cargo build --locked --lib --bin modsync -j2
 FETCH_PARENT_NETNS="$(readlink /proc/self/ns/net)" unshare -Urn python3 docs/parity/fetch-shared-url-proof/probe.py
 ```
 
-For a pre-fix comparison, build a `git archive` of `339b3d6` (or `4bf5c54`, or
-`728fa2f`) with `cargo build --locked --no-default-features --lib --bin modsync` and
+For a pre-fix comparison, build a `git archive` of `45b3c64` (or `339b3d6`, `4bf5c54`
+or `728fa2f`) with `cargo build --locked --no-default-features --lib --bin modsync` and
 its own `CARGO_TARGET_DIR`. Then run the probe with `MODSYNC_BINARY=<that binary>`,
-`MODSYNC_PROOF_OUT=target/cloud-proof/fetch-shared-url-pre339b3d6` (or
-`-pre4bf5c54`, `-pre728fa2f`) and `FETCH_SHARED_ALLOW_UNBOUND=1`. That run is
-expected to fail.
+`MODSYNC_PROOF_OUT=target/cloud-proof/fetch-shared-url-pre45b3c64` (or
+`-pre339b3d6`, `-pre4bf5c54`, `-pre728fa2f`) and `FETCH_SHARED_ALLOW_UNBOUND=1`. That
+run is expected to fail.
