@@ -77,6 +77,36 @@ pub(super) fn classify(entry: &Entry, parser: &ConfigParser, message: &str) -> R
     {
         return classify_unreachable_graph(parser, names);
     }
+    if (row.game == "k1"
+        && row.guid == "f49f2fc1-9c7c-81f5-aaa5-1be2067fe595"
+        && row.archive.sha256 == "27fd874bca4479fac2f244fdc7d59e538757bf301e105f691dffbfbc20c09871"
+        && row.ini.path == "Taris Rapid Transit FULL v1.1/Tslpatchdata/changes.ini"
+        && row.ini.sha256 == "56edcb1b348b2034c38960d85026a08be553f5cd2da1506bb3a649ad946f1af7")
+        || (row.game == "k2"
+            && row.guid == "efd50568-8103-8dcc-9bc2-f9b7fce8f456"
+            && row.archive.sha256
+                == "08972e6f67956786179d7cd979a5c610b3da1a0cf3f30e931cfcbd49e98e7bd9"
+            && row.ini.path == "tslpatchdata/changes.ini"
+            && row.ini.sha256 == "5cc9339b149b78434024de497c5a1bf56cd4f726d9e0f71f45f64b4d1530121c")
+        || (row.game == "k2"
+            && row.guid == "74838401-c8de-815d-97c4-baeadf2671f2"
+            && row.archive.sha256
+                == "a8800d28b5721f75dcf9c26971ff1dd1040164761ddf5136113dbdf254626951"
+            && matches!(
+                (row.ini.path.as_str(), row.ini.sha256.as_str()),
+                (
+                    "TSLGalaxyMapFixPack/tslpatchdata/Version1/changes.ini"
+                        | "TSLGalaxyMapFixPack/tslpatchdata/Version2/changes.ini",
+                    "e05e8313e9534bb2be034ba5f71c3157b1c2a6f61e44771be34237ab64d6f9fb"
+                ) | (
+                    "TSLGalaxyMapFixPack/tslpatchdata/Version3/changes.ini"
+                        | "TSLGalaxyMapFixPack/tslpatchdata/Version4/changes.ini",
+                    "2c0b13dc08dfcfcd54d39d7c4bdffe0846681aeaf04c9f60d35e4eceb62ee696"
+                )
+            ))
+    {
+        return classify_unreachable_graph(parser, names);
+    }
     if row.game == "k1"
         && ((row.guid == "8e70428e-2dab-8972-bf4c-6900d4ed8c26"
             && row.archive.sha256

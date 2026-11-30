@@ -1495,6 +1495,8 @@ fn process_conversion_inner(
     }
     if let Some(profile) = &options.k2_preparation_profile {
         modsync::k2_preparation::bind_guide(guide, profile)?;
+    } else {
+        modsync::k2_preparation::rebind_if_present(guide)?;
     }
     conversion_cancelled(cancelled)?;
     Ok(())

@@ -1204,9 +1204,12 @@ pub(crate) fn module_resource_optional<'a>(
     name: &str,
     cancelled: &AtomicBool,
 ) -> Result<Option<&'a [u8]>> {
+    let is_erf = bytes.len() >= 8 && matches!(&bytes[..8], b"MOD V1.0" | b"ERF V1.0");
+    let is_rim = bytes.len() >= 8 && &bytes[..8] == b"RIM V1.0";
     ensure!(
-        bytes.len() >= 160 && bytes.len() as u64 <= MAX_MEMBER && &bytes[..8] == b"MOD V1.0",
-        "Destination resource needs a bounded MOD V1.0 snapshot"
+        ((is_erf && bytes.len() >= 160) || (is_rim && bytes.len() >= 120))
+            && bytes.len() as u64 <= MAX_MEMBER,
+        "Destination resource needs a bounded MOD/ERF/RIM V1.0 snapshot"
     );
     let word = |at: usize| -> Result<usize> {
         let raw = bytes
@@ -1214,17 +1217,6 @@ pub(crate) fn module_resource_optional<'a>(
             .context("Truncated destination module table")?;
         Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize)
     };
-    let count = word(16)?;
-    let keys = word(24)?;
-    let resources = word(28)?;
-    ensure!(
-        count <= MAX_ENTRIES
-            && keys >= 160
-            && resources >= 160
-            && keys.saturating_add(count.saturating_mul(24)) <= bytes.len()
-            && resources.saturating_add(count.saturating_mul(8)) <= bytes.len(),
-        "Destination module tables exceed bounds"
-    );
     let path = literal(name)?;
     ensure!(
         path.components().count() == 1,
@@ -1242,34 +1234,72 @@ pub(crate) fn module_resource_optional<'a>(
     ensure!(kind != 0xffff, "Unsupported destination resource type");
     let mut found = None;
     let mut total = 0usize;
-    for index in 0..count {
-        check(cancelled)?;
-        let key = keys + index * 24;
-        ensure!(
-            word(key + 16)? == index,
-            "Destination module resource IDs differ from indexed parser semantics"
-        );
-        let start = word(resources + index * 8)?;
-        let size = word(resources + index * 8 + 4)?;
-        total = total
-            .checked_add(size)
-            .context("Destination module resource size overflow")?;
-        ensure!(
-            start.saturating_add(size) <= bytes.len() && total as u64 <= MAX_MEMBER,
-            "Destination module payload exceeds bounds"
-        );
-        let raw_name = &bytes[key..key + 16];
-        let end = raw_name
-            .iter()
-            .position(|b| *b == 0)
-            .unwrap_or(raw_name.len());
-        let resource_type = u16::from_le_bytes([bytes[key + 20], bytes[key + 21]]);
-        if resource_type == kind && raw_name[..end].eq_ignore_ascii_case(stem.as_bytes()) {
+    let mut record =
+        |raw_name: &[u8], resource_type: u16, start: usize, size: usize| -> Result<()> {
+            total = total
+                .checked_add(size)
+                .context("Destination module resource size overflow")?;
             ensure!(
-                found.is_none(),
-                "Destination module has ambiguous named resources"
+                start.saturating_add(size) <= bytes.len() && total as u64 <= MAX_MEMBER,
+                "Destination module payload exceeds bounds"
             );
-            found = Some(&bytes[start..start + size]);
+            let end = raw_name
+                .iter()
+                .position(|b| *b == 0)
+                .unwrap_or(raw_name.len());
+            if resource_type == kind && raw_name[..end].eq_ignore_ascii_case(stem.as_bytes()) {
+                ensure!(
+                    found.is_none(),
+                    "Destination module has ambiguous named resources"
+                );
+                found = Some(&bytes[start..start + size]);
+            }
+            Ok(())
+        };
+    if is_erf {
+        let count = word(16)?;
+        let keys = word(24)?;
+        let resources = word(28)?;
+        ensure!(
+            count <= MAX_ENTRIES
+                && keys >= 160
+                && resources >= 160
+                && keys.saturating_add(count.saturating_mul(24)) <= bytes.len()
+                && resources.saturating_add(count.saturating_mul(8)) <= bytes.len(),
+            "Destination module tables exceed bounds"
+        );
+        for index in 0..count {
+            check(cancelled)?;
+            let key = keys + index * 24;
+            ensure!(
+                word(key + 16)? == index,
+                "Destination module resource IDs differ from indexed parser semantics"
+            );
+            let start = word(resources + index * 8)?;
+            let size = word(resources + index * 8 + 4)?;
+            let resource_type = u16::from_le_bytes([bytes[key + 20], bytes[key + 21]]);
+            record(&bytes[key..key + 16], resource_type, start, size)?;
+        }
+    } else {
+        let count = word(12)?;
+        let entries = word(16)?;
+        ensure!(
+            count <= MAX_ENTRIES
+                && entries >= 120
+                && entries.saturating_add(count.saturating_mul(32)) <= bytes.len(),
+            "Destination RIM tables exceed bounds"
+        );
+        for index in 0..count {
+            check(cancelled)?;
+            let entry = entries + index * 32;
+            ensure!(
+                word(entry + 20)? == index,
+                "Destination module resource IDs differ from indexed parser semantics"
+            );
+            let resource_type = u16::from_le_bytes([bytes[entry + 16], bytes[entry + 17]]);
+            let start = word(entry + 24)?;
+            let size = word(entry + 28)?;
+            record(&bytes[entry..entry + 16], resource_type, start, size)?;
         }
     }
     Ok(found)

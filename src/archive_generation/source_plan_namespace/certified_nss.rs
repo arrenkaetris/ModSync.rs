@@ -18,7 +18,8 @@ use std::{
 
 const K1_HEADER: &str = "13e64e3dc9f65a821c7ebf80e97cdfd65505d0c581f5464ea5845af2c310157f";
 const K2_HEADER: &str = "afb8adb2c2806b9c5ef75360ec75ecc62b74bcfe9d42cc4f4e1d305b26a7805d";
-const MAX_SCRIPT: usize = 128 * 1024;
+const K2_HEADER_VANILLA: &str = "b3c05350ea3cac2924f641950b7fd6f81b866521bc25e09faa0f66b149ad797f";
+const MAX_SCRIPT: usize = 512 * 1024;
 const MAX_HEADER: usize = 512 * 1024;
 const MAX_BUNDLE: usize = 1024 * 1024;
 const MAX_MAINS: usize = 32;
@@ -621,12 +622,11 @@ pub(super) fn issue(
                 .get("nwscript.nss")
                 .context("Original compiler header absent")?;
             ensure!(
-                header.sha256
-                    == if game == Game::K1 {
-                        K1_HEADER
-                    } else {
-                        K2_HEADER
-                    },
+                if game == Game::K1 {
+                    header.sha256 == K1_HEADER
+                } else {
+                    matches!(header.sha256.as_str(), K2_HEADER | K2_HEADER_VANILLA)
+                },
                 "Original compiler header differs from known actual game"
             );
             let limits = odypatcher::patcher::mods::nss::strict::VirtualLimits::default();
@@ -701,7 +701,7 @@ pub(super) fn issue(
 pub(super) fn policy_json() -> Value {
     use odypatcher::patcher::mods::nss::strict::{POLICY_VERSION, VirtualLimits};
     let l = VirtualLimits::default();
-    json!({"Policy":"original-program-closed-nss-v1","Headers":{"K1":K1_HEADER,"K2":K2_HEADER},"MaxMains":MAX_MAINS,
+    json!({"Policy":"original-program-closed-nss-v1","Headers":{"K1":K1_HEADER,"K2":[K2_HEADER,K2_HEADER_VANILLA]},"MaxMains":MAX_MAINS,
         "SourcePolicy":"default-then-ordered-configured-then-current-flat-nss-v1",
         "MissingHeaderProviderK1":{"Game":1,"OriginalStep":"step-109","SourcePlanSha256":super::GUIDES[0].3,"Archive":"KillCzerkaJerk.zip","ArchiveSha256":"c35c49ff297a2cefde992596d261ee365aefdcd233b55206bedbd5661e2d9769","ArchiveBytes":489373,"Member":"tslpatchdata/nwscript.nss","MemberSha256":K1_HEADER,"MemberBytes":216650},
         "MissingHeaderProvider":{"Game":2,"OriginalStep":"step-104","SourcePlanSha256":super::GUIDES[1].3,"Archive":HEADER_PROVIDER_ARCHIVE,"ArchiveSha256":HEADER_PROVIDER_SHA,"ArchiveBytes":HEADER_PROVIDER_BYTES,"Member":HEADER_PROVIDER_MEMBER,"MemberSha256":K2_HEADER,"MemberBytes":HEADER_PROVIDER_MEMBER_BYTES},"TokenPolicy":"actual-ordered-patcher-memory-main-only-v1",

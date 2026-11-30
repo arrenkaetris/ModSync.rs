@@ -173,11 +173,12 @@ pub(super) fn prepare(
                     Some(requirement.saveas.as_str()),
                 )
             }
-        } else if requirement
-            .destination
-            .to_ascii_lowercase()
-            .ends_with(".mod")
-        {
+        } else if matches!(
+            Path::new(&requirement.destination.to_ascii_lowercase())
+                .extension()
+                .and_then(|ext| ext.to_str()),
+            Some("mod" | "rim" | "erf")
+        ) {
             (destination.context("Required predecessor module absent; no packaged seed or KEY/BIF fallback is admitted")?,
                 "current-predecessor-module", Some(requirement.saveas.as_str()))
         } else {

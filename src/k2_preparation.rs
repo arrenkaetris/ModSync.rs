@@ -183,6 +183,12 @@ pub fn bind_guide(guide: &mut Guide, profile: &str) -> Result<()> {
     *guide = candidate;
     Ok(())
 }
+pub fn rebind_if_present(guide: &mut Guide) -> Result<()> {
+    if verify(guide)?.is_some() {
+        bind_guide(guide, PROFILE)?;
+    }
+    Ok(())
+}
 pub(crate) fn verify(guide: &Guide) -> Result<Option<Value>> {
     let Some(value) = guide.metadata.get(BINDING) else {
         let original = original()?;

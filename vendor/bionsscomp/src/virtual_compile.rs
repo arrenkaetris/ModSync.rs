@@ -47,7 +47,7 @@ pub struct VirtualLimits {
 impl Default for VirtualLimits {
     fn default() -> Self {
         Self {
-            max_source_bytes: 128 * 1024,
+            max_source_bytes: 512 * 1024,
             max_header_bytes: 512 * 1024,
             max_total_source_bytes: 1024 * 1024,
             max_files: 32,
