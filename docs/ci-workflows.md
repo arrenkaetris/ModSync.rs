@@ -18,7 +18,6 @@ Every workflow in `.github/workflows`, what starts it, and what each job does in
 | Optional staged archive-store import | `cache-seed.yml` | called by another workflow | Optional import of staged archives into the archive store. Dry run unless asked. |
 | Retain verified K1 public inputs | `retain-k1-public-inputs.yml` | manual run, called by another workflow | Stores the six verified public K1 widescreen inputs as ciphertext and proves they restore. |
 | Production parity gates | `ci.yml` | pull request, manual run | Pull request gates on the Rust engine and its workflows. The job list below is the exact scope. |
-| Full real-asset filesystem parity | `fullrun-parity.yml` | manual run | Manual filesystem parity run on real assets. Needs a self-hosted runner group. |
 | Manual package artifacts (unverified) | `package-manual.yml` | manual run, called by another workflow | Manual, unverified package builds for each platform. |
 | Release | `release.yml` | manual run, push | Builds and publishes a release. Never run without an explicit request. |
 | Pages | `pages.yml` | push, manual run | Publishes the project site. |
@@ -351,17 +350,6 @@ Waits for: `workflows`, `production`, `native`, `tests`.
 
 1. Require every mandatory or requested job to succeed
 
-## Full real-asset filesystem parity
-
-File: `.github/workflows/fullrun-parity.yml`. Started by: manual run.
-
-Manual filesystem parity run on real assets. Needs a self-hosted runner group.
-
-### Job `parity`
-
-1. Use `actions/checkout`
-2. Predict, install and compare on one runner
-
 ## Manual package artifacts (unverified)
 
 File: `.github/workflows/package-manual.yml`. Started by: manual run, called by another workflow.
@@ -418,12 +406,18 @@ File: `.github/workflows/pages.yml`. Started by: push, manual run.
 
 Publishes the project site.
 
-### Job `deploy`
+### Job `build`
 
 1. Checkout
-2. Configure Pages
-3. Upload site
-4. Deploy
+2. Refuse a site with a missing entry page or broken local links
+3. Configure Pages
+4. Upload site
+
+### Job `deploy`
+
+Waits for: `build`.
+
+1. Deploy
 
 ## Bootstrap retained legacy ciphertext
 

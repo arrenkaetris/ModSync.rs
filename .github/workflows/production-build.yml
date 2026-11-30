@@ -19,7 +19,7 @@ concurrency:
 jobs:
   production:
     name: production-${{ matrix.mode }}
-    if: github.repository == 'kolto-labs/ModSync.rs'
+    if: github.repository == 'arrenkaetris/ModSync.rs'
     strategy:
       fail-fast: false
       matrix:

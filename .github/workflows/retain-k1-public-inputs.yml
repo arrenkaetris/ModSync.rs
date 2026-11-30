@@ -10,7 +10,7 @@ env:
   ARTSTORE_NAME_SUFFIX: k1-aux
 jobs:
   publish:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'kolto-labs/ModSync.rs' && startsWith(github.ref, 'refs/heads/') }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'arrenkaetris/ModSync.rs' && startsWith(github.ref, 'refs/heads/') }}
     concurrency: {group: fullrun-mod-cache-writer, cancel-in-progress: false}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -38,7 +38,7 @@ jobs:
           python - <<'PY'
           import os, subprocess, sys
           sys.path.insert(0,'tools/modsync-ci'); import k1_widescreen_inputs as inputs
-          assert os.environ['GITHUB_REPOSITORY']=='kolto-labs/ModSync.rs'
+          assert os.environ['GITHUB_REPOSITORY']=='arrenkaetris/ModSync.rs'
           assert os.environ['GITHUB_REF'].startswith('refs/heads/')
           assert subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()==os.environ['GITHUB_SHA']
           assert len(inputs._pins())==6
@@ -114,7 +114,7 @@ jobs:
           from pathlib import Path
           sys.path.insert(0,'tools/modsync-ci'); import artstore, artstore_client, artstore_core as core
           base=Path(os.environ['RUNNER_TEMP'])/'k1-aux'; repository=os.environ['GITHUB_REPOSITORY']
-          assert repository=='kolto-labs/ModSync.rs'
+          assert repository=='arrenkaetris/ModSync.rs'
           client=artstore_client.ArtifactsClient(repository,os.environ['GITHUB_TOKEN'])
           listing=client.list_artifacts(include_expired=True); now=time.time()
           stage=json.loads((base/'stage.json').read_text()); prior=core.load_index(stage['prior_index_path'])
@@ -199,7 +199,7 @@ jobs:
           sys.path.insert(0,'tools/modsync-ci'); import artstore, artstore_client, artstore_core as core, cache, k1_widescreen_inputs as inputs
           base=Path(os.environ['RUNNER_TEMP'])/'k1-aux-verify'; base.mkdir(mode=0o700)
           evidence=base/'evidence'; evidence.mkdir(mode=0o700)
-          assert os.environ['GITHUB_REPOSITORY']=='kolto-labs/ModSync.rs' and os.environ['GITHUB_REF'].startswith('refs/heads/')
+          assert os.environ['GITHUB_REPOSITORY']=='arrenkaetris/ModSync.rs' and os.environ['GITHUB_REF'].startswith('refs/heads/')
           assert subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()==os.environ['GITHUB_SHA']
           client=artstore_client.ArtifactsClient(os.environ['GITHUB_REPOSITORY'],os.environ['GITHUB_TOKEN'])
           listing=client.list_artifacts(include_expired=True); pins=inputs._pins(); assert len(pins)==6

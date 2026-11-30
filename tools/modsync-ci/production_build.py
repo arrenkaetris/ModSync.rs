@@ -22,7 +22,7 @@ import urllib.request
 import zipfile
 from datetime import datetime, timezone
 
-REPOSITORY = "kolto-labs/ModSync.rs"
+REPOSITORY = "arrenkaetris/ModSync.rs"
 REFS = {"refs/heads/fix/fullrun-ci-credentials", "refs/heads/feat/ci-fullruns-testing", "refs/heads/main"}
 WORKFLOW = ".github/workflows/production-build.yml"
 FULLRUN_WORKFLOW = ".github/workflows/fullrun.yml"

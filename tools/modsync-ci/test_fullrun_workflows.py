@@ -89,7 +89,7 @@ class WorkflowGraph(unittest.TestCase):
                 ("workflow_dispatch", "install", True, "feature", "install", "minimal", "cache-first", False),
                 ("workflow_dispatch", "check", True, "feature", "check", "minimal", "cache-first", False),
                 ("workflow_dispatch", "retain-inputs", True, "feature", "retain-inputs", "minimal", "cache-first", False)):
-            repository = "kolto-labs/ModSync.rs"
+            repository = "arrenkaetris/ModSync.rs"
             context = {"github.event_name": event, "github.repository": repository,
                        "github.event.pull_request.head.repo.full_name": repository,
                        "inputs.operation": requested, "inputs.write_cache": write,
@@ -163,7 +163,7 @@ class WorkflowGraph(unittest.TestCase):
         script = "\n".join(key["run"].splitlines()[1:-1])
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "outputs"
-            env = {"GITHUB_REPOSITORY": "kolto-labs/ModSync.rs", "GITHUB_REF": "refs/pull/95/merge",
+            env = {"GITHUB_REPOSITORY": "arrenkaetris/ModSync.rs", "GITHUB_REF": "refs/pull/95/merge",
                    "REQUESTED_GAMES": '["k1","k2"]', "GITHUB_OUTPUT": str(path)}
             with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(fullrun_stage, "native_k1_scope", return_value=True):
                 exec(compile(script, "<archive cache identity>", "exec"), {})

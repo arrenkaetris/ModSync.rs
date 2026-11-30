@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   plan:
-    if: github.repository == 'kolto-labs/ModSync.rs'
+    if: github.repository == 'arrenkaetris/ModSync.rs'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -299,7 +299,7 @@ jobs:
           sys.path.insert(0, 'tools/modsync-ci')
           import artstore, artstore_core as core, artstore_client
           repository = os.environ['GITHUB_REPOSITORY']
-          if repository != 'kolto-labs/ModSync.rs':
+          if repository != 'arrenkaetris/ModSync.rs':
               raise SystemExit('Index publication must remain in the owning repository')
           client = artstore_client.ArtifactsClient(repository, os.environ['GITHUB_TOKEN'])
           listing = client.list_artifacts(include_expired=True)

@@ -208,7 +208,7 @@ jobs:
           from pathlib import Path
           sys.path.insert(0,'tools/modsync-ci')
           import fullrun_stage,k1_widescreen_inputs as inputs
-          applicable=(os.environ['GITHUB_REPOSITORY']=='kolto-labs/ModSync.rs'
+          applicable=(os.environ['GITHUB_REPOSITORY']=='arrenkaetris/ModSync.rs'
               and fullrun_stage.native_k1_scope(Path('guide-input')))
           with open(os.environ['GITHUB_OUTPUT'],'a') as output:
               output.write('applicable='+str(applicable).lower()+'\n')
