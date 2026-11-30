@@ -70,6 +70,7 @@ pub(crate) fn ensure_game_checkpoint_clean(game: &Path) -> Result<()> {
                 mods: game.to_str().context("Non-UTF8 game path")?.into(),
                 game: game.to_str().context("Non-UTF8 game path")?.into(),
             },
+            session_cache: Default::default(),
         }
     };
     store.validate_location()?;

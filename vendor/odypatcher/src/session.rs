@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::patcher::casepath::{normcase_realpath, safe_isdir, safe_isfile};
+use crate::patcher::casepath::{case_sensitive_path, normcase_realpath, safe_isdir, safe_isfile};
 use crate::patcher::config::{Game, LogLevel, PatcherConfig};
 use crate::patcher::encoding::decode_ini_text;
 use crate::patcher::error::PatchException;
@@ -165,13 +165,12 @@ impl Session {
 
     /// Full path of the instruction file.
     pub fn ini_path(&self) -> PathBuf {
-        self.tslpatchdata_path
-            .join(self.namespace.changes_filepath())
+        case_sensitive_path(&self.tslpatchdata_path.join(self.namespace.changes_filepath()))
     }
 
     /// Full path of the description file.
     pub fn info_path(&self) -> PathBuf {
-        self.tslpatchdata_path.join(self.namespace.rtf_filepath())
+        case_sensitive_path(&self.tslpatchdata_path.join(self.namespace.rtf_filepath()))
     }
 
     /// Name of the instruction file, as the variant spells it.

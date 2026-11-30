@@ -155,14 +155,14 @@ def run(command, source, private, stage, report, env):
             )
             try:
                 if driver is None:
-                    code = process.wait(timeout=7200)
+                    code = process.wait(timeout=10800)
                 else:
-                    deadline = time.monotonic() + 7200
+                    deadline = time.monotonic() + 10800
                     while True:
                         if driver["failures"]:
                             raise Blocked("packaged_patcher_ui_failed")
                         if time.monotonic() >= deadline:
-                            raise subprocess.TimeoutExpired(command, 7200)
+                            raise subprocess.TimeoutExpired(command, 10800)
                         try:
                             code = process.wait(timeout=0.5)
                             break
@@ -3043,7 +3043,7 @@ def install_rust_gui_with_quarantine(command, source, private, game, archives, c
                  "--binary", command[0], "--input", str(converted),
                  "--game-dir", str(game), "--archives", str(archives),
                  "--work-dir", str(gui_work), "--report", str(driver_report),
-                 "--timeout", "7000"]
+                 "--timeout", "10500"]
                 + (["--complete-guide"] if complete_guide else ["--exclude-widescreen"])
                 + list(execute_runner) + list(patcher) + profile_arguments
                 + [flag for guid_ in sorted(skipped) for flag in ("--deselect", guid_)],

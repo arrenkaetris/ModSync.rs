@@ -489,6 +489,27 @@ class SummaryWaitTests(unittest.TestCase):
         self.assertEqual(error, "selection_summary_does_not_match_expected_subset")
         self.assertEqual(summary["observed"], [])
 
+    def test_split_word_boxes_on_same_visual_row_reconstruct_summary(self):
+        shot = mock.Mock()
+        shot.save.side_effect = lambda path: Path(path).write_bytes(b"png")
+        words = ["Base", "build:", "30", "of", "145", "mods", "selected"]
+        data = {
+            "text": words,
+            "left": [10, 50, 95, 118, 138, 168, 208],
+            "top": [100] * len(words),
+            "width": [35, 38, 18, 15, 25, 35, 55],
+            "height": [14] * len(words),
+        }
+        lines = [("Base build:", [0, 1]), ("30 of 145 mods selected", [2, 3, 4, 5, 6])]
+        result = {}
+        gui_rust.wait_for_selection_summary(
+            lambda: (shot, data, lines), self.plan, result, self.private,
+            window=15, clock=self.clock, sleep=self.sleep,
+        )
+        summary = result["selection_summary"]
+        self.assertTrue(summary["matched"])
+        self.assertIn("Base build: 30 of 145 mods selected", summary["observed"])
+
 
 class SummaryNavigationConstantTests(unittest.TestCase):
     def test_installation_complete_pattern_excludes_completed_with_errors(self):

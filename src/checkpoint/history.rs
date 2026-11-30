@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 mod validated;
-use validated::Boundary;
+pub(super) use validated::Boundary;
 pub(super) use validated::CheckedHistory;
 
 // Full documents remain bounded independently. This limits total validation I/O,
@@ -142,6 +142,7 @@ impl Store {
         );
         self.validate_location()?;
         let session = self.read_session(session_id)?;
+        let session_sha256 = format!("{:x}", Sha256::digest(canonical_bytes(&session)?));
         if let Some(binding) = &session.backend_binding {
             binding.validate()?;
         }
@@ -163,17 +164,65 @@ impl Store {
                 .session_directory(session_id)?
                 .join("checkpoints")
                 .join(format!("{checkpoint_id}.json"));
+            let meta = safe_path(&path)?.context("Checkpoint ancestor missing")?;
+            let stamp = super::store::file_stamp(&meta);
             *total_bytes = total_bytes
-                .checked_add(
-                    safe_path(&path)?
-                        .context("Checkpoint ancestor missing")?
-                        .len(),
-                )
+                .checked_add(meta.len())
                 .context("Checkpoint history byte count overflow")?;
             ensure!(
                 *total_bytes <= MAX_HISTORY_BYTES,
                 "Checkpoint ancestry exceeds 64 GiB validation I/O budget"
             );
+            if !entries.is_empty() && super::store::is_cacheable_stamp(&stamp) {
+                let cached = {
+                    let cache = self.session_cache.lock().expect("session cache poisoned");
+                    cache
+                        .validated_ancestors
+                        .get(&(session_id.to_owned(), checkpoint_id.clone()))
+                        .filter(|entry| {
+                            entry.stamp == stamp && entry.session_sha256 == session_sha256
+                        })
+                        .cloned()
+                };
+                if let Some(cached) = cached {
+                    if let Some(child) = entries.last() {
+                        ensure!(
+                            child.sequence
+                                == cached
+                                    .boundary
+                                    .sequence
+                                    .checked_add(1)
+                                    .context("Checkpoint sequence overflow")?
+                                && child.parent_id.as_deref()
+                                    == Some(cached.boundary.checkpoint_id.as_str())
+                                && if child.kind == "Preparation" {
+                                    cached.preparation.is_none()
+                                        && child_preparation.is_some()
+                                        && cached.completed_len == 0
+                                        && child.completed_components == 0
+                                } else {
+                                    child.completed_components == cached.completed_len + 1
+                                        && child_preparation == cached.preparation
+                                },
+                            "Checkpoint chain sequence/prefix growth is invalid"
+                        );
+                    }
+                    if cached.boundary.parent_id.is_none() {
+                        ensure!(
+                            cached.boundary.kind == "Baseline" && cached.boundary.sequence == 0,
+                            "Checkpoint chain does not terminate at baseline"
+                        );
+                        ensure!(
+                            cached.initial_matches_session,
+                            "Baseline does not preserve the inherited completed prefix"
+                        );
+                    }
+                    next = cached.boundary.parent_id.clone();
+                    child_preparation = cached.preparation;
+                    entries.push(cached.boundary);
+                    continue;
+                }
+            }
             let checkpoint = self.read_checkpoint(session_id, &checkpoint_id)?;
             ensure!(
                 checkpoint.backend_binding == session.backend_binding,
@@ -208,19 +257,38 @@ impl Store {
             } else {
                 self.validate_history_head(&session, &head, &checkpoint)?;
             }
+            let initial_matches_session =
+                checkpoint.completed_components == session.initial_completed_components;
             if checkpoint.parent_id.is_none() {
                 ensure!(
                     checkpoint.kind == "Baseline" && checkpoint.sequence == 0,
                     "Checkpoint chain does not terminate at baseline"
                 );
                 ensure!(
-                    checkpoint.completed_components == session.initial_completed_components,
+                    initial_matches_session,
                     "Baseline does not preserve the inherited completed prefix"
                 );
             }
+            let boundary = Boundary::capture(&checkpoint)?;
+            if !entries.is_empty() && super::store::is_cacheable_stamp(&stamp) {
+                let mut cache = self.session_cache.lock().expect("session cache poisoned");
+                if cache.validated_ancestors.len() < 10_000 {
+                    cache.validated_ancestors.insert(
+                        (session_id.to_owned(), checkpoint_id.clone()),
+                        super::store::CachedAncestor {
+                            stamp,
+                            session_sha256: session_sha256.clone(),
+                            boundary: boundary.clone(),
+                            preparation: checkpoint.preparation.clone(),
+                            completed_len: length,
+                            initial_matches_session,
+                        },
+                    );
+                }
+            }
             next = checkpoint.parent_id.clone();
             child_preparation = checkpoint.preparation.clone();
-            entries.push(Boundary::capture(&checkpoint)?);
+            entries.push(boundary);
         }
         ensure!(!entries.is_empty(), "Empty checkpoint history");
         entries.reverse();

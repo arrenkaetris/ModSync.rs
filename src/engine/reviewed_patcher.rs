@@ -110,6 +110,22 @@ fn manifest(root: &Path, cancelled: &AtomicBool) -> Result<Manifest> {
 fn digest(files: &Manifest) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(files)?)))
 }
+fn format_findings(logs: &[odypatcher::PatchLog]) -> String {
+    logs.iter()
+        .filter(|log| log.log_type >= odypatcher::LogType::Warning)
+        .take(5)
+        .map(|log| {
+            let single = log.message.split_whitespace().collect::<Vec<_>>().join(" ");
+            let mut end = single.len().min(200);
+            while !single.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("[{:?}] {}", log.log_type, &single[..end])
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 pub(super) fn before(
     base: &Path,
     game: &Path,
@@ -120,7 +136,8 @@ pub(super) fn before(
         load_logs
             .iter()
             .all(|log| log.log_type < odypatcher::LogType::Warning),
-        "Reviewed native Patcher parser reported a warning or error"
+        "Reviewed native Patcher parser reported a warning or error: {}",
+        format_findings(load_logs)
     );
     for name in ["installlog.txt", "installlog.rtf"] {
         ensure!(
@@ -148,7 +165,11 @@ pub(super) fn finish(
             && logs
                 .iter()
                 .all(|log| log.log_type < odypatcher::LogType::Warning),
-        "Reviewed native Patcher requires zero warnings, errors and failed operations"
+        "Reviewed native Patcher requires zero warnings, errors and failed operations (errors={}, warnings={}, failed={}): {}",
+        report.errors,
+        report.warnings,
+        report.patches_failed,
+        format_findings(logs)
     );
     let marker = logs
         .iter()

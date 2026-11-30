@@ -2486,7 +2486,7 @@ impl App {
                         self.confirm_install = false;
                     }
                 });
-                ui.label(format!(
+                ui.strong(format!(
                     "Base build: {}",
                     modsync::selection::selection_summary(&g.components)
                 ));

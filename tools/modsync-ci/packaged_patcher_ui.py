@@ -35,6 +35,10 @@ WINDOW_HELPER = r'''
 #ifndef _UNICODE
 #define _UNICODE
 #endif
+#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0600
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
 #include <windows.h>
 #include <commctrl.h>
 #include <tlhelp32.h>
@@ -567,6 +571,9 @@ def interact(request, game):
                 report['owned_installer_abort_result'] = aborted.stdout.decode('utf-8', errors='replace').strip()
             except (OSError, subprocess.TimeoutExpired):
                 report['owned_installer_abort_requested'] = False
+        if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+            stderr = error.stderr.decode('utf-8', errors='replace') if isinstance(error.stderr, bytes) else str(error.stderr)
+            report['compile_error'] = stderr.strip()[:1000]
         report['failure'] = str(error) if isinstance(error, ValueError) else type(error).__name__
     finally:
         (evidence / 'receipt.json').write_text(json.dumps(report, indent=2) + '\n')

@@ -8,13 +8,89 @@ use std::{
     fs::{self},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
+    sync::{Mutex, atomic::AtomicBool},
+    time::SystemTime,
 };
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FileStamp {
+    len: u64,
+    modified_ns: Option<i128>,
+    ctime_ns: Option<i128>,
+    inode: Option<(u64, u64)>,
+    mode: Mode,
+}
+
+#[derive(Clone)]
+pub(super) struct CachedAncestor {
+    pub(super) stamp: FileStamp,
+    pub(super) session_sha256: String,
+    pub(super) boundary: super::history::Boundary,
+    pub(super) preparation: Option<serde_json::Value>,
+    pub(super) completed_len: usize,
+    pub(super) initial_matches_session: bool,
+}
+
+#[derive(Default)]
+pub(super) struct SessionCache {
+    pub(super) scanned: BTreeMap<PathBuf, (FileStamp, String, u64)>,
+    pub(super) verified_objects: BTreeMap<String, (FileStamp, u64)>,
+    pub(super) validated_ancestors: BTreeMap<(String, String), CachedAncestor>,
+}
+
+pub(super) fn file_stamp(metadata: &fs::Metadata) -> FileStamp {
+    let modified_ns = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i128);
+    #[cfg(unix)]
+    let (ctime_ns, inode) = {
+        use std::os::unix::fs::MetadataExt;
+        let ctime_ns = (metadata.ctime() as i128)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(metadata.ctime_nsec() as i128);
+        (Some(ctime_ns), Some((metadata.dev(), metadata.ino())))
+    };
+    #[cfg(not(unix))]
+    let (ctime_ns, inode) = (None, None);
+    FileStamp {
+        len: metadata.len(),
+        modified_ns,
+        ctime_ns,
+        inode,
+        mode: mode(metadata),
+    }
+}
+
+pub(super) fn is_cacheable_stamp(stamp: &FileStamp) -> bool {
+    let Some(modified_ns) = stamp.modified_ns else {
+        return false;
+    };
+    let Ok(now) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) else {
+        return false;
+    };
+    let now_ns = now.as_nanos() as i128;
+    if now_ns.saturating_sub(modified_ns) < 2_000_000_000 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let Some(ctime_ns) = stamp.ctime_ns else {
+            return false;
+        };
+        if stamp.inode.is_none() || now_ns.saturating_sub(ctime_ns) < 2_000_000_000 {
+            return false;
+        }
+    }
+    true
+}
 
 pub struct Store {
     pub(super) roots: Roots,
     pub(super) directory: PathBuf,
     pub(super) binding: RootBinding,
+    pub(super) session_cache: Mutex<SessionCache>,
 }
 
 impl Store {
@@ -41,6 +117,7 @@ impl Store {
             roots: canonical,
             directory: recovery::state_dir(roots).join("checkpoints-v1"),
             binding,
+            session_cache: Mutex::new(SessionCache::default()),
         };
         store.validate_location()?;
         Ok(store)
@@ -300,10 +377,8 @@ impl Store {
         self.read_session(&session_id)?;
         let persisted = self.read_checkpoint(&session_id, &checkpoint_id)?;
         for (sha256, size) in super::auxiliary::objects(&persisted) {
-            ensure!(
-                hash_file(&self.object_path(&sha256)?, flag)? == (sha256, size),
-                "Object changed before baseline publication"
-            );
+            self.verify_object_cached(&sha256, size, flag)
+                .context("Object changed before baseline publication")?;
         }
         cancelled(flag)?;
         publish_json(&directory.join("HEAD.json"), &head)?;
@@ -442,9 +517,20 @@ impl Store {
                 }
             } else {
                 let (sha256, size) = if stage_new_objects {
-                    self.stage_hashed_object(entry.path(), metadata.len(), flag)?
+                    let result = self.stage_hashed_object(entry.path(), metadata.len(), flag)?;
+                    let stamp = file_stamp(&metadata);
+                    if result.1 == metadata.len() && is_cacheable_stamp(&stamp) {
+                        let mut cache = self.session_cache.lock().expect("session cache poisoned");
+                        if cache.scanned.len() < 250_000 {
+                            cache.scanned.insert(
+                                entry.path().to_path_buf(),
+                                (stamp, result.0.clone(), result.1),
+                            );
+                        }
+                    }
+                    result
                 } else {
-                    hash_file(entry.path(), flag)?
+                    self.hash_file_cached(entry.path(), &metadata, flag)?
                 };
                 ensure!(
                     size == metadata.len(),
@@ -545,7 +631,79 @@ impl Store {
             hash_file(&destination, flag)? == (hash.clone(), count),
             "Staged checkpoint object failed verification"
         );
+        if let Some(dest_meta) = safe_path(&destination)? {
+            let stamp = file_stamp(&dest_meta);
+            if is_cacheable_stamp(&stamp) {
+                let mut cache = self.session_cache.lock().expect("session cache poisoned");
+                if cache.verified_objects.len() < 250_000 {
+                    cache.verified_objects.insert(hash.clone(), (stamp, count));
+                }
+            }
+        }
         Ok((hash, count))
+    }
+
+    fn hash_file_cached(
+        &self,
+        path: &Path,
+        metadata: &fs::Metadata,
+        flag: &AtomicBool,
+    ) -> Result<(String, u64)> {
+        cancelled(flag)?;
+        let stamp = file_stamp(metadata);
+        if is_cacheable_stamp(&stamp) {
+            let cache = self.session_cache.lock().expect("session cache poisoned");
+            if let Some((cached_stamp, sha256, size)) = cache.scanned.get(path)
+                && *cached_stamp == stamp
+            {
+                return Ok((sha256.clone(), *size));
+            }
+        }
+        let (sha256, size) = hash_file(path, flag)?;
+        if size == metadata.len() && is_cacheable_stamp(&stamp) {
+            let mut cache = self.session_cache.lock().expect("session cache poisoned");
+            if cache.scanned.len() < 250_000 {
+                cache
+                    .scanned
+                    .insert(path.to_path_buf(), (stamp, sha256.clone(), size));
+            }
+        }
+        Ok((sha256, size))
+    }
+
+    pub(super) fn verify_object_cached(
+        &self,
+        sha256: &str,
+        size: u64,
+        flag: &AtomicBool,
+    ) -> Result<()> {
+        cancelled(flag)?;
+        let destination = self.object_path(sha256)?;
+        let metadata = safe_path(&destination)?.context("Checkpoint object missing")?;
+        ensure!(
+            metadata.is_file() && metadata.len() == size,
+            "Checkpoint object metadata differs"
+        );
+        let stamp = file_stamp(&metadata);
+        if is_cacheable_stamp(&stamp) {
+            let cache = self.session_cache.lock().expect("session cache poisoned");
+            if cache.verified_objects.get(sha256) == Some(&(stamp.clone(), size)) {
+                return Ok(());
+            }
+        }
+        ensure!(
+            hash_file(&destination, flag)? == (sha256.to_owned(), size),
+            "Checkpoint object failed verification"
+        );
+        if is_cacheable_stamp(&stamp) {
+            let mut cache = self.session_cache.lock().expect("session cache poisoned");
+            if cache.verified_objects.len() < 250_000 {
+                cache
+                    .verified_objects
+                    .insert(sha256.to_owned(), (stamp, size));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn publish_object(
@@ -557,10 +715,8 @@ impl Store {
     ) -> Result<()> {
         let destination = self.object_path(hash)?;
         if safe_path(&destination)?.is_some() {
-            ensure!(
-                hash_file(&destination, flag)? == (hash.into(), size),
-                "Existing checkpoint object is corrupt; refusing replacement"
-            );
+            self.verify_object_cached(hash, size, flag)
+                .context("Existing checkpoint object is corrupt; refusing replacement")?;
             return Ok(());
         }
         let parent = destination.parent().expect("object parent");
@@ -592,6 +748,17 @@ impl Store {
             hash_file(&destination, flag)? == (hash.into(), size),
             "Published checkpoint object failed verification"
         );
+        if let Some(dest_meta) = safe_path(&destination)? {
+            let stamp = file_stamp(&dest_meta);
+            if is_cacheable_stamp(&stamp) {
+                let mut cache = self.session_cache.lock().expect("session cache poisoned");
+                if cache.verified_objects.len() < 250_000 {
+                    cache
+                        .verified_objects
+                        .insert(hash.to_owned(), (stamp, size));
+                }
+            }
+        }
         Ok(())
     }
 }

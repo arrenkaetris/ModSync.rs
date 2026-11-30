@@ -248,12 +248,12 @@ def describe_error(error):
 
 
 def ocr_data(pytesseract, region, deadline, check=lambda: None, clock=time.monotonic,
-             sleep=time.sleep):
+             sleep=time.sleep, psm=11):
     for attempt in range(OCR_ATTEMPTS):
         try:
             return pytesseract.image_to_data(
                 region,
-                config="--psm 11", output_type=pytesseract.Output.DICT,
+                config=f"--psm {psm}", output_type=pytesseract.Output.DICT,
                 timeout=max(0.1, min(OCR_CALL_TIMEOUT_SECONDS, deadline - clock())),
             )
         except RuntimeError as error:
@@ -803,7 +803,7 @@ def wait_for_selection_summary(observe, plan, result, private, window=SUMMARY_WI
     result["selection_summary"] = summary
     limit = clock() + window
     while True:
-        shot, _, lines = observe()
+        shot, data, lines = observe()
         summary["attempts"] += 1
         read = clean_ocr_lines(lines)
         relevant = [text for text in read if SUMMARY_TAIL_KEYWORDS.search(text)]
@@ -812,7 +812,15 @@ def wait_for_selection_summary(observe, plan, result, private, window=SUMMARY_WI
             " | ".join((relevant or read)[:SUMMARY_OCR_LOG_LINES]) or "<no text>"),
             flush=True)
         summary["ocr_tail"] = filtered_ocr_tail(read)
-        for text, _ in lines:
+        candidates = [text for text, _ in lines]
+        if isinstance(data, dict) and all(
+            key in data for key in ("text", "left", "top", "width", "height")
+        ):
+            for row in word_rows(ocr_word_boxes(data)):
+                candidates.append(
+                    " ".join(word[0] for word in sorted(row["words"], key=lambda item: item[1]))
+                )
+        for text in candidates:
             for fragment in SUMMARY_FRAGMENT.finditer(text):
                 shown = " ".join(fragment.group(0).split())
                 found = SUMMARY_PATTERN.search(shown)
@@ -913,7 +921,7 @@ def drive(args, private, result):
         if process is not None and process.poll() is not None:
             raise Blocked("desktop_exited_before_completion")
 
-    def observe(scale=2, box=None):
+    def observe(scale=2, box=None, invert=False, psm=11):
         check_time()
         shot = ImageGrab.grab(xdisplay=os.environ["DISPLAY"])
         shot.save(private / "latest.png")
@@ -921,10 +929,13 @@ def drive(args, private, result):
         if box is not None:
             region = shot.crop((int(shot.width * box[0]), int(shot.height * box[1]),
                                 int(shot.width * box[2]), int(shot.height * box[3])))
+        if invert:
+            from PIL import ImageOps
+            region = ImageOps.invert(region.convert("L"))
         if scale != 1:
             region = region.resize((region.width * scale, region.height * scale))
         frame["height"] = region.height
-        data = ocr_data(pytesseract, region, deadline, check_time)
+        data = ocr_data(pytesseract, region, deadline, check_time, psm=psm)
         groups = {}
         for index, word in enumerate(data["text"]):
             if word.strip():
@@ -962,11 +973,16 @@ def drive(args, private, result):
     def observe_summary():
         attempt = summary_attempts[0]
         summary_attempts[0] += 1
-        if (attempt + 1) % 3 == 0:
-            return observe()
-        if attempt % 2 == 0:
+        mode = attempt % 5
+        if mode == 0:
             return observe(scale=1, box=SUMMARY_CROP)
-        return observe(scale=1)
+        if mode == 1:
+            return observe(scale=2, box=SUMMARY_CROP, invert=True, psm=6)
+        if mode == 2:
+            return observe(scale=1)
+        if mode == 3:
+            return observe(scale=2, invert=True, psm=6)
+        return observe()
 
     last_hit = {}
 

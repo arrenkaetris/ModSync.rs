@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use super::casepath::case_sensitive_path;
 use super::config::{LogLevel, PatcherConfig};
-use super::encoding::decode_bytes_with_fallbacks;
+use super::encoding::{decode_bytes_with_fallbacks, decode_ini_text};
 use super::error::{PResult, PatchException};
 use super::ini::{CaseInsensitiveDict, ConfigParser, OptionXform};
 use super::logger::PatchLogger;
@@ -81,7 +81,7 @@ impl NamespaceReader {
     pub fn from_filepath(path: &Path) -> PResult<Vec<PatcherNamespace>> {
         let bytes = std::fs::read(path)
             .map_err(|err| PatchException::from_io(&err, Some(&path.to_string_lossy())))?;
-        let text = decode_bytes_with_fallbacks(&bytes)?;
+        let (text, _) = decode_ini_text(&bytes);
         let ini = ConfigParser::read_string(&text, OptionXform::Lower)?;
         NamespaceReader::new(ini).load()
     }
@@ -121,12 +121,13 @@ impl NamespaceReader {
             );
 
             // required
-            let ini_filename = section.index("IniName")?.to_string();
-            let info_filename = section.index("InfoName")?.to_string();
+            let ini_filename = section.index("IniName")?.replace('\\', "/");
+            let info_filename = section.index("InfoName")?.replace('\\', "/");
             let mut namespace = PatcherNamespace::new(&ini_filename, &info_filename);
 
             // optional
-            namespace.data_folderpath = PathBuf::from(section.get("DataPath").unwrap_or(""));
+            let data_path = section.get("DataPath").unwrap_or("").trim().replace('\\', "/");
+            namespace.data_folderpath = PathBuf::from(data_path);
             namespace.name = section.get("Name").unwrap_or("").trim().to_string();
             namespace.description = section.get("Description").unwrap_or("").to_string();
 

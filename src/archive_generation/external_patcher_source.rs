@@ -377,8 +377,7 @@ fn parser(path: &Path) -> Result<ConfigParser> {
         bytes.len() <= 2 * 1024 * 1024,
         "Original namespace map exceeds bound"
     );
-    let text = odypatcher::patcher::encoding::decode_bytes_with_fallbacks(&bytes)
-        .map_err(|e| anyhow::anyhow!("Original namespace decode: {e}"))?;
+    let (text, _) = odypatcher::patcher::encoding::decode_ini_text(&bytes);
     ConfigParser::read_string(text.trim_start_matches('\u{feff}'), OptionXform::Identity)
         .map_err(|e| anyhow::anyhow!("Original namespace map: {e}"))
 }
