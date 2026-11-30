@@ -240,6 +240,9 @@ def installation_failure_details(lines):
 
 def record_installation_failure(result, lines):
     result.update(installation_failure_details(lines))
+    tail = [" ".join(str(line).split())[:240] for line in lines if str(line).strip()]
+    if tail:
+        result["failure_ocr_tail"] = tail[-40:]
 
 
 def describe_error(error):

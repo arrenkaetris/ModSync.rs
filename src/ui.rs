@@ -279,7 +279,9 @@ impl App {
                         eprintln!("{value}");
                     }
                 }
-                Message::Done(Err(error)) | Message::ValidationDone(_, Err(error)) => {
+                Message::Done(Err(error))
+                | Message::ValidationDone(_, Err(error))
+                | Message::InstallTerminal(_, Err(error), _, _) => {
                     eprintln!("{error:#}");
                 }
                 _ => {}
@@ -4842,6 +4844,9 @@ impl eframe::App for App {
                             self.shell.log_open = true;
                         }
                     });
+                    if busy && self.job == Job::Validate {
+                        ui.label("Validating…");
+                    }
                     egui::ScrollArea::vertical()
                         .stick_to_bottom(true)
                         .show(ui, |ui| {

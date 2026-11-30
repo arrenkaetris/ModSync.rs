@@ -341,6 +341,51 @@ pub(super) fn disable_external_compilers(installer: &mut odypatcher::ModInstalle
     Ok(())
 }
 
+/// Preserve the original TSLPatcher / legacy HoloPatcher Override shadowing
+/// policy (`ignore` rather than modern HoloPatcher's `warn`) for reviewed
+/// native patcher contracts, keeping explicit `rename` directives untouched.
+pub(super) fn preserve_legacy_override_policy(
+    contract: Option<&crate::archive_generation::reviewed_manual::NativePatcherContract>,
+    installer: &mut odypatcher::ModInstaller,
+) -> Result<()> {
+    let Some(contract) = contract else {
+        return Ok(());
+    };
+    if contract.tomb_shadow_identity_observation() {
+        return Ok(());
+    }
+    let config = installer
+        .config()
+        .map_err(|error| anyhow::anyhow!("Read native patch configuration: {error}"))?;
+    let clear_warn = |base: &mut odypatcher::patcher::mods::template::ModBase| {
+        if base
+            .override_type
+            .eq_ignore_ascii_case(odypatcher::patcher::mods::template::OverrideType::WARN)
+        {
+            base.override_type = odypatcher::patcher::mods::template::OverrideType::IGNORE.into();
+        }
+    };
+    for item in &mut config.install_list {
+        clear_warn(&mut item.base);
+    }
+    for item in &mut config.patches_2da {
+        clear_warn(&mut item.base);
+    }
+    for item in &mut config.patches_gff {
+        clear_warn(&mut item.base);
+    }
+    for item in &mut config.patches_ncs {
+        clear_warn(&mut item.base);
+    }
+    for item in &mut config.patches_nss {
+        clear_warn(&mut item.base);
+    }
+    for item in &mut config.patches_ssf {
+        clear_warn(&mut item.base);
+    }
+    Ok(())
+}
+
 /// These closed source recipes cover the original English installer branch.
 /// Inspect the actual game header in both private prediction and real execution.
 pub(super) fn verify_required_game_language(

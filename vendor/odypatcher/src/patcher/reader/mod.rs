@@ -121,8 +121,14 @@ impl NamespaceReader {
             );
 
             // required
-            let ini_filename = section.index("IniName")?.replace('\\', "/");
-            let info_filename = section.index("InfoName")?.replace('\\', "/");
+            let ini_filename = section
+                .get("IniName")
+                .unwrap_or(PatcherNamespace::DEFAULT_INI_FILENAME)
+                .replace('\\', "/");
+            let info_filename = section
+                .get("InfoName")
+                .unwrap_or(PatcherNamespace::DEFAULT_INFO_FILENAME)
+                .replace('\\', "/");
             let mut namespace = PatcherNamespace::new(&ini_filename, &info_filename);
 
             // optional

@@ -5357,6 +5357,7 @@ impl Engine {
             .validate_configured_paths()
             .map_err(|error| anyhow::anyhow!("Unsafe native patch configuration: {error}"))?;
         patcher_prepare::disable_external_compilers(&mut installer)?;
+        patcher_prepare::preserve_legacy_override_policy(contract, &mut installer)?;
         let result = installer.install(
             Some(&|| self.settings.cancelled.load(Ordering::Acquire)),
             None,

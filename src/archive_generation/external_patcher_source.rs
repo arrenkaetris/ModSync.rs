@@ -423,8 +423,18 @@ fn selection(slot: &Slot, executable: &str, namespace: Option<usize>) -> Result<
             .items()
             .nth(index)
             .context("Original namespace index absent")?;
-        let ini = field(&parser, id, "IniName").context("Original namespace INI absent")?;
+        let id = id.trim();
+        ensure!(
+            parser.sections().any(|s| s.eq_ignore_ascii_case(id)),
+            "Original namespace section [{id}] absent in {}",
+            map.path
+        );
+        let ini = field(&parser, id, "IniName")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(odypatcher::patcher::namespaces::PatcherNamespace::DEFAULT_INI_FILENAME);
         let data = field(&parser, id, "DataPath")
+            .map(str::trim)
             .unwrap_or("")
             .replace('\\', "/");
         let mut path = Path::new(&map.path)

@@ -6,7 +6,16 @@ use super::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+};
+
+type QualifiedCheckpoint = (super::store::FileStamp, u32, RootBinding, String);
+static QUALIFIED_CHECKPOINTS: OnceLock<Mutex<HashMap<PathBuf, QualifiedCheckpoint>>> =
+    OnceLock::new();
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -68,7 +77,9 @@ impl Store {
                 "Checkpoint qualification inventory exceeds bound"
             );
             let entry = entry?;
-            safe_path(entry.path())?.context("Checkpoint qualification artifact disappeared")?;
+            let Some(meta) = safe_path(entry.path())? else {
+                anyhow::bail!("Checkpoint qualification artifact disappeared");
+            };
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -87,11 +98,12 @@ impl Store {
             if !is_session && !is_checkpoint {
                 continue;
             }
+            let stamp = super::store::file_stamp(&meta);
             bytes = bytes
-                .checked_add(fs::symlink_metadata(entry.path())?.len())
+                .checked_add(meta.len())
                 .context("Qualification size overflow")?;
             ensure!(
-                bytes <= 256 * 1024 * 1024,
+                bytes <= super::history::MAX_HISTORY_BYTES,
                 "Checkpoint qualification metadata exceeds bound"
             );
             if is_session {
@@ -104,13 +116,51 @@ impl Store {
                 );
                 self.qualify_participants(&session.participants, &session.ancestor_shells)?;
             } else {
-                let checkpoint: Checkpoint = json(entry.path())?;
-                ensure!(
-                    checkpoint.schema_version == SCHEMA_VERSION
-                        && checkpoint.roots == self.binding
-                        && checkpoint.origin == origin,
-                    "Checkpoint capability/schema/roots do not match this writer"
-                );
+                let cacheable = super::store::is_cacheable_stamp(&stamp);
+                let cached = if cacheable {
+                    QUALIFIED_CHECKPOINTS
+                        .get_or_init(|| Mutex::new(HashMap::new()))
+                        .lock()
+                        .expect("qualified checkpoint cache poisoned")
+                        .get(entry.path())
+                        .filter(|(cached_stamp, _, _, _)| *cached_stamp == stamp)
+                        .cloned()
+                } else {
+                    None
+                };
+                if let Some((_, schema_version, roots, cached_origin)) = cached {
+                    ensure!(
+                        schema_version == SCHEMA_VERSION
+                            && roots == self.binding
+                            && cached_origin == origin,
+                        "Checkpoint capability/schema/roots do not match this writer"
+                    );
+                } else {
+                    let checkpoint: Checkpoint = json(entry.path())?;
+                    ensure!(
+                        checkpoint.schema_version == SCHEMA_VERSION
+                            && checkpoint.roots == self.binding
+                            && checkpoint.origin == origin,
+                        "Checkpoint capability/schema/roots do not match this writer"
+                    );
+                    if cacheable {
+                        let mut cache = QUALIFIED_CHECKPOINTS
+                            .get_or_init(|| Mutex::new(HashMap::new()))
+                            .lock()
+                            .expect("qualified checkpoint cache poisoned");
+                        if cache.len() < 20_000 {
+                            cache.insert(
+                                entry.path().to_path_buf(),
+                                (
+                                    stamp,
+                                    checkpoint.schema_version,
+                                    checkpoint.roots,
+                                    checkpoint.origin,
+                                ),
+                            );
+                        }
+                    }
+                }
             }
         }
         Ok(())

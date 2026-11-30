@@ -182,18 +182,39 @@ static HTREEITEM find_drive(HANDLE process, HWND view, HTREEITEM node,
   }
   return NULL;
 }
+static wchar_t *next_path_part(wchar_t **cursor) {
+  wchar_t *p = *cursor;
+  if (!p)
+    return NULL;
+  while (*p == L'\\')
+    p++;
+  if (!*p) {
+    *cursor = p;
+    return NULL;
+  }
+  wchar_t *start = p;
+  while (*p && *p != L'\\')
+    p++;
+  if (*p) {
+    *p = 0;
+    *cursor = p + 1;
+  } else {
+    *cursor = p;
+  }
+  return start;
+}
 static int selected_path_matches(HANDLE process, HWND view,
                                  const wchar_t *expected_path) {
   wchar_t path[32768];
   wcsncpy(path, expected_path + 3, 32767);
   path[32767] = 0;
-  wchar_t *parts[64], *context = NULL, *part = wcstok(path, L"\\", &context);
+  wchar_t *parts[64], *cursor = path, *part = next_path_part(&cursor);
   int length = 0;
   while (part) {
     if (length == 64)
       return 0;
     parts[length++] = part;
-    part = wcstok(NULL, L"\\", &context);
+    part = next_path_part(&cursor);
   }
   HTREEITEM selected =
       (HTREEITEM)SendMessageW(view, TVM_GETNEXTITEM, TVGN_CARET, 0);
@@ -293,7 +314,7 @@ int wmain(int argc, wchar_t **argv) {
     wchar_t path[32768];
     wcsncpy(path, argv[4] + 3, 32767);
     path[32767] = 0;
-    wchar_t *context = NULL, *part = wcstok(path, L"\\", &context);
+    wchar_t *cursor = path, *part = next_path_part(&cursor);
     while (part) {
       SendMessageW(tree, TVM_EXPAND, TVE_EXPAND, (LPARAM)selected);
       Sleep(100);
@@ -314,7 +335,7 @@ int wmain(int argc, wchar_t **argv) {
       if (!match)
         return 13;
       selected = match;
-      part = wcstok(NULL, L"\\", &context);
+      part = next_path_part(&cursor);
     }
     SendMessageW(tree, TVM_SELECTITEM, TVGN_CARET, (LPARAM)selected);
     Sleep(100);

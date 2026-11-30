@@ -231,6 +231,7 @@ impl Engine {
             .validate_configured_paths()
             .map_err(|error| anyhow::anyhow!("Unsafe native prediction configuration: {error}"))?;
         super::patcher_prepare::disable_external_compilers(&mut installer)?;
+        super::patcher_prepare::preserve_legacy_override_policy(contract, &mut installer)?;
         let space_failed = Cell::new(false);
         let cancelled = || self.settings.cancelled.load(Ordering::Relaxed) || space_failed.get();
         let mut progress = || {
