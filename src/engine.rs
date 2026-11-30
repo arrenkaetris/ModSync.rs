@@ -953,18 +953,33 @@ impl Engine {
         game: Option<crate::game::Detected>,
         action: crate::selection::Action,
     ) -> Result<(crate::selection::Outcome, crate::selection::Availability)> {
+        self.select_available_with_completed(components, game, action, &[])
+    }
+
+    pub fn select_available_with_completed(
+        &self,
+        components: &mut [Component],
+        game: Option<crate::game::Detected>,
+        action: crate::selection::Action,
+        completed: &[String],
+    ) -> Result<(crate::selection::Outcome, crate::selection::Availability)> {
         let mut candidate = Guide {
             components: components.to_vec(),
             ..Guide::default()
         };
-        let initial = self.selection_availability(&candidate)?;
+        let initial = self.selection_availability_with_completed(&candidate, completed)?;
+        let before = selected_guid_keys(&candidate);
         crate::selection::apply_available(
             &mut candidate.components,
             game,
             action.clone(),
             &initial,
         )?;
-        let availability = self.selection_availability(&candidate)?;
+        let availability = if selected_guid_keys(&candidate) == before {
+            initial
+        } else {
+            self.selection_availability_with_completed(&candidate, completed)?
+        };
         let outcome = crate::selection::apply_available(components, game, action, &availability)?;
         Ok((outcome, availability))
     }
@@ -972,11 +987,29 @@ impl Engine {
     /// Inspect archive inputs using the install engine's path and archive rules.
     /// No extraction, external process, selection mutation, or game write occurs.
     pub fn selection_availability(&self, guide: &Guide) -> Result<crate::selection::Availability> {
+        self.selection_availability_with_completed(guide, &[])
+    }
+
+    pub fn selection_availability_with_completed(
+        &self,
+        guide: &Guide,
+        completed: &[String],
+    ) -> Result<crate::selection::Availability> {
         self.verify_selection_directories()?;
-        fn owners<'a>(components: &'a [Component], out: &mut Vec<&'a Component>) {
+        fn owners<'a>(
+            components: &'a [Component],
+            completed: &[String],
+            out: &mut Vec<&'a Component>,
+        ) {
             for component in components {
+                if completed
+                    .iter()
+                    .any(|id| crate::guid::eq_ascii(id, &component.guid))
+                {
+                    continue;
+                }
                 out.push(component);
-                owners(&component.options, out);
+                owners(&component.options, completed, out);
             }
         }
         fn contains(component: &Component, guid: &str) -> bool {
@@ -1005,7 +1038,7 @@ impl Engine {
             Ok(())
         }
         let mut components = Vec::new();
-        owners(&guide.components, &mut components);
+        owners(&guide.components, completed, &mut components);
         let mut failures = Vec::new();
         let mut inspected_stamps = BTreeMap::<PathBuf, String>::new();
         let mut archives =
@@ -3224,6 +3257,10 @@ impl Engine {
                     }
                 }
             }
+            let has_patcher = c
+                .instructions
+                .iter()
+                .any(|instruction| instruction.action.eq_ignore_ascii_case("Patcher"));
             for predecessor in
                 crate::archive_generation::source_plan_namespace::required_predecessors(c)?
             {
@@ -3232,6 +3269,7 @@ impl Engine {
                     actual_install
                         || self.exact_patcher_prediction
                         || external_owner
+                        || !has_patcher
                         || self.settings.patcher_engine == PatcherEngine::OdyPatcher,
                     "Supplemental prerequisites require exact native prediction or authenticated external presence validation before source effects"
                 );

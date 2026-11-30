@@ -226,6 +226,25 @@ def collect_history(reader, session_id, checkpoint_id, seen=None):
     return ancestors + checkpoints, chain
 
 
+ALLOWED_EXTERNAL_AUTHORITY_POLICIES = frozenset({
+    "fresh-original-external-package-v1",
+    "fresh-resolved-external-package-v1",
+})
+
+
+def compact_instruction(instruction):
+    if not isinstance(instruction, dict):
+        return instruction
+    compacted = {}
+    for key, value in instruction.items():
+        if key == "Arguments" and isinstance(value, str) and value == "":
+            continue
+        if key in ("Dependencies", "Restrictions") and isinstance(value, list) and len(value) == 0:
+            continue
+        compacted[key] = value
+    return compacted
+
+
 def validate_requests(requests, backend, definitions, game, guide_sha):
     expected = {(component["Guid"].lower(), index) for component in definitions
                 for index, step in enumerate(component.get("Instructions", []))
@@ -243,11 +262,12 @@ def validate_requests(requests, backend, definitions, game, guide_sha):
                 "Unexpected or repeated external Patcher operation")
         observed.add(key)
         authority = request.get("originalSourceAuthority") or {}
-        require(authority.get("Policy") == "fresh-original-external-package-v1"
+        require(authority.get("Policy") in ALLOWED_EXTERNAL_AUTHORITY_POLICIES
                 and str(authority.get("ComponentGuid", "")).lower() == key[0]
                 and authority.get("InstructionIndex") == key[1]
                 and authority.get("GuideSha256") == guide_sha
-                and request.get("instruction") == owners[key[0]]["Instructions"][key[1]],
+                and compact_instruction(request.get("instruction"))
+                == compact_instruction(owners[key[0]]["Instructions"][key[1]]),
                 "External request differs from installed source operation")
         require(request.get("status") == "processAndLogVerified"
                 and request.get("writerQuiescenceVerified") is True

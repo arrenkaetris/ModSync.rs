@@ -129,6 +129,17 @@ impl Engine {
                 &self.settings.cancelled,
             )?;
         }
+        let resource_sources = super::source_plan_resources::prepare(
+            contract,
+            &mods,
+            &game,
+            &self.settings.cancelled,
+        )?;
+        super::patcher_prepare::verify_required_game_language(
+            contract,
+            &game,
+            &self.settings.cancelled,
+        )?;
         if let Some(receipt) = super::patcher_prepare::prepare_native_ini(
             contract,
             &mods,
@@ -141,17 +152,6 @@ impl Engine {
                 message: format!("Source-pinned native INI preparation: {receipt}"),
             });
         }
-        let resource_sources = super::source_plan_resources::prepare(
-            contract,
-            &mods,
-            &game,
-            &self.settings.cancelled,
-        )?;
-        super::patcher_prepare::verify_required_game_language(
-            contract,
-            &game,
-            &self.settings.cancelled,
-        )?;
         if contract.is_some_and(|authority| authority.original_program_run().is_some()) {
             super::patcher_prepare::normalize_selected(&mods, &ini, &self.settings.cancelled)?;
         } else {

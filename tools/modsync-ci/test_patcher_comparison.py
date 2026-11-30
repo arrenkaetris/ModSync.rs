@@ -162,6 +162,114 @@ class Integration(unittest.TestCase):
             self.assertEqual(pc.verdict([], "k1"), 0)
         self.assertEqual(err.getvalue(), "")
 
+    def test_validate_requests_accepts_resolved_policy_and_compacts_empty_defaults(self):
+        with tempfile.TemporaryDirectory() as temp:
+            game = Path(temp)
+            log_text = "ok\n"
+            log_sha = hashlib.sha256(log_text.encode()).hexdigest()
+            common_fields = {
+                "status": "processAndLogVerified",
+                "writerQuiescenceVerified": True,
+                "gameTarget": str(game),
+                "processReceipt": {
+                    "exitCode": 0,
+                    "cancelled": False,
+                    "failure": None,
+                    "processGroupQuiescent": True,
+                    "noChildStarted": False,
+                },
+                "backendIdentity": {
+                    "kind": "executable",
+                    "program": {"sha256": "a" * 64},
+                },
+                "launch": {"argv": ["holopatcher"]},
+                "checkpointOperations": {"added": []},
+                "rawPackage": {"files": []},
+                "submittedPackage": {"files": []},
+                "outputArtifacts": {},
+                "installLog": {"text": log_text, "sha256": log_sha},
+            }
+            definitions = [
+                {
+                    "Guid": "aaaa-1111",
+                    "Instructions": [{
+                        "Action": "Patcher",
+                        "Source": ["mod/tslpatchdata"],
+                        "Destination": ".",
+                        "Overwrite": True,
+                    }],
+                },
+                {
+                    "Guid": "bbbb-2222",
+                    "Instructions": [{
+                        "Action": "Patcher",
+                        "Source": ["other/tslpatchdata"],
+                        "Destination": ".",
+                        "Overwrite": True,
+                        "Arguments": "option=1",
+                    }],
+                },
+            ]
+            requests = [
+                {
+                    **common_fields,
+                    "schemaVersion": 1,
+                    "backend": "holo-patcher",
+                    "componentGuid": "aaaa-1111",
+                    "operationIndex": 0,
+                    "originalSourceAuthority": {
+                        "Policy": "fresh-original-external-package-v1",
+                        "ComponentGuid": "aaaa-1111",
+                        "InstructionIndex": 0,
+                        "GuideSha256": "g" * 64,
+                    },
+                    "instruction": {
+                        "Action": "Patcher",
+                        "Source": ["mod/tslpatchdata"],
+                        "Destination": ".",
+                        "Arguments": "",
+                        "Overwrite": True,
+                        "Dependencies": [],
+                        "Restrictions": [],
+                    },
+                },
+                {
+                    **common_fields,
+                    "schemaVersion": 1,
+                    "backend": "holo-patcher",
+                    "componentGuid": "bbbb-2222",
+                    "operationIndex": 0,
+                    "originalSourceAuthority": {
+                        "Policy": "fresh-resolved-external-package-v1",
+                        "ComponentGuid": "bbbb-2222",
+                        "InstructionIndex": 0,
+                        "GuideSha256": "g" * 64,
+                    },
+                    "instruction": {
+                        "Action": "Patcher",
+                        "Source": ["other/tslpatchdata"],
+                        "Destination": ".",
+                        "Arguments": "option=1",
+                        "Overwrite": True,
+                        "Dependencies": [],
+                        "Restrictions": [],
+                    },
+                },
+            ]
+            self.assertEqual(
+                pc.validate_requests(requests, "holo-patcher", definitions, game.resolve(), "g" * 64),
+                [("aaaa-1111", 0), ("bbbb-2222", 0)],
+            )
+
+            bad_policy = [dict(requests[0], originalSourceAuthority=dict(
+                requests[0]["originalSourceAuthority"], Policy="unknown-policy"))]
+            with self.assertRaisesRegex(ValueError, "External request differs"):
+                pc.validate_requests(bad_policy, "holo-patcher", [definitions[0]], game.resolve(), "g" * 64)
+
+            bad_args = [dict(requests[1], instruction=dict(requests[1]["instruction"], Arguments="option=2"))]
+            with self.assertRaisesRegex(ValueError, "External request differs"):
+                pc.validate_requests(bad_args, "holo-patcher", [definitions[1]], game.resolve(), "g" * 64)
+
 
 if __name__ == "__main__":
     unittest.main()

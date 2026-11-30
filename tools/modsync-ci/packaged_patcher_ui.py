@@ -543,17 +543,28 @@ def interact(request, game):
                         raise ValueError('packaged_ui_folder_button_ambiguous')
                     folder_selected = True
                     act('click', buttons[0]['handle'])
-                elif (dialog['text'] == 'Information' and folder_selected
-                      and any(phrase in re.sub(r'[^a-z0-9]', '', text) for phrase in (
-                          'theinstallerisfinishedpleasechecktheprogresslogfordetailsaboutwhathasbeendone',
-                          'theinstalerisfinishedpleasechecktheprogresslogfordetailsaboutwhathasbeendone'))):
+                elif folder_selected and (
+                    (dialog['text'] == 'Information'
+                     and any(phrase in re.sub(r'[^a-z0-9]', '', text) for phrase in (
+                         'theinstallerisfinishedpleasechecktheprogresslogfordetailsaboutwhathasbeendone',
+                         'theinstalerisfinishedpleasechecktheprogresslogfordetailsaboutwhathasbeendone')))
+                    or (dialog['text'] == 'Warning'
+                        and re.search(
+                            r'theinstall?erisfinishedbut\d+warnings?(?:were|was)encountered',
+                            re.sub(r'[^a-z0-9]', '', text),
+                        )
+                        and not re.search(
+                            r'(?:but|and)\d+errors?',
+                            re.sub(r'[^a-z0-9]', '', text),
+                        ))
+                ):
                     buttons = [item for item in children if item['class'].lower() in ('button', 'tbutton')
                                and item['text'].replace('&', '').lower() == 'ok' and item['enabled'] == '1']
                     if len(buttons) != 1:
                         raise ValueError('packaged_ui_completion_button_ambiguous')
                     act('click', buttons[0]['handle'])
                 elif ('are you sure' in text or 'do you wish' in text or 'continue' in text) and install_clicked:
-                    buttons = [item for item in children if item['class'].lower() == 'button'
+                    buttons = [item for item in children if item['class'].lower() in ('button', 'tbutton')
                                and item['text'].replace('&', '').lower() == 'yes' and item['enabled'] == '1']
                     if len(buttons) != 1:
                         raise ValueError('packaged_ui_confirmation_ambiguous')

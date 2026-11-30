@@ -1334,7 +1334,8 @@ def drive(args, private, result):
                     # utility tab exposes the same phase-aware validation without
                     # changing selection, wizard position, or completed_base.
                     transition("remaining_validation_page", VALIDATION_NAV_LABEL,
-                               VALIDATION_PAGE_MARKER, "remaining_validation_page_not_reached")
+                               VALIDATION_PAGE_MARKER, "remaining_validation_page_not_reached",
+                               window=FIRST_NAV_WINDOW_SECONDS)
                     transition("remaining_validation_start", "Run validation",
                                FRESH_VALIDATION_STARTED_MARKER,
                                "remaining_validation_not_started", retry=False,

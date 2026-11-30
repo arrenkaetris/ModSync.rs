@@ -129,6 +129,7 @@ impl App {
         let scratch = self.scratch.clone();
         let budget = self.expanded_budget.clone();
         let case_insensitive = self.desktop.settings.case_insensitive_pathing;
+        let completed = self.completed_base.clone().unwrap_or_default();
         self.selection_panel.attempted = stamp.clone();
         self.selection_panel.cancelled = Arc::new(AtomicBool::new(false));
         let cancelled = self.selection_panel.cancelled.clone();
@@ -150,10 +151,11 @@ impl App {
                 }
                 let detected = Some(modsync::game::detect(&settings.roots.game));
                 let engine = Engine::new_with_case_insensitive_pathing(settings, case_insensitive)?;
-                let (outcome, availability) = engine.select_available(
+                let (outcome, availability) = engine.select_available_with_completed(
                     &mut guide.components,
                     detected,
                     action.unwrap_or(Action::EnforceGame),
+                    &completed,
                 )?;
                 let warnings = selection_messages(&guide.components, outcome);
                 let receipt = if receipt_requested {
