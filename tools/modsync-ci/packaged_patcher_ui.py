@@ -432,7 +432,7 @@ def interact(request, game):
         with helper.open('rb') as stream:
             report['control_helper_sha256'] = hashlib.file_digest(stream, 'sha256').hexdigest()
         report['control_source_sha256'] = hashlib.sha256(WINDOW_HELPER.encode()).hexdigest()
-        from PIL import ImageGrab
+        from PIL import Image, ImageGrab
         target = windows_path(executable)
 
         first_control = True
@@ -511,8 +511,23 @@ def interact(request, game):
                 children = [item for item in controls if item['root'] == dialog['handle'] and item['type'] == 'C']
                 text = ' '.join(item['text'] for item in children).lower()
                 if dialog['class'] == 'TMessageForm':
-                    result = subprocess.run(['tesseract', str(evidence / f'frame-{frames - 1:02d}.png'),
+                    frame_path = evidence / f'frame-{frames - 1:02d}.png'
+                    ocr_path = evidence / f'frame-{frames - 1:02d}-ocr.png'
+                    image = Image.open(frame_path)
+                    bbox = image.convert('RGB').getbbox()
+                    cropped = image.crop(bbox) if bbox else image
+                    upscaled = cropped.resize(
+                        (cropped.width * 2, cropped.height * 2),
+                        getattr(Image, 'Resampling', Image).LANCZOS,
+                    )
+                    upscaled.save(ocr_path)
+                    result = subprocess.run(['tesseract', str(ocr_path),
                                              'stdout', '--psm', '6'], capture_output=True, timeout=10)
+                    if result.returncode:
+                        raise ValueError('packaged_ui_dialog_ocr_failed')
+                    if not result.stdout.strip():
+                        result = subprocess.run(['tesseract', str(frame_path),
+                                                 'stdout', '--psm', '6'], capture_output=True, timeout=10)
                     if result.returncode or len(result.stdout) > 65536:
                         raise ValueError('packaged_ui_dialog_ocr_failed')
                     text += ' ' + result.stdout.decode('utf-8').lower()
@@ -544,6 +559,7 @@ def interact(request, game):
                         raise ValueError('packaged_ui_confirmation_ambiguous')
                     act('click', buttons[0]['handle'])
                 else:
+                    report['dialog_ocr_text'] = text[:2000]
                     raise ValueError('packaged_ui_unrecognized_dialog')
             else:
                 combos = [item for item in controls if 'combobox' in item['class'].lower() and item['enabled'] == '1']

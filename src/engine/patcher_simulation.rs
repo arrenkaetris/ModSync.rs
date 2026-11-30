@@ -156,11 +156,16 @@ impl Engine {
             let (_, section) = entries
                 .get(index)
                 .context("Patcher namespace index is out of range")?;
+            ensure!(
+                ini.section(section).is_some(),
+                "Selected patcher namespace section [{section}] is missing"
+            );
             let filename = ini
                 .field(section, "IniName")
+                .map(str::trim)
                 .filter(|value| !value.is_empty())
-                .context("Selected patcher namespace has no IniName")?;
-            let folder = ini.field(section, "DataPath").unwrap_or("");
+                .unwrap_or(odypatcher::patcher::namespaces::PatcherNamespace::DEFAULT_INI_FILENAME);
+            let folder = ini.field(section, "DataPath").map(str::trim).unwrap_or("");
             // INI values name the mod's own files and folders, never a pattern, so `[`
             // and `]` are literal, consistent with the InstallList names (the reference
             // simulation does not read namespaces.ini).

@@ -8,7 +8,7 @@ use std::{
     fs::{self},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{Mutex, atomic::AtomicBool},
+    sync::{Mutex, OnceLock, atomic::AtomicBool},
     time::SystemTime,
 };
 
@@ -35,8 +35,11 @@ pub(super) struct CachedAncestor {
 pub(super) struct SessionCache {
     pub(super) scanned: BTreeMap<PathBuf, (FileStamp, String, u64)>,
     pub(super) verified_objects: BTreeMap<String, (FileStamp, u64)>,
-    pub(super) validated_ancestors: BTreeMap<(String, String), CachedAncestor>,
 }
+
+type AncestorKey = (PathBuf, String, String);
+static VALIDATED_ANCESTORS: OnceLock<Mutex<BTreeMap<AncestorKey, CachedAncestor>>> =
+    OnceLock::new();
 
 pub(super) fn file_stamp(metadata: &fs::Metadata) -> FileStamp {
     let modified_ns = metadata
@@ -121,6 +124,48 @@ impl Store {
         };
         store.validate_location()?;
         Ok(store)
+    }
+
+    pub(super) fn cached_ancestor(
+        &self,
+        session_id: &str,
+        checkpoint_id: &str,
+        stamp: &FileStamp,
+        session_sha256: &str,
+    ) -> Option<CachedAncestor> {
+        VALIDATED_ANCESTORS
+            .get_or_init(|| Mutex::new(BTreeMap::new()))
+            .lock()
+            .expect("validated ancestor cache poisoned")
+            .get(&(
+                self.directory.clone(),
+                session_id.to_owned(),
+                checkpoint_id.to_owned(),
+            ))
+            .filter(|entry| entry.stamp == *stamp && entry.session_sha256 == session_sha256)
+            .cloned()
+    }
+
+    pub(super) fn cache_ancestor(
+        &self,
+        session_id: &str,
+        checkpoint_id: &str,
+        entry: CachedAncestor,
+    ) {
+        let mut cache = VALIDATED_ANCESTORS
+            .get_or_init(|| Mutex::new(BTreeMap::new()))
+            .lock()
+            .expect("validated ancestor cache poisoned");
+        if cache.len() < 10_000 {
+            cache.insert(
+                (
+                    self.directory.clone(),
+                    session_id.to_owned(),
+                    checkpoint_id.to_owned(),
+                ),
+                entry,
+            );
+        }
     }
 
     pub(super) fn validate_location(&self) -> Result<()> {

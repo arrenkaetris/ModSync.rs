@@ -174,16 +174,8 @@ impl Store {
                 "Checkpoint ancestry exceeds 64 GiB validation I/O budget"
             );
             if !entries.is_empty() && super::store::is_cacheable_stamp(&stamp) {
-                let cached = {
-                    let cache = self.session_cache.lock().expect("session cache poisoned");
-                    cache
-                        .validated_ancestors
-                        .get(&(session_id.to_owned(), checkpoint_id.clone()))
-                        .filter(|entry| {
-                            entry.stamp == stamp && entry.session_sha256 == session_sha256
-                        })
-                        .cloned()
-                };
+                let cached =
+                    self.cached_ancestor(session_id, &checkpoint_id, &stamp, &session_sha256);
                 if let Some(cached) = cached {
                     if let Some(child) = entries.last() {
                         ensure!(
@@ -271,20 +263,18 @@ impl Store {
             }
             let boundary = Boundary::capture(&checkpoint)?;
             if !entries.is_empty() && super::store::is_cacheable_stamp(&stamp) {
-                let mut cache = self.session_cache.lock().expect("session cache poisoned");
-                if cache.validated_ancestors.len() < 10_000 {
-                    cache.validated_ancestors.insert(
-                        (session_id.to_owned(), checkpoint_id.clone()),
-                        super::store::CachedAncestor {
-                            stamp,
-                            session_sha256: session_sha256.clone(),
-                            boundary: boundary.clone(),
-                            preparation: checkpoint.preparation.clone(),
-                            completed_len: length,
-                            initial_matches_session,
-                        },
-                    );
-                }
+                self.cache_ancestor(
+                    session_id,
+                    &checkpoint_id,
+                    super::store::CachedAncestor {
+                        stamp,
+                        session_sha256: session_sha256.clone(),
+                        boundary: boundary.clone(),
+                        preparation: checkpoint.preparation.clone(),
+                        completed_len: length,
+                        initial_matches_session,
+                    },
+                );
             }
             next = checkpoint.parent_id.clone();
             child_preparation = checkpoint.preparation.clone();

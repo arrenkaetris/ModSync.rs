@@ -528,6 +528,23 @@ impl Store {
         checkpoint: Option<&str>,
         flag: &AtomicBool,
     ) -> Result<VerificationReport> {
+        self.verify_inner(session, checkpoint, flag, false)
+    }
+    pub(super) fn verify_cached(
+        &self,
+        session: &str,
+        checkpoint: Option<&str>,
+        flag: &AtomicBool,
+    ) -> Result<VerificationReport> {
+        self.verify_inner(session, checkpoint, flag, true)
+    }
+    fn verify_inner(
+        &self,
+        session: &str,
+        checkpoint: Option<&str>,
+        flag: &AtomicBool,
+        cached: bool,
+    ) -> Result<VerificationReport> {
         self.validate_location()?;
         cancelled(flag)?;
         self.ensure_no_pending()?;
@@ -541,10 +558,17 @@ impl Store {
         }
         for (sha256, size) in &objects {
             cancelled(flag)?;
-            ensure!(
-                hash_file(&self.object_path(sha256)?, flag)? == (sha256.clone(), *size),
-                "Checkpoint object hash or length mismatch: {sha256}"
-            );
+            if cached {
+                self.verify_object_cached(sha256, *size, flag)
+                    .with_context(|| {
+                        format!("Checkpoint object hash or length mismatch: {sha256}")
+                    })?;
+            } else {
+                ensure!(
+                    hash_file(&self.object_path(sha256)?, flag)? == (sha256.clone(), *size),
+                    "Checkpoint object hash or length mismatch: {sha256}"
+                );
+            }
         }
         ensure!(
             self.read_head(session)? == head,

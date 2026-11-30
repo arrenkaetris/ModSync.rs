@@ -358,7 +358,7 @@ impl Store {
                 .context("Session has no remaining component")?
                 .clone()
         };
-        self.verify(&expected.session_id, Some(&expected.checkpoint_id), flag)?;
+        self.verify_cached(&expected.session_id, Some(&expected.checkpoint_id), flag)?;
         ensure!(
             self.scan(&self.roots.mods, flag)? == parent.mods
                 && self.scan(&self.roots.game, flag)? == parent.game

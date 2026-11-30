@@ -138,6 +138,26 @@ pub fn unpack(
 ) -> Result<Vec<Entry>> {
     process(path, name, options, cancelled, true, false).map(|result| result.files)
 }
+/// Unpack regular files like [`unpack`] and also return explicit directory
+/// entries from the archive as validated relative paths.
+pub(crate) fn unpack_with_directories(
+    path: &Path,
+    name: &Path,
+    options: &Options,
+    cancelled: &AtomicBool,
+) -> Result<(Vec<Entry>, Vec<PathBuf>)> {
+    let result = process(path, name, options, cancelled, true, true)?;
+    let mut directories = Vec::new();
+    for entry in result.original_entries {
+        if entry.is_directory {
+            let relative = literal_relative(entry.path.trim_end_matches('/'))?;
+            if !relative.as_os_str().is_empty() {
+                directories.push(relative);
+            }
+        }
+    }
+    Ok((result.files, directories))
+}
 pub fn verify(path: &Path, name: &Path, options: &Options, cancelled: &AtomicBool) -> Result<()> {
     process(path, name, options, cancelled, false, false).map(|_| ())
 }

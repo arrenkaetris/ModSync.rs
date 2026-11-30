@@ -60,8 +60,15 @@ jobs:
         run: sudo rm -rf -- /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - name: Install archive tools
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends age 7zip 7zip-rar unrar megatools libarchive-tools
+          for attempt in 1 2 3; do
+            if sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends age 7zip 7zip-rar unrar megatools libarchive-tools; then
+              break
+            fi
+            if [[ "$attempt" -eq 3 ]]; then
+              exit 1
+            fi
+            sleep 10
+          done
           if [[ -n "$DIAGNOSTICS_ENCRYPTION_RECIPIENT" ]]; then
             age --encrypt --recipient "$DIAGNOSTICS_ENCRYPTION_RECIPIENT" </dev/null >/dev/null
           fi

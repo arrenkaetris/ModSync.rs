@@ -4275,12 +4275,24 @@ impl Engine {
                             Ok(_) => bail!("ExtractTo requires a physically fresh owned slot"),
                         }
                     }
-                    let entries = archive::unpack(
-                        content.path()?,
-                        &source,
-                        &self.settings.archive,
-                        &self.settings.cancelled,
-                    )?;
+                    let (entries, directories) = if i.action == "ExtractTo" {
+                        archive::unpack_with_directories(
+                            content.path()?,
+                            &source,
+                            &self.settings.archive,
+                            &self.settings.cancelled,
+                        )?
+                    } else {
+                        (
+                            archive::unpack(
+                                content.path()?,
+                                &source,
+                                &self.settings.archive,
+                                &self.settings.cancelled,
+                            )?,
+                            Vec::new(),
+                        )
+                    };
                     if i.action == "ExtractTo" {
                         ensure!(
                             !entries.is_empty(),
@@ -4294,8 +4306,59 @@ impl Engine {
                             fs::create_dir(&dest)?;
                             self.settings.roots.check(&dest)?;
                         }
-                        self.directories
-                            .insert(self.path_policy.key(&dest), dest.clone());
+                        let dest_key = self.path_policy.key(&dest);
+                        self.directories.insert(dest_key.clone(), dest.clone());
+                        for relative_dir in directories {
+                            self.check_cancelled()?;
+                            let target = self.actual(&dest.join(relative_dir));
+                            self.settings.roots.check(&target)?;
+                            self.path_policy.check_spelling(
+                                &self.settings.roots.mods,
+                                &target,
+                                &self.settings.cancelled,
+                            )?;
+                            let mut ancestor = Some(target.as_path());
+                            let mut missing = Vec::new();
+                            while let Some(dir) = ancestor {
+                                ensure!(
+                                    !self.files.contains_key(&self.path_policy.key(dir)),
+                                    "File blocks destination directory: {}",
+                                    dir.display()
+                                );
+                                let key = self.path_policy.key(dir);
+                                if key == dest_key {
+                                    break;
+                                }
+                                if !self.directories.contains_key(&key) {
+                                    missing.push(dir.to_path_buf());
+                                }
+                                ancestor = dir.parent();
+                            }
+                            missing.reverse();
+                            for dir in missing {
+                                self.check_cancelled()?;
+                                if self.install {
+                                    self.settings.roots.check(&dir)?;
+                                    match fs::create_dir(&dir) {
+                                        Ok(()) => {}
+                                        Err(error)
+                                            if error.kind()
+                                                == std::io::ErrorKind::AlreadyExists =>
+                                        {
+                                            let metadata = fs::symlink_metadata(&dir)?;
+                                            ensure!(
+                                                metadata.is_dir()
+                                                    && !metadata.file_type().is_symlink(),
+                                                "ExtractTo directory changed type"
+                                            );
+                                        }
+                                        Err(error) => return Err(error.into()),
+                                    }
+                                    self.settings.roots.check(&dir)?;
+                                }
+                                self.directories.insert(self.path_policy.key(&dir), dir);
+                            }
+                        }
                     }
                     // ExtractTo is raw extraction only. The legacy action retains
                     // its automatic configured FOMOD copies without alteration.

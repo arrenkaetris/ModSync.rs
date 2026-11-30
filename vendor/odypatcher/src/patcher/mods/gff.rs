@@ -568,12 +568,31 @@ fn is_signed_integer(text: &str) -> bool {
     is_ascii_digits(text.strip_prefix('-').unwrap_or(text))
 }
 
-/// `^-?[0-9]+(?:[.,][0-9]+)?$`.
+/// `^[+-]?(?:[0-9]+(?:[.,][0-9]*)?|[.,][0-9]+)(?:[eE][+-]?[0-9]+)?$`.
 fn is_float_text(text: &str) -> bool {
-    let body = text.strip_prefix('-').unwrap_or(text);
-    match body.find(['.', ',']) {
-        Some(index) => is_ascii_digits(&body[..index]) && is_ascii_digits(&body[index + 1..]),
-        None => is_ascii_digits(body),
+    let body = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let (mantissa, exponent) = match body.find(['e', 'E']) {
+        Some(index) => (&body[..index], Some(&body[index + 1..])),
+        None => (body, None),
+    };
+    if let Some(exp) = exponent {
+        let exp_digits = exp.strip_prefix(['-', '+']).unwrap_or(exp);
+        if !is_ascii_digits(exp_digits) {
+            return false;
+        }
+    }
+    match mantissa.find(['.', ',']) {
+        Some(index) => {
+            let whole = &mantissa[..index];
+            let frac = &mantissa[index + 1..];
+            if whole.is_empty() && frac.is_empty() {
+                false
+            } else {
+                (whole.is_empty() || is_ascii_digits(whole))
+                    && (frac.is_empty() || is_ascii_digits(frac))
+            }
+        }
+        None => is_ascii_digits(mantissa),
     }
 }
 
@@ -610,7 +629,10 @@ pub fn parse_float(value: &GffValue) -> Option<f64> {
             if !is_float_text(text) {
                 return None;
             }
-            text.replace(',', ".").parse::<f64>().ok()
+            text.replace(',', ".")
+                .parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite())
         }
     }
 }
