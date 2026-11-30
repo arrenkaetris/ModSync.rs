@@ -126,7 +126,11 @@ impl NamespaceReader {
             let mut namespace = PatcherNamespace::new(&ini_filename, &info_filename);
 
             // optional
-            let data_path = section.get("DataPath").unwrap_or("").trim().replace('\\', "/");
+            let data_path = section
+                .get("DataPath")
+                .unwrap_or("")
+                .trim()
+                .replace('\\', "/");
             namespace.data_folderpath = PathBuf::from(data_path);
             namespace.name = section.get("Name").unwrap_or("").trim().to_string();
             namespace.description = section.get("Description").unwrap_or("").to_string();

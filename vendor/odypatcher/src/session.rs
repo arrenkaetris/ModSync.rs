@@ -165,7 +165,11 @@ impl Session {
 
     /// Full path of the instruction file.
     pub fn ini_path(&self) -> PathBuf {
-        case_sensitive_path(&self.tslpatchdata_path.join(self.namespace.changes_filepath()))
+        case_sensitive_path(
+            &self
+                .tslpatchdata_path
+                .join(self.namespace.changes_filepath()),
+        )
     }
 
     /// Full path of the description file.
