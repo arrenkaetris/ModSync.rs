@@ -2580,11 +2580,11 @@ fn dispatch(command: Option<Action>, case_insensitive_pathing: bool) -> Result<(
                 use std::io::Read;
                 let mut bytes = Vec::new();
                 std::io::stdin()
-                    .take(8 * 1024 * 1024 + 1)
+                    .take(32 * 1024 * 1024 + 1)
                     .read_to_end(&mut bytes)?;
                 ensure!(
-                    bytes.len() <= 8 * 1024 * 1024,
-                    "Conversion input exceeds 8 MiB"
+                    bytes.len() <= 32 * 1024 * 1024,
+                    "Conversion input exceeds 32 MiB"
                 );
                 // The qualified UTF-8 console path retains replacement characters;
                 // file ingestion separately replaces them with underscores.

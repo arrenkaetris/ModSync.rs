@@ -3,7 +3,7 @@ use super::keys::Format;
 use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::Value;
 
-const MAX_OUTPUT: usize = 8 * 1024 * 1024;
+const MAX_OUTPUT: usize = 32 * 1024 * 1024;
 const MAX_FIELD_ITEMS: usize = 4096;
 const MAX_ITEMS: usize = 100_000;
 
@@ -31,7 +31,7 @@ impl Context {
             .ok_or_else(|| anyhow::anyhow!("Text intake size overflow"))?;
         ensure!(
             self.bytes <= MAX_OUTPUT,
-            "Generated guide text exceeds 8 MiB"
+            "Generated guide text exceeds 32 MiB"
         );
         Ok(())
     }

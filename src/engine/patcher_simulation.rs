@@ -204,7 +204,8 @@ impl Engine {
             "Patcher simulation is only available during virtual execution"
         );
         if self.exact_patcher_prediction
-            || contract.is_some_and(|contract| contract.requires_exact_prediction())
+            || (!self.unobserved_external_installer_effects
+                && contract.is_some_and(|contract| contract.requires_exact_prediction()))
         {
             return self.predict_native_patcher(base, destination, arguments, contract, emit);
         }
@@ -281,7 +282,7 @@ impl Engine {
                 continue;
             }
             ensure!(
-                is_mod_path(container),
+                is_mod_path(container) || self.unobserved_external_installer_effects,
                 "InstallList capsule is missing and the patcher cannot create it: {}",
                 container.display()
             );

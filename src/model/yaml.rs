@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 use std::{collections::BTreeMap, mem::MaybeUninit};
 use unsafe_libyaml as unsafe_sys;
 
-const BYTES: usize = 8 * 1024 * 1024;
+const BYTES: usize = 32 * 1024 * 1024;
 const WORK: usize = 100_000;
 const DEPTH: usize = 128;
 

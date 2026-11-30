@@ -602,6 +602,7 @@ pub struct Engine {
     files: BTreeMap<String, (PathBuf, Content)>,
     authoring_inputs: Vec<(PathBuf, PathBuf)>,
     exact_patcher_prediction: bool,
+    unobserved_external_installer_effects: bool,
     filesystem_trace: Option<filesystem_trace::Trace>,
     directories: BTreeMap<String, PathBuf>,
     selection_directory_stamps: BTreeMap<PathBuf, String>,
@@ -842,6 +843,7 @@ impl Engine {
             files: BTreeMap::new(),
             authoring_inputs: Vec::new(),
             exact_patcher_prediction: false,
+            unobserved_external_installer_effects: false,
             filesystem_trace: None,
             directories: BTreeMap::new(),
             selection_directory_stamps: BTreeMap::new(),
@@ -3122,6 +3124,7 @@ impl Engine {
 
     fn load_selection(&mut self, guide: &Guide) {
         self.completed_source_definitions.clear();
+        self.unobserved_external_installer_effects = false;
         self.supplemental_source_guide = Some(guide.clone());
         self.selected = selected_guid_keys(guide);
         self.selected_names = guide
@@ -3330,7 +3333,7 @@ impl Engine {
                     self.trace_instruction(c, n + 1, instruction, true)?;
                     continue;
                 }
-                if unobserved_external_game_effects
+                if (unobserved_external_game_effects || self.unobserved_external_installer_effects)
                     && self.defer_external_game_delete(instruction)?
                 {
                     emit(Event {
@@ -4857,6 +4860,9 @@ impl Engine {
         for path in paths {
             self.check_cancelled()?;
             self.process_path(i, &path, &arguments, None, emit)?;
+        }
+        if !self.install {
+            self.unobserved_external_installer_effects = true;
         }
         Ok(())
     }

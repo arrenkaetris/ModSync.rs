@@ -19,7 +19,7 @@ const REVISION: &str = "67dc5fd8da6abde324c51d32eee3d04687070dd6";
 const HRMENUS: &str = "6c3c7165-297e-80eb-b9f8-d47506dab2d5";
 const GALAXY: &str = "7c11497d-de47-8eee-b80a-967b984a2822";
 const FOURGB: &str = "267b10d2-bab0-8e3a-a258-f9b6d6f9d71b";
-const INPUT_LIMIT: u64 = 8 * 1024 * 1024;
+const INPUT_LIMIT: u64 = 32 * 1024 * 1024;
 const EXPANDED_LIMIT: u64 = 256 * 1024 * 1024;
 const GAPS: &[&str] = &[];
 

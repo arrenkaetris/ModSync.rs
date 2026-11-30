@@ -22,9 +22,9 @@ use std::{
 };
 mod authority;
 mod decoder;
-const MAX_EXPANDED: u64 = 512 * 1024 * 1024;
+const MAX_EXPANDED: u64 = 1024 * 1024 * 1024;
 const MAX_MEMBER: u64 = 128 * 1024 * 1024;
-const MAX_ENTRIES: usize = 10000;
+const MAX_ENTRIES: usize = 25000;
 const UNIFORM: &str = "231ca858a5c354c3a76f8408b06256376930bcc999e8967491b1bc750547abe0";
 
 #[derive(Clone, Serialize, PartialEq, Eq)]

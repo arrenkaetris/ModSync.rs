@@ -16,7 +16,7 @@ pub(crate) struct ValueBudget {
     nodes: usize,
 }
 
-const MAX_LOGICAL_BYTES: usize = 8 * 1024 * 1024;
+const MAX_LOGICAL_BYTES: usize = 32 * 1024 * 1024;
 // A complete guide includes thousands of instructions and their verified source
 // records. Keep a global work bound while the independent 8 MiB logical-byte
 // and 128-level depth bounds still apply before serializer allocation.
@@ -40,7 +40,7 @@ impl ValueBudget {
             .ok_or_else(|| anyhow::anyhow!("Guide document logical size overflow"))?;
         ensure!(
             self.bytes <= MAX_LOGICAL_BYTES,
-            "Guide document logical size exceeds 8 MiB across this save"
+            "Guide document logical size exceeds 32 MiB across this save"
         );
         Ok(())
     }

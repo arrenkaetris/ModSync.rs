@@ -15,7 +15,7 @@ use std::{
 
 const MAX_RESOURCES: usize = 4096;
 const MAX_NAMES: usize = 4096;
-const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_NAME_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Serialize)]
@@ -42,7 +42,7 @@ pub struct Report {
 pub fn resolve(guide: &Guide, nexus_key: Option<String>, cancelled: &AtomicBool) -> Result<Report> {
     ensure!(
         serde_json::to_vec(guide)?.len() <= MAX_INPUT_BYTES,
-        "Filename discovery guide exceeds 8 MiB"
+        "Filename discovery guide exceeds 32 MiB"
     );
     ensure!(
         guide.components.len() <= MAX_RESOURCES,

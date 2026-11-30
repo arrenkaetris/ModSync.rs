@@ -306,7 +306,7 @@ impl Guide {
     ) -> Result<Self> {
         ensure!(
             text.len() as u64 <= text::GUIDE_LIMIT,
-            "Guide exceeds 8 MiB"
+            "Guide exceeds 32 MiB"
         );
         let text = text.trim_start_matches('\u{feff}');
         let format = format.trim().to_ascii_lowercase();
