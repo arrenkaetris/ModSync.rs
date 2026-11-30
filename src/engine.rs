@@ -3229,7 +3229,10 @@ impl Engine {
             {
                 let key = crate::guid::key_ascii(&predecessor);
                 ensure!(
-                    actual_install || self.exact_patcher_prediction || external_owner,
+                    actual_install
+                        || self.exact_patcher_prediction
+                        || external_owner
+                        || self.settings.patcher_engine == PatcherEngine::OdyPatcher,
                     "Supplemental prerequisites require exact native prediction or authenticated external presence validation before source effects"
                 );
                 if actual_install {
@@ -4579,7 +4582,6 @@ impl Engine {
                 let mut alternatives = BTreeSet::new();
                 for (path, _) in self.files.values() {
                     budget.charge(1)?;
-                    budget.text(&path.to_string_lossy())?;
                     let parent = path.parent().context("DelDuplicate file has no parent")?;
                     let parent_key = self.path_policy.key(parent);
                     // Descendants participate, but duplicate identity never crosses
@@ -4587,6 +4589,7 @@ impl Engine {
                     if parent_key != directory_key && !parent_key.starts_with(&descendant_prefix) {
                         continue;
                     }
+                    budget.text(&path.to_string_lossy())?;
                     self.settings.roots.check(path)?;
                     ensure!(
                         candidates.len() < 100_000,

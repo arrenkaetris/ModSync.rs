@@ -154,6 +154,11 @@ fn core(component: &Component) -> Result<Value> {
     }
     Ok(value)
 }
+pub(super) fn owner_metadata(guid: &str) -> Result<Option<(String, String, String)>> {
+    Ok(originals()?
+        .get(guid)
+        .map(|o| (o.game.clone(), o.guide_sha.clone(), o.plan_sha.clone())))
+}
 pub(super) fn context(component: &Component) -> Result<Option<Context>> {
     let bindings = [
         "AuthoredRecipeBinding",

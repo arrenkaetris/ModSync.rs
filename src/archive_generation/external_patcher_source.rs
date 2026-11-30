@@ -451,6 +451,148 @@ fn selection(slot: &Slot, executable: &str, namespace: Option<usize>) -> Result<
     }
 }
 
+fn resolve_reviewed_archive_patcher(
+    component: &Component,
+    instruction: &Instruction,
+    operation_index: usize,
+    mods_root: &Path,
+    options: &archive::Options,
+    cancelled: &AtomicBool,
+) -> Result<Option<ExternalPatcherSource>> {
+    let Some(review) = component.metadata.get("DraftReview") else {
+        return Ok(None);
+    };
+    if review.get("Generator").and_then(Value::as_str) != Some("resolved-filenames") {
+        return Ok(None);
+    }
+    ensure!(
+        review.get("RequiresReview").and_then(Value::as_bool) == Some(false),
+        "Resolved external archive patcher still requires review"
+    );
+    let Some((game, guide_sha, plan_sha)) = authority::owner_metadata(&component.guid)? else {
+        return Ok(None);
+    };
+    let derivation = review
+        .get("Derivation")
+        .context("Resolved external archive derivation absent")?;
+    let verification = review
+        .get("Verification")
+        .context("Resolved external archive verification absent")?;
+    let filename = derivation
+        .get("Filename")
+        .and_then(Value::as_str)
+        .context("Resolved external archive filename absent")?;
+    let digest = derivation
+        .get("Sha256")
+        .and_then(Value::as_str)
+        .context("Resolved external archive sha256 absent")?;
+    let expected_bytes = derivation
+        .get("Bytes")
+        .and_then(Value::as_u64)
+        .context("Resolved external archive byte count absent")?;
+    ensure!(
+        verification.get("ArchiveFilename").and_then(Value::as_str) == Some(filename)
+            && verification.get("ArchiveSha256").and_then(Value::as_str) == Some(digest),
+        "Resolved external archive derivation/verification mismatch"
+    );
+    ensure!(
+        instruction.source.len() == 1,
+        "Resolved external patcher instruction must name one source"
+    );
+    let normalized = instruction.source[0].replace('\\', "/");
+    let after_root = ["<<modDirectory>>/", "<modDirectory>/"]
+        .into_iter()
+        .find_map(|prefix| {
+            normalized
+                .get(..prefix.len())
+                .filter(|head| head.eq_ignore_ascii_case(prefix))
+                .map(|_| &normalized[prefix.len()..])
+        })
+        .context("Resolved external patcher source must live under modDirectory")?;
+    let stem = Path::new(filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .context("Resolved external archive missing stem")?;
+    let stem_prefix = format!("{stem}/");
+    let executable_rel = after_root
+        .get(..stem_prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(&stem_prefix))
+        .map(|_| &after_root[stem_prefix.len()..])
+        .context("Resolved external patcher source path differs from archive stem")?;
+    ensure!(
+        Path::new(executable_rel)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe")),
+        "Resolved external patcher source must target an executable"
+    );
+    let namespace = if instruction.arguments.trim().is_empty() {
+        None
+    } else {
+        Some(
+            instruction
+                .arguments
+                .trim()
+                .parse::<usize>()
+                .context("Invalid resolved external patcher namespace argument")?,
+        )
+    };
+    let root = super::resolved::local_root(mods_root)?;
+    let scratch = options
+        .scratch_dir
+        .clone()
+        .unwrap_or_else(std::env::temp_dir);
+    ordinary(&fs::symlink_metadata(&scratch)?, true)?;
+    let scratch = scratch.canonicalize()?;
+    ensure!(
+        !scratch.starts_with(&root),
+        "External source scratch must be outside mods root"
+    );
+    let (body, pin) = snapshot(&root, filename, digest, &scratch, cancelled)?;
+    ensure!(
+        pin.bytes == expected_bytes,
+        "Resolved external archive size differs"
+    );
+    let native = format!(
+        "<<modDirectory>>/.modsync-reviewed-{}-slot0",
+        component.guid
+    );
+    let slot = decoder::decode_slot(body.path(), pin, &scratch, options, cancelled, native)?;
+    let installer = member(&slot.members, executable_rel)?;
+    let executable = installer.path.clone();
+    let (ini, namespace_member) = selection(&slot, &executable, namespace)?;
+    let provenance = json!({
+        "Policy": "fresh-resolved-external-package-v1",
+        "ComponentGuid": component.guid,
+        "InstructionIndex": operation_index,
+        "Game": game,
+        "GuideSha256": guide_sha,
+        "PlanSha256": plan_sha,
+        "Archive": slot.archive,
+        "PackageManifest": slot.members.values().collect::<Vec<_>>(),
+        "PackageManifestSha256": sha(&serde_json::to_vec(&slot.members.values().collect::<Vec<_>>())?),
+        "Executable": installer,
+        "NamespaceMember": namespace_member,
+        "RawSelectedINI": member(&slot.members, &ini)?
+    });
+    let witness = ExternalPatcherSource {
+        component_guid: component.guid.clone(),
+        operation_index,
+        game: if game == "k1" {
+            odypatcher::Game::K1
+        } else {
+            odypatcher::Game::K2
+        },
+        tree: slot.tree,
+        executable: literal(&executable)?,
+        namespace,
+        ini: literal(&ini)?,
+        members: slot.members,
+        provenance,
+    };
+    witness.verify_staged_original(witness.original_package_root(), cancelled)?;
+    Ok(Some(witness))
+}
+
 /// Authenticate a real selected run against immutable original context and a
 /// freshly snapshotted whole archive. No external program is invoked here.
 pub(crate) fn resolve(
@@ -467,7 +609,14 @@ pub(crate) fn resolve(
     }
     ensure!(component.instructions.get(operation_index).is_some_and(|i| serde_json::to_value(i).ok() == serde_json::to_value(instruction).ok()), "External source run differs from component ordinal");
     let Some(context) = authority::context(component)? else {
-        return Ok(None);
+        return resolve_reviewed_archive_patcher(
+            component,
+            instruction,
+            operation_index,
+            mods_root,
+            options,
+            cancelled,
+        );
     };
     let root = super::resolved::local_root(mods_root)?;
     let scratch = options
@@ -597,7 +746,13 @@ pub(crate) fn verify_component_original(
     ]
     .iter()
     .any(|key| component.metadata.contains_key(*key));
-    if !claimed
+    let resolved_filenames = component
+        .metadata
+        .get("DraftReview")
+        .and_then(|d| d.get("Generator"))
+        .and_then(Value::as_str)
+        == Some("resolved-filenames");
+    if !(claimed || resolved_filenames)
         || !component
             .instructions
             .iter()

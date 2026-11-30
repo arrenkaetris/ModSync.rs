@@ -10,7 +10,7 @@ use std::{
 const BYTE_LIMIT: usize = 8 * 1024 * 1024;
 const LINE_LIMIT: usize = 256 * 1024;
 const ROW_LIMIT: usize = 100_000;
-const WORK_LIMIT: usize = 2_000_000;
+const WORK_LIMIT: usize = 10_000_000;
 
 pub(super) struct Budget<'a> {
     cancelled: &'a AtomicBool,
@@ -32,7 +32,7 @@ impl<'a> Budget<'a> {
             .ok_or_else(|| anyhow::anyhow!("Cleanup work overflow"))?;
         ensure!(
             self.work <= WORK_LIMIT,
-            "Cleanup exceeds 2 million work units"
+            "Cleanup exceeds 10 million work units"
         );
         Ok(())
     }
