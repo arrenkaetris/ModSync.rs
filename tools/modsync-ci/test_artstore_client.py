@@ -294,6 +294,40 @@ class ListingTests(ClientTestCase):
         everything = self.client.list_artifacts(include_expired=True)
         self.assertEqual(sorted(item["id"] for item in everything), [1, 2, 3])
 
+    def test_total_count_drift_without_rel_next_succeeds(self):
+        for index in range(1, 104):
+            self.api.add(index, "blob-%d" % index)
+
+        def page_responder(handler, record):
+            page = int(record["query"]["page"][0])
+            window = self.api.artifacts[(page - 1) * 100 : page * 100]
+            link = (
+                '<https://api.github.com/artifacts?page=2>; rel="next"'
+                if page == 1
+                else '<https://api.github.com/artifacts?page=1>; rel="prev"'
+            )
+            send(handler, 200, {"total_count": 105, "artifacts": window}, {"Link": link})
+
+        self.api.override(lambda r: r["method"] == "GET" and r["path"] == BASE, page_responder, times=2)
+        result = self.client.list_artifacts()
+        self.assertEqual(len(result), 103)
+
+    def test_short_page_with_rel_next_raises_incomplete_listing(self):
+        for index in range(1, 4):
+            self.api.add(index, "blob-%d" % index)
+
+        def short_responder(handler, _record):
+            send(
+                handler,
+                200,
+                {"total_count": 105, "artifacts": self.api.artifacts},
+                {"Link": '<https://api.github.com/artifacts?page=2>; rel="next"'},
+            )
+
+        self.api.override(lambda r: r["method"] == "GET" and r["path"] == BASE, short_responder, times=1)
+        with self.assertRaisesRegex(ArtifactError, "incomplete listing"):
+            self.client.list_artifacts()
+
 
 class RedirectAndDownloadTests(ClientTestCase):
     def test_resolve_url_does_not_follow_redirect(self):

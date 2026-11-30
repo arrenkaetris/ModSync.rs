@@ -389,16 +389,20 @@ class ArtifactsClient:
             with self._request("GET", url, auth=True) as reply:
                 if reply.status != 200:
                     raise self._error_for(reply, "list artifacts")
+                link = reply.headers.get("Link") or ""
+                has_next = 'rel="next"' in link
                 payload = self._json(reply, "list artifacts")
             batch = payload.get("artifacts") or []
             for artifact in batch:
                 found[artifact.get("id")] = artifact
             total = payload.get("total_count")
             if len(batch) < self._per_page:
-                if isinstance(total, int) and len(found) < total:
+                if has_next:
                     raise ArtifactError("list artifacts: incomplete listing")
                 break
-            if isinstance(total, int) and len(found) >= total:
+            if not has_next and isinstance(total, int) and len(found) >= total:
+                break
+            if link and not has_next:
                 break
             page += 1
         else:
