@@ -121,10 +121,16 @@ impl Store {
         let mut verified = BTreeMap::new();
         let mut documents = Vec::new();
         let mut total = 0;
-        for (session, head, history) in &lineage {
+        let last_index = lineage.len().saturating_sub(1);
+        for (index, (session, head, history)) in lineage.iter().enumerate() {
             cancelled(flag)?;
+            let status_ok = if index == last_index {
+                head.status == "Complete"
+            } else {
+                matches!(head.status.as_str(), "Complete" | "Detached")
+            };
             ensure!(
-                head.status == "Complete" && head.finalization_receipt.is_some(),
+                status_ok && head.finalization_receipt.is_some(),
                 "History export requires every lineage session to be finalized"
             );
             for boundary in &history.entries {

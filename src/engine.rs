@@ -2651,7 +2651,27 @@ impl Engine {
             self.checkpoint_resume.is_none() || self.component_checkpoints,
             "Checkpoint resume requires component checkpoints"
         );
-        let resume_plan = if let Some(request) = &self.checkpoint_resume {
+        let effective_resume = if let Some(request) = &self.checkpoint_resume {
+            Some((request.clone(), false))
+        } else {
+            recovery::ensure_clean(&self.settings.roots)?;
+            if self.component_checkpoints && !self.completed.is_empty() {
+                crate::checkpoint::Store::open(&self.settings.roots)?
+                    .completion_expected_head()?
+                    .map(|expected| {
+                        (
+                            crate::checkpoint::ResumeRequest {
+                                expected,
+                                accept_source_changes: false,
+                            },
+                            true,
+                        )
+                    })
+            } else {
+                None
+            }
+        };
+        let resume_plan = if let Some((request, require_exact_prefix)) = effective_resume {
             let definitions = guide
                 .ordered()?
                 .iter()
@@ -2666,7 +2686,7 @@ impl Engine {
             let store = crate::checkpoint::Store::open(&self.settings.roots)?;
             let backend_binding = self.checkpoint_backend_binding(guide)?;
             let plan = store.resume_plan_with_backend(
-                request,
+                &request,
                 &definitions,
                 &participants,
                 backend_binding.as_ref(),
@@ -2683,10 +2703,17 @@ impl Engine {
                         .context("Resume prefix has no component Guid")
                 })
                 .collect::<Result<BTreeSet<_>>>()?;
-            ensure!(
-                self.completed.is_subset(&completed),
-                "Requested phase prefix advances beyond the checkpoint resume boundary"
-            );
+            if require_exact_prefix {
+                ensure!(
+                    self.completed == completed,
+                    "Requested phase prefix differs from the finalized checkpoint session"
+                );
+            } else {
+                ensure!(
+                    self.completed.is_subset(&completed),
+                    "Requested phase prefix advances beyond the checkpoint resume boundary"
+                );
+            }
             self.completed = completed;
             if !plan.source_changes.is_empty() || plan.source_root_mode_changed {
                 emit(Event {
@@ -2702,7 +2729,6 @@ impl Engine {
             }
             Some(plan)
         } else {
-            recovery::ensure_clean(&self.settings.roots)?;
             None
         };
         // C#'s install runs the full validation pipeline first, whose Environment

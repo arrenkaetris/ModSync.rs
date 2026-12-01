@@ -436,15 +436,17 @@ impl Engine {
             );
             let key = self.path_policy.key(&logical);
             ensure!(after.insert(key.clone()), "Galaxy output contains aliases");
-            let metadata = entry.metadata()?;
             #[cfg(unix)]
-            let untouched = before_stamps.get(&key).filter(|(rel, sz, _hex, stamp)| {
-                rel == &relative_slash
-                    && *sz == metadata.len()
-                    && stamp.is_some_and(|s| {
-                        s == super::reviewed_patcher::FileStamp::from_metadata(&metadata)
-                    })
-            });
+            let untouched = {
+                let metadata = entry.metadata()?;
+                before_stamps.get(&key).filter(|(rel, sz, _hex, stamp)| {
+                    rel == &relative_slash
+                        && *sz == metadata.len()
+                        && stamp.is_some_and(|s| {
+                            s == super::reviewed_patcher::FileStamp::from_metadata(&metadata)
+                        })
+                })
+            };
             #[cfg(not(unix))]
             let untouched: Option<&(String, u64, String, Option<()>)> = None;
             if let Some((_, size, sha256_hex, _)) = untouched {

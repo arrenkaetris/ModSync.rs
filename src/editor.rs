@@ -21,12 +21,15 @@ pub fn load_operations(path: &std::path::Path) -> Result<Vec<EditOperation>> {
 
 pub fn read_document(path: &std::path::Path) -> Result<String> {
     use std::io::Read;
-    const LIMIT: u64 = 8 * 1024 * 1024;
+    const LIMIT: u64 = 32 * 1024 * 1024;
     let mut bytes = Vec::new();
     crate::paths::open_regular_read(path)?
         .take(LIMIT + 1)
         .read_to_end(&mut bytes)?;
-    anyhow::ensure!(bytes.len() as u64 <= LIMIT, "Editor document exceeds 8 MiB");
+    anyhow::ensure!(
+        bytes.len() as u64 <= LIMIT,
+        "Editor document exceeds 32 MiB"
+    );
     Ok(String::from_utf8(bytes)?)
 }
 

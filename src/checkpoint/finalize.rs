@@ -157,9 +157,7 @@ impl Store {
         Ok(())
     }
 
-    /// Return the committed K2 preparation binding from a finalized completion
-    /// receipt's checkpoint session, if any.
-    pub fn completion_preparation(&self) -> Result<Option<serde_json::Value>> {
+    fn verified_completion_head(&self) -> Result<Option<ExpectedHead>> {
         use std::io::Read;
         let path = recovery::state_dir(&self.roots).join("completion.json");
         let file = match crate::paths::open_regular_read(&path) {
@@ -196,9 +194,37 @@ impl Store {
             head.status == "Complete"
                 && head.checkpoint_id == identity.checkpoint_id
                 && head.generation == identity.generation,
-            "Completed preparation session is not finalized at its recorded HEAD"
+            "Completed checkpoint session is not finalized at its recorded HEAD"
         );
-        let inspected = self.inspect(&identity.session_id, Some(&identity.checkpoint_id))?;
+        let retained = head
+            .finalization_receipt
+            .as_ref()
+            .context("Completed checkpoint has no finalization receipt")?;
+        ensure!(
+            retained.sha256 == format!("{:x}", Sha256::digest(&bytes))
+                && retained.size == bytes.len() as u64,
+            "Completion receipt differs from retained checkpoint authority"
+        );
+        Ok(Some(ExpectedHead {
+            session_id: identity.session_id.clone(),
+            checkpoint_id: identity.checkpoint_id.clone(),
+            generation: identity.generation,
+        }))
+    }
+
+    /// Return the finalized checkpoint head recorded in a completed install
+    /// receipt, if any.
+    pub fn completion_expected_head(&self) -> Result<Option<ExpectedHead>> {
+        self.verified_completion_head()
+    }
+
+    /// Return the committed K2 preparation binding from a finalized completion
+    /// receipt's checkpoint session, if any.
+    pub fn completion_preparation(&self) -> Result<Option<serde_json::Value>> {
+        let Some(expected) = self.verified_completion_head()? else {
+            return Ok(None);
+        };
+        let inspected = self.inspect(&expected.session_id, Some(&expected.checkpoint_id))?;
         Ok(inspected.checkpoint.preparation)
     }
 

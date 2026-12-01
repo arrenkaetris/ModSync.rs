@@ -238,13 +238,16 @@ pub(crate) fn run(args: EasyArgs) -> Result<()> {
         } => {
             let operations = if operations == std::path::Path::new("-") {
                 use std::io::Read;
-                const LIMIT: u64 = 8 * 1024 * 1024;
+                const LIMIT: u64 = 32 * 1024 * 1024;
                 let mut bytes = Vec::new();
                 std::io::stdin()
                     .lock()
                     .take(LIMIT + 1)
                     .read_to_end(&mut bytes)?;
-                ensure!(bytes.len() as u64 <= LIMIT, "Editor document exceeds 8 MiB");
+                ensure!(
+                    bytes.len() as u64 <= LIMIT,
+                    "Editor document exceeds 32 MiB"
+                );
                 serde_json::from_str::<Vec<editor::EditOperation>>(std::str::from_utf8(&bytes)?)?
             } else {
                 editor::load_operations(&operations)?

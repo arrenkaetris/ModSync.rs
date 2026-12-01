@@ -406,6 +406,44 @@ def windows_path(path):
     return 'Z:' + str(path).replace('/', chr(92))
 
 
+def _classify_packaged_dialog(dialog_title, text, folder_selected, install_clicked, children=None):
+    compact = re.sub(r'[^a-z0-9]', '', text)
+    if folder_selected and (
+        (dialog_title == 'Information'
+         and any(phrase in compact for phrase in (
+             'theinstallerisfinishedpleasechecktheprogresslogfordetailsaboutwhathasbeendone',
+             'theinstalerisfinishedpleasechecktheprogresslogfordetailsaboutwhathasbeendone')))
+        or (dialog_title == 'Warning'
+            and re.search(
+                r'theinstall?erisfinishedbut\d+warnings?(?:were|was)encountered',
+                compact,
+            )
+            and not re.search(r'(?:but|and)\d+errors?', compact))
+    ):
+        return 'completion'
+    if install_clicked and any(
+        phrase in text
+        for phrase in ('are you sure', 'do you wish', 'do you want to', 'start patching', 'continue')
+    ):
+        return 'confirm'
+    if install_clicked and not folder_selected and dialog_title != 'Error' and children:
+        yes_buttons = [
+            item for item in children
+            if item['class'].lower() in ('button', 'tbutton')
+            and item['text'].replace('&', '').strip().lower() == 'yes'
+            and item['enabled'] == '1'
+        ]
+        no_buttons = [
+            item for item in children
+            if item['class'].lower() in ('button', 'tbutton')
+            and item['text'].replace('&', '').strip().lower() == 'no'
+            and item['enabled'] == '1'
+        ]
+        if len(yes_buttons) == 1 and len(no_buttons) == 1:
+            return 'confirm'
+    return None
+
+
 def interact(request, game):
     game = ordinary(game, directory=True)
     data, executable, prefix = read_request(request, game)
@@ -509,28 +547,50 @@ def interact(request, game):
             if dialogs:
                 dialog = dialogs[0]
                 children = [item for item in controls if item['root'] == dialog['handle'] and item['type'] == 'C']
-                text = ' '.join(item['text'] for item in children).lower()
+                base_text = ' '.join(item['text'] for item in children).lower()
+                text = base_text
                 if dialog['class'] == 'TMessageForm':
                     frame_path = evidence / f'frame-{frames - 1:02d}.png'
                     ocr_path = evidence / f'frame-{frames - 1:02d}-ocr.png'
-                    image = Image.open(frame_path)
-                    bbox = image.convert('RGB').getbbox()
-                    cropped = image.crop(bbox) if bbox else image
-                    upscaled = cropped.resize(
-                        (cropped.width * 2, cropped.height * 2),
-                        getattr(Image, 'Resampling', Image).LANCZOS,
-                    )
-                    upscaled.save(ocr_path)
-                    result = subprocess.run(['tesseract', str(ocr_path),
-                                             'stdout', '--psm', '6'], capture_output=True, timeout=10)
-                    if result.returncode:
-                        raise ValueError('packaged_ui_dialog_ocr_failed')
-                    if not result.stdout.strip():
-                        result = subprocess.run(['tesseract', str(frame_path),
+                    resample = getattr(Image, 'Resampling', Image).LANCZOS
+                    for attempt in range(8):
+                        if attempt > 0:
+                            time.sleep(0.35)
+                            ImageGrab.grab(xdisplay=environment['DISPLAY']).save(frame_path)
+                        image = Image.open(frame_path)
+                        bbox = image.convert('RGB').getbbox()
+                        cropped = image.crop(bbox) if bbox else image
+                        upscaled = cropped.resize(
+                            (cropped.width * 2, cropped.height * 2),
+                            resample,
+                        )
+                        upscaled.save(ocr_path)
+                        result = subprocess.run(['tesseract', str(ocr_path),
                                                  'stdout', '--psm', '6'], capture_output=True, timeout=10)
-                    if result.returncode or len(result.stdout) > 65536:
-                        raise ValueError('packaged_ui_dialog_ocr_failed')
-                    text += ' ' + result.stdout.decode('utf-8').lower()
+                        if result.returncode:
+                            raise ValueError('packaged_ui_dialog_ocr_failed')
+                        if not result.stdout.strip():
+                            result = subprocess.run(['tesseract', str(frame_path),
+                                                     'stdout', '--psm', '6'], capture_output=True, timeout=10)
+                        if result.returncode or len(result.stdout) > 65536:
+                            raise ValueError('packaged_ui_dialog_ocr_failed')
+                        candidate = base_text + ' ' + result.stdout.decode('utf-8', errors='replace').lower()
+                        if _classify_packaged_dialog(
+                            dialog['text'], candidate, folder_selected, install_clicked, children
+                        ) is None:
+                            sparse = subprocess.run(['tesseract', str(ocr_path),
+                                                     'stdout', '--psm', '11'], capture_output=True, timeout=10)
+                            if sparse.returncode or len(sparse.stdout) > 65536:
+                                raise ValueError('packaged_ui_dialog_ocr_failed')
+                            candidate += ' ' + sparse.stdout.decode('utf-8', errors='replace').lower()
+                        text = candidate
+                        if _classify_packaged_dialog(
+                            dialog['text'], text, folder_selected, install_clicked, children
+                        ) is not None:
+                            break
+                classification = _classify_packaged_dialog(
+                    dialog['text'], text, folder_selected, install_clicked, children
+                )
                 if dialog['text'].lower() == 'browse for folder' and 'folder' in text and install_clicked:
                     selected = act('folder', dialog['handle'], windows_path(game))
                     if selected.splitlines() not in ([
@@ -543,29 +603,15 @@ def interact(request, game):
                         raise ValueError('packaged_ui_folder_button_ambiguous')
                     folder_selected = True
                     act('click', buttons[0]['handle'])
-                elif folder_selected and (
-                    (dialog['text'] == 'Information'
-                     and any(phrase in re.sub(r'[^a-z0-9]', '', text) for phrase in (
-                         'theinstallerisfinishedpleasechecktheprogresslogfordetailsaboutwhathasbeendone',
-                         'theinstalerisfinishedpleasechecktheprogresslogfordetailsaboutwhathasbeendone')))
-                    or (dialog['text'] == 'Warning'
-                        and re.search(
-                            r'theinstall?erisfinishedbut\d+warnings?(?:were|was)encountered',
-                            re.sub(r'[^a-z0-9]', '', text),
-                        )
-                        and not re.search(
-                            r'(?:but|and)\d+errors?',
-                            re.sub(r'[^a-z0-9]', '', text),
-                        ))
-                ):
+                elif classification == 'completion':
                     buttons = [item for item in children if item['class'].lower() in ('button', 'tbutton')
                                and item['text'].replace('&', '').lower() == 'ok' and item['enabled'] == '1']
                     if len(buttons) != 1:
                         raise ValueError('packaged_ui_completion_button_ambiguous')
                     act('click', buttons[0]['handle'])
-                elif ('are you sure' in text or 'do you wish' in text or 'continue' in text) and install_clicked:
+                elif classification == 'confirm':
                     buttons = [item for item in children if item['class'].lower() in ('button', 'tbutton')
-                               and item['text'].replace('&', '').lower() == 'yes' and item['enabled'] == '1']
+                               and item['text'].replace('&', '').strip().lower() == 'yes' and item['enabled'] == '1']
                     if len(buttons) != 1:
                         raise ValueError('packaged_ui_confirmation_ambiguous')
                     act('click', buttons[0]['handle'])

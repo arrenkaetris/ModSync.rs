@@ -275,7 +275,10 @@ impl App {
                             Output::Raw(guide.context("Load a guide first")?.render(&format)?)
                         }
                         Work::RawParse(text, format) => {
-                            ensure!(text.len() <= 8 * 1024 * 1024, "Raw document exceeds 8 MiB");
+                            ensure!(
+                                text.len() <= 32 * 1024 * 1024,
+                                "Raw document exceeds 32 MiB"
+                            );
                             let guide = Guide::parse_preserving_selection(&text, &format)?;
                             editor::validate_guide(&guide)?;
                             Output::Candidate(guide)
