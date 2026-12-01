@@ -810,7 +810,7 @@ impl Store {
 
 /// Clone only into our new private inode. A reflink shares extents, never inode
 /// identity: later changes to either file cannot modify the other file's bytes.
-fn clone_private_object(source: &fs::File, destination: &fs::File) -> Result<bool> {
+pub(crate) fn clone_private_object(source: &fs::File, destination: &fs::File) -> Result<bool> {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;

@@ -22,6 +22,7 @@ mod store;
 mod transition;
 pub use model::*;
 pub use store::Store;
+pub(crate) use store::clone_private_object;
 pub use transition::{ExternalProcessStatus, ProcessQuiescenceReport, ProcessRecoveryReport};
 
 /// Presence, including malformed or foreign records, fences ordinary mutations.

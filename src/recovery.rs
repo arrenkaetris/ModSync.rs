@@ -139,9 +139,27 @@ pub(crate) fn copy_tree(from: &Path, to: &Path) -> Result<()> {
                 entry.file_type().is_file(),
                 "Snapshot refuses special files"
             );
-            fs::copy(entry.path(), target)?;
+            copy_regular_file(entry.path(), &target)?;
         }
     }
+    Ok(())
+}
+
+fn copy_regular_file(from: &Path, to: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let source = crate::paths::open_regular_read(from)?;
+        let permissions = source.metadata()?.permissions();
+        let destination = File::create(to)?;
+        let cloned = crate::checkpoint::clone_private_object(&source, &destination)?;
+        drop(destination);
+        drop(source);
+        if cloned {
+            fs::set_permissions(to, permissions)?;
+            return Ok(());
+        }
+    }
+    fs::copy(from, to)?;
     Ok(())
 }
 
@@ -509,7 +527,6 @@ pub(crate) fn rebase_checkpoint_snapshot(
     lock: &Lock,
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
-    use std::io::Read;
     let check_cancelled = || -> Result<()> {
         ensure!(
             !cancelled.load(std::sync::atomic::Ordering::Relaxed),
@@ -607,11 +624,7 @@ pub(crate) fn rebase_checkpoint_snapshot(
             } else {
                 let file = crate::paths::open_regular_read(entry.path())?;
                 let metadata = file.metadata()?;
-                checkpoint_atomic_copy(
-                    &target,
-                    file.take(metadata.len().saturating_add(1)),
-                    cancelled,
-                )?;
+                checkpoint_atomic_copy_file(&target, file, metadata.len(), cancelled)?;
                 ensure!(
                     fs::metadata(&target)?.len() == metadata.len(),
                     "Snapshot source changed while copying"
@@ -653,6 +666,44 @@ pub(crate) fn rebase_checkpoint_snapshot(
 
 fn checkpoint_atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     checkpoint_atomic_copy(path, data, &std::sync::atomic::AtomicBool::new(false))
+}
+fn checkpoint_atomic_copy_file(
+    path: &Path,
+    source: File,
+    expected_len: u64,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+    use io::{Read, Seek, SeekFrom, Write};
+    let parent = path.parent().context("Checkpoint copy requires parent")?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    ensure!(
+        !cancelled.load(std::sync::atomic::Ordering::Relaxed),
+        "Checkpoint copy cancelled"
+    );
+    let cloned = crate::checkpoint::clone_private_object(&source, temporary.as_file())?;
+    ensure!(
+        !cancelled.load(std::sync::atomic::Ordering::Relaxed),
+        "Checkpoint copy cancelled"
+    );
+    if !cloned {
+        temporary.as_file_mut().set_len(0)?;
+        temporary.as_file_mut().seek(SeekFrom::Start(0))?;
+        let mut reader = source.take(expected_len.saturating_add(1));
+        let mut buffer = [0u8; 65536];
+        loop {
+            ensure!(
+                !cancelled.load(std::sync::atomic::Ordering::Relaxed),
+                "Checkpoint copy cancelled"
+            );
+            let n = reader.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            temporary.write_all(&buffer[..n])?;
+        }
+    }
+    crate::checkpoint::persistence::publish_temp(temporary, path, true)?;
+    crate::checkpoint::sync_recovery_directory(parent)
 }
 fn checkpoint_atomic_copy(
     path: &Path,

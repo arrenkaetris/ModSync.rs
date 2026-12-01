@@ -71,8 +71,8 @@ FIRST_NAV_WINDOW_SECONDS = 300
 NAV_RETRY_SECONDS = 10
 NAV_BUSY_PROBE_SECONDS = 30
 NAV_SETTLE_SECONDS = 0.7
-NAV_HOVER_SECONDS = 0.3
-NAV_PARK_DELAY_SECONDS = 0.3
+NAV_HOVER_SECONDS = 0.5
+NAV_PARK_DELAY_SECONDS = 0.5
 NAV_FULL_LOG_EVERY = 5
 NAV_LOG_LINES = 80
 TOP_BAR_FRACTION = 0.15
@@ -1053,7 +1053,8 @@ def drive(args, private, result):
         time.sleep(0.15)
         pyautogui.mouseUp()
         time.sleep(NAV_PARK_DELAY_SECONDS)
-        pyautogui.moveTo(5, 5)
+        width, height = pyautogui.size()
+        pyautogui.moveTo(max(5, width - 5), max(5, height - 5))
         matched = last_hit.get("text", "")
         events.append({"control": label, "coordinates": point, "matched": matched})
         save(private / "clicks.json", events)

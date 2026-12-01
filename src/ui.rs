@@ -24,15 +24,49 @@ use anyhow::Result;
 use eframe::egui;
 use modsync::wizard::{Gate, Page, Wizard, metadata_text};
 use modsync::{Component, Engine, Guide, PatcherEngine, Settings, download, recovery};
+use sha2::{Digest, Sha256};
 use std::{
+    io::Write as _,
     path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+struct Sha256Writer(Sha256);
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn guide_json_digest(guide: Option<&Guide>) -> String {
+    let Some(guide) = guide else {
+        return String::new();
+    };
+    let mut writer = Sha256Writer(Sha256::new());
+    if serde_json::to_writer(&mut writer, guide).is_err() {
+        return String::new();
+    }
+    let _ = writer.flush();
+    format!("{:x}", writer.0.finalize())
+}
+
+struct InstallStartNamesCache {
+    stamp: String,
+    completed_base: Option<Vec<String>>,
+    resume: bool,
+    names: Vec<String>,
+}
 
 // Keep full receipts in the persistent/copyable report. The progress pane shows
 // verified facts rather than source plans and embedded diagnostic patterns.
@@ -217,6 +251,8 @@ pub struct App {
     wizard: Option<Wizard>,
     utility: bool,
     input_stamp: String,
+    guide_digest_cache: Option<(String, Instant)>,
+    install_start_names: Option<InstallStartNamesCache>,
     guide_generation: u64,
     validation_input_stamp: Option<String>,
     validation_page: validation_page::State,
@@ -550,12 +586,26 @@ impl App {
     }
 
     fn refresh_input_stamp(&mut self) {
+        self.refresh_input_stamp_with(false);
+    }
+
+    fn refresh_input_stamp_with(&mut self, allow_cached_guide: bool) {
         // This includes nested options, profile/editor changes and every engine setting.
         // Filter/search/theme changes do not change installation inputs.
+        let guide_digest = if allow_cached_guide
+            && let Some((digest, at)) = &self.guide_digest_cache
+            && at.elapsed() < Duration::from_secs(2)
+        {
+            digest.clone()
+        } else {
+            let digest = guide_json_digest(self.guide.as_ref());
+            self.guide_digest_cache = Some((digest.clone(), Instant::now()));
+            digest
+        };
         let stamp = format!(
             "{:?}",
             (
-                serde_json::to_string(&self.guide).unwrap_or_default(),
+                guide_digest,
                 &self.game,
                 &self.mods,
                 &self.patcher,
@@ -577,6 +627,7 @@ impl App {
         );
         if self.input_stamp != stamp {
             self.invalidate_validation();
+            self.install_start_names = None;
             self.input_stamp = stamp;
         }
     }
@@ -2116,7 +2167,34 @@ impl App {
             Page::InstallStart => {
                 ui.label(format!("Install {} selected base mods", self.selected_base()));
                 ui.label(format!("Game: {}", self.game)); ui.label(format!("Workspace: {}", self.mods));
-                if let Some(guide) = self.phase_guide() && let Ok(ordered) = guide.ordered() { for c in ordered { ui.label(&c.name); } }
+                let resume_active = self.checkpoints.resume.is_some();
+                let cache_hit = self.install_start_names.as_ref().is_some_and(|cache| {
+                    cache.stamp == self.input_stamp
+                        && cache.completed_base == self.completed_base
+                        && cache.resume == resume_active
+                });
+                if !cache_hit {
+                    let names = self
+                        .phase_guide()
+                        .and_then(|guide| {
+                            guide
+                                .ordered()
+                                .ok()
+                                .map(|ordered| ordered.into_iter().map(|c| c.name.clone()).collect())
+                        })
+                        .unwrap_or_default();
+                    self.install_start_names = Some(InstallStartNamesCache {
+                        stamp: self.input_stamp.clone(),
+                        completed_base: self.completed_base.clone(),
+                        resume: resume_active,
+                        names,
+                    });
+                }
+                if let Some(cache) = &self.install_start_names {
+                    for name in &cache.names {
+                        ui.label(name);
+                    }
+                }
                 ui.label("Next asks you to confirm. Installation creates a recovery snapshot of both folders and stops on the first failure.");
                 if !self.validated { ui.label("Inputs changed. Go Back and run validation again."); }
             }
@@ -2256,6 +2334,7 @@ impl App {
                 {
                     let results = modsync::draft::generate(guide);
                     self.logs.push(format!("Drafted {} instructions; inspect each component before accepting its draft.", results.iter().map(|r| r.draft_instruction_count).sum::<usize>()));
+                    self.guide_digest_cache = None;
                     self.validated = false;
                     self.conflicts = None;
                     validation_page::clear_report(
@@ -3068,6 +3147,8 @@ impl App {
             wizard: None,
             utility: false,
             input_stamp: String::new(),
+            guide_digest_cache: None,
+            install_start_names: None,
             guide_generation: 0,
             validation_input_stamp: None,
             validation_page: validation_page::State::default(),
@@ -4884,7 +4965,7 @@ impl eframe::App for App {
                         });
                 });
         }
-        self.refresh_input_stamp();
+        self.refresh_input_stamp_with(true);
         // Checked every frame (after the stamp refresh) as well as at the terminal.
         if self.downloads.is_active() {
             let context = self.acquisition_context();
