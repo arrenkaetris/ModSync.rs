@@ -620,6 +620,7 @@ pub struct Engine {
     stage_managed_writes: bool,
     selected: BTreeSet<crate::guid::Identity>,
     completed: BTreeSet<crate::guid::Identity>,
+    verified_completed_prefix: bool,
     checkpoint_completed: BTreeSet<crate::guid::Identity>,
     completed_source_definitions: BTreeMap<crate::guid::Identity, Component>,
     supplemental_source_guide: Option<Guide>,
@@ -859,6 +860,7 @@ impl Engine {
             stage_managed_writes: false,
             selected: BTreeSet::new(),
             completed: BTreeSet::new(),
+            verified_completed_prefix: false,
             checkpoint_completed: BTreeSet::new(),
             completed_source_definitions: BTreeMap::new(),
             supplemental_source_guide: None,
@@ -2731,6 +2733,7 @@ impl Engine {
         } else {
             None
         };
+        self.verified_completed_prefix = resume_plan.is_some();
         // C#'s install runs the full validation pipeline first, whose Environment
         // stage refuses a game or mod folder it cannot write to.
         if let Some(message) = unwritable_root(&self.settings.roots) {
@@ -3186,6 +3189,17 @@ impl Engine {
 
     fn load_selection(&mut self, guide: &Guide) {
         self.completed_source_definitions.clear();
+        if self.verified_completed_prefix
+            && !self.completed.is_empty()
+            && let Ok(all) = guide.ordered()
+        {
+            for component in all.iter().take(self.completed.len()) {
+                self.completed_source_definitions.insert(
+                    crate::guid::key_ascii(&component.guid),
+                    (*component).clone(),
+                );
+            }
+        }
         self.unobserved_external_installer_effects = false;
         self.supplemental_source_guide = Some(guide.clone());
         self.selected = selected_guid_keys(guide);

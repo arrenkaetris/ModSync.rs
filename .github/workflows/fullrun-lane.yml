@@ -129,10 +129,16 @@ jobs:
           : > "$cfg"
           export GIT_CONFIG_GLOBAL="$cfg" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=0
           export GIT_TERMINAL_PROMPT=0 GIT_TRACE_REDACT=1 CARGO_NET_GIT_FETCH_WITH_CLI=true
-          if cargo fetch --locked; then
-            unset source_token
-            exit 0
-          fi
+          for attempt in 1 2 3; do
+            if cargo fetch --locked; then
+              unset source_token
+              exit 0
+            fi
+            if [[ "$attempt" -lt 3 ]]; then
+              echo "cargo fetch --locked failed (attempt $attempt/3); retrying after backoff..." >&2
+              sleep "$((attempt * 5))"
+            fi
+          done
           if [[ -z "$source_token" ]]; then
             echo "::error::Anonymous dependency fetch failed; optional MODSYNC_SOURCE_TOKEN is needed only for private source access."
             exit 1

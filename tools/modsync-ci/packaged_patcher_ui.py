@@ -18,7 +18,7 @@ import time
 import uuid
 
 MAX_REQUEST = 16 * 1024 * 1024
-DEADLINE_SECONDS = 300
+DEADLINE_SECONDS = 600
 PREFIX_STARTUP_SECONDS = 90
 
 
@@ -477,7 +477,7 @@ def interact(request, game):
 
         def control(action, *arguments):
             nonlocal first_control
-            timeout = 180 if action == 'folder' else 90 if first_control else 12
+            timeout = 180 if action == 'folder' else 90 if first_control else 45
             first_control = False
             result = subprocess.run([wine, str(helper), action, target, *map(str, arguments)],
                                     env=environment, capture_output=True, timeout=timeout)
@@ -552,6 +552,7 @@ def interact(request, game):
                 if dialog['class'] == 'TMessageForm':
                     frame_path = evidence / f'frame-{frames - 1:02d}.png'
                     ocr_path = evidence / f'frame-{frames - 1:02d}-ocr.png'
+                    ocr_env = {**os.environ, 'OMP_THREAD_LIMIT': '1'}
                     resample = getattr(Image, 'Resampling', Image).LANCZOS
                     for attempt in range(8):
                         if attempt > 0:
@@ -566,12 +567,12 @@ def interact(request, game):
                         )
                         upscaled.save(ocr_path)
                         result = subprocess.run(['tesseract', str(ocr_path),
-                                                 'stdout', '--psm', '6'], capture_output=True, timeout=10)
+                                                 'stdout', '--psm', '6'], env=ocr_env, capture_output=True, timeout=45)
                         if result.returncode:
                             raise ValueError('packaged_ui_dialog_ocr_failed')
                         if not result.stdout.strip():
                             result = subprocess.run(['tesseract', str(frame_path),
-                                                     'stdout', '--psm', '6'], capture_output=True, timeout=10)
+                                                     'stdout', '--psm', '6'], env=ocr_env, capture_output=True, timeout=45)
                         if result.returncode or len(result.stdout) > 65536:
                             raise ValueError('packaged_ui_dialog_ocr_failed')
                         candidate = base_text + ' ' + result.stdout.decode('utf-8', errors='replace').lower()
@@ -579,7 +580,7 @@ def interact(request, game):
                             dialog['text'], candidate, folder_selected, install_clicked, children
                         ) is None:
                             sparse = subprocess.run(['tesseract', str(ocr_path),
-                                                     'stdout', '--psm', '11'], capture_output=True, timeout=10)
+                                                     'stdout', '--psm', '11'], env=ocr_env, capture_output=True, timeout=45)
                             if sparse.returncode or len(sparse.stdout) > 65536:
                                 raise ValueError('packaged_ui_dialog_ocr_failed')
                             candidate += ' ' + sparse.stdout.decode('utf-8', errors='replace').lower()
@@ -668,7 +669,14 @@ def interact(request, game):
         if isinstance(error, subprocess.CalledProcessError) and error.stderr:
             stderr = error.stderr.decode('utf-8', errors='replace') if isinstance(error.stderr, bytes) else str(error.stderr)
             report['compile_error'] = stderr.strip()[:1000]
-        report['failure'] = str(error) if isinstance(error, ValueError) else type(error).__name__
+        if isinstance(error, ValueError):
+            report['failure'] = str(error)
+        elif isinstance(error, subprocess.TimeoutExpired):
+            cmd = error.cmd[0] if isinstance(error.cmd, (list, tuple)) and error.cmd else error.cmd
+            tool = Path(str(cmd)).name if cmd else ''
+            report['failure'] = f'TimeoutExpired:{tool}' if tool else 'TimeoutExpired'
+        else:
+            report['failure'] = type(error).__name__
     finally:
         (evidence / 'receipt.json').write_text(json.dumps(report, indent=2) + '\n')
     return report
