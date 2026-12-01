@@ -411,27 +411,31 @@ fn pump_pipe_to_file(
     mut pipe: impl std::io::Read + Send + 'static,
     mut file: std::fs::File,
     limit: u64,
-) -> std::thread::JoinHandle<Result<()>> {
-    std::thread::spawn(move || -> Result<()> {
+    done: std::sync::mpsc::SyncSender<Result<()>>,
+) {
+    std::thread::spawn(move || {
         use std::io::Write;
-        let mut buffer = [0u8; 64 * 1024];
-        let mut written = 0u64;
-        // Write at most `limit + 1` bytes so disk stays bounded while the
-        // polling loop still observes `len() > output_limit`.
-        let cap = limit.saturating_add(1);
-        loop {
-            let size = pipe.read(&mut buffer)?;
-            if size == 0 {
-                break;
+        let result = (|| -> Result<()> {
+            let mut buffer = [0u8; 64 * 1024];
+            let mut written = 0u64;
+            // Write at most `limit + 1` bytes so disk stays bounded while the
+            // polling loop still observes `len() > output_limit`.
+            let cap = limit.saturating_add(1);
+            loop {
+                let size = pipe.read(&mut buffer)?;
+                if size == 0 {
+                    break;
+                }
+                if written < cap {
+                    let take = ((cap - written) as usize).min(size);
+                    file.write_all(&buffer[..take])?;
+                    written += take as u64;
+                }
             }
-            if written < cap {
-                let take = ((cap - written) as usize).min(size);
-                file.write_all(&buffer[..take])?;
-                written += take as u64;
-            }
-        }
-        Ok(())
-    })
+            Ok(())
+        })();
+        let _ = done.send(result);
+    });
 }
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_unix_command(
@@ -461,14 +465,16 @@ fn run_unix_command(
             "External program cancelled"
         );
         let mut child = command.spawn().context("Start external program")?;
-        let out_pump = child
-            .stdout
-            .take()
-            .map(|pipe| pump_pipe_to_file(pipe, stdout_writer, output_limit));
-        let err_pump = child
-            .stderr
-            .take()
-            .map(|pipe| pump_pipe_to_file(pipe, stderr_writer, output_limit));
+        let out_pump = child.stdout.take().map(|pipe| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            pump_pipe_to_file(pipe, stdout_writer, output_limit, tx);
+            rx
+        });
+        let err_pump = child.stderr.take().map(|pipe| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            pump_pipe_to_file(pipe, stderr_writer, output_limit, tx);
+            rx
+        });
         Ok((stdout, stderr, child, out_pump, err_pump))
     })();
     let (stdout, stderr, child, out_pump, err_pump) = match launch {
@@ -554,13 +560,15 @@ fn run_unix_command(
     };
     drop(owner);
     if process_group_quiescent {
-        for handle in [out_pump, err_pump].into_iter().flatten() {
-            match handle.join() {
-                Ok(Ok(())) => {}
+        let drain_deadline = Instant::now() + Duration::from_millis(500);
+        for receiver in [out_pump, err_pump].into_iter().flatten() {
+            let remaining = drain_deadline.saturating_duration_since(Instant::now());
+            match receiver.recv_timeout(remaining) {
+                Ok(Ok(())) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Ok(Err(error)) => {
                     stream_error.get_or_insert(error);
                 }
-                Err(_) => {
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     stream_error.get_or_insert_with(|| {
                         anyhow::anyhow!("External output reader thread panicked")
                     });

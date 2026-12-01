@@ -91,19 +91,6 @@ fn source_matches(existing: &SourceIdentity, current: &Content) -> Result<bool> 
     }
 }
 
-#[cfg(unix)]
-fn sentinel_time() -> std::time::SystemTime {
-    std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)
-}
-
-#[cfg(unix)]
-fn stamp_sentinel(path: &Path) -> Option<super::reviewed_patcher::FileStamp> {
-    let file = fs::OpenOptions::new().write(true).open(path).ok()?;
-    file.set_modified(sentinel_time()).ok()?;
-    let meta = fs::symlink_metadata(path).ok()?;
-    Some(super::reviewed_patcher::FileStamp::from_metadata(&meta))
-}
-
 impl Engine {
     pub(super) fn predict_native_patcher(
         &mut self,
@@ -350,7 +337,7 @@ impl Engine {
                     ensure!(total <= limit, "Prediction exceeds its byte limit");
                     #[cfg(unix)]
                     if projected.stamp.is_none() {
-                        projected.stamp = stamp_sentinel(&game_path);
+                        projected.stamp = super::reviewed_patcher::stamp_sentinel(&game_path);
                     }
                     original.insert(key.clone(), projected.sha256);
                     reused = true;
@@ -360,7 +347,7 @@ impl Engine {
                 let hash = self.project_patch_content(content, &game_path, &mut total, limit)?;
                 let size = fs::symlink_metadata(&game_path)?.len();
                 #[cfg(unix)]
-                let stamp = stamp_sentinel(&game_path);
+                let stamp = super::reviewed_patcher::stamp_sentinel(&game_path);
                 let sha256_hex = hex_sha256(&hash);
                 original.insert(key.clone(), hash);
                 projection.files.insert(
@@ -688,7 +675,7 @@ impl Engine {
                     Content::Scratch(Arc::new(temporary), None, metadata.modified().ok())
                 };
                 #[cfg(unix)]
-                let stamp = stamp_sentinel(entry.path());
+                let stamp = super::reviewed_patcher::stamp_sentinel(entry.path());
                 let next_source = source_identity(&content)?;
                 files.insert(key.clone(), (logical, content));
                 next_projected_files.insert(

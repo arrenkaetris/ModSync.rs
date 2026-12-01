@@ -224,6 +224,7 @@ impl Engine {
     /// Validation publishes only retained scratch bytes into the VFS. Installation
     /// applies the resulting difference with engine put/delete under its checkpoint.
     fn k1_galaxy_base(&mut self, base: &Path, emit: &mut impl FnMut(Event)) -> Result<Value> {
+        self.prediction_projection = None;
         let scratch = self
             .settings
             .archive
@@ -257,7 +258,7 @@ impl Engine {
             );
         }
         ensure!(
-            fs2::available_space(&scratch)? > required.saturating_mul(2).saturating_add(RESERVE),
+            fs2::available_space(&scratch)? > RESERVE,
             "Insufficient private scratch space for full Galaxy prediction and reserve"
         );
         let projection = tempfile::Builder::new()
@@ -278,21 +279,70 @@ impl Engine {
             );
             fs::create_dir_all(game.join(directory.strip_prefix(&self.settings.roots.game)?))?;
         }
-        let mut before = BTreeMap::new();
+        let mut before_hex = BTreeMap::new();
+        let mut before_manifest = super::reviewed_patcher::Manifest::new();
+        let mut before_names = BTreeSet::new();
+        #[cfg(unix)]
+        let mut before_stamps: BTreeMap<
+            String,
+            (
+                String,
+                u64,
+                String,
+                Option<super::reviewed_patcher::FileStamp>,
+            ),
+        > = BTreeMap::new();
         let mut copied = 0u64;
-        for (logical, content) in self
+        for (key, (logical, content)) in self
             .files
-            .values()
-            .filter(|(path, _)| path.starts_with(&self.settings.roots.game))
+            .iter()
+            .filter(|(_, (path, _))| path.starts_with(&self.settings.roots.game))
         {
             self.check_cancelled()?;
+            let src_path = content.path()?;
+            let (size, sha256_hex) =
+                super::reviewed_patcher::file_identity(src_path, &self.settings.cancelled)?;
+            copied = copied
+                .checked_add(size)
+                .context("Galaxy projection size overflow")?;
+            ensure!(
+                copied <= PROJECTION_LIMIT && fs2::available_space(&scratch)? > RESERVE,
+                "Galaxy private projection exhausted its byte bound or scratch reserve"
+            );
             let relative = logical.strip_prefix(&self.settings.roots.game)?;
+            let relative_slash = relative
+                .to_str()
+                .context("Non UTF8 Galaxy input")?
+                .replace('\\', "/");
+            ensure!(
+                before_names.len() < 500_000
+                    && before_names.insert(crate::unicode_case::ordinal_key(&relative_slash)),
+                "Strict Patcher game inventory bound or case collision"
+            );
             let target = game.join(relative);
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let hash = self.k1_copy(content, &target, &mut copied)?;
-            before.insert(self.path_policy.key(logical), hash);
+            let written = fs::copy(src_path, &target)?;
+            ensure!(
+                written == size,
+                "Galaxy projected file size changed during copy"
+            );
+            let mut perms = fs::symlink_metadata(&target)?.permissions();
+            if perms.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                fs::set_permissions(&target, perms)?;
+            }
+            #[cfg(unix)]
+            let stamp = super::reviewed_patcher::stamp_sentinel(&target);
+            before_manifest.insert(relative_slash.clone(), (size, sha256_hex.clone()));
+            #[cfg(unix)]
+            before_stamps.insert(
+                key.clone(),
+                (relative_slash, size, sha256_hex.clone(), stamp),
+            );
+            before_hex.insert(key.clone(), sha256_hex);
         }
         super::patcher_prepare::normalize(base, &self.settings.cancelled)?;
         let mut session = odypatcher::Session::discover(
@@ -310,11 +360,15 @@ impl Engine {
             "Galaxy Vanilla parser blocked: {}",
             session.blocked_reason().unwrap_or_default()
         );
-        let strict = super::reviewed_patcher::before(
+        let game_meta = fs::symlink_metadata(&game)?;
+        ensure!(
+            game_meta.is_dir() && !game_meta.file_type().is_symlink(),
+            "Strict Patcher game root must be a real directory"
+        );
+        let strict = super::reviewed_patcher::before_with_manifest(
             base,
-            &game,
             &session.load_logs,
-            &self.settings.cancelled,
+            before_manifest,
         )?;
         let mut installer = odypatcher::ModInstaller::new(
             &session.base_path,
@@ -341,14 +395,9 @@ impl Engine {
             log.is_some(),
             "Galaxy native base did not write a fresh install log"
         );
-        let outcome = super::reviewed_patcher::finish(
-            strict,
-            base,
-            &game,
-            &report,
-            &installer.log.all_logs,
-            &self.settings.cancelled,
-        )?;
+        let game_root = game.canonicalize()?;
+        let mut after_manifest = super::reviewed_patcher::Manifest::new();
+        let mut after_names = BTreeSet::new();
         let mut after = BTreeSet::new();
         let mut pending = Vec::new();
         let mut retained = 0u64;
@@ -364,10 +413,19 @@ impl Engine {
                 !entry.file_type().is_symlink(),
                 "Galaxy native output contains a link"
             );
-            let relative = entry.path().strip_prefix(&game)?;
-            let relative = crate::paths::literal_relative(
-                relative.to_str().context("Non UTF8 Galaxy output")?,
-            )?;
+            let relative_os = entry.path().strip_prefix(&game)?;
+            let relative_raw = relative_os.to_str().context("Non UTF8 Galaxy output")?;
+            let relative_slash = relative_raw.replace('\\', "/");
+            ensure!(
+                after_names.len() < 500_000
+                    && after_names.insert(crate::unicode_case::ordinal_key(&relative_slash)),
+                "Strict Patcher game inventory bound or case collision"
+            );
+            ensure!(
+                entry.path().canonicalize()?.starts_with(&game_root),
+                "Strict Patcher game inventory escaped root"
+            );
+            let relative = crate::paths::literal_relative(relative_raw)?;
             let logical = self.settings.roots.game.join(relative);
             if entry.file_type().is_dir() {
                 continue;
@@ -378,14 +436,49 @@ impl Engine {
             );
             let key = self.path_policy.key(&logical);
             ensure!(after.insert(key.clone()), "Galaxy output contains aliases");
-            let source = Content::Disk(entry.path().into());
-            let mut target = tempfile::NamedTempFile::new_in(&scratch)?;
-            let hash = self.k1_copy(&source, target.path(), &mut retained)?;
-            if before.get(&key) != Some(&hash) {
-                target.flush()?;
-                pending.push((logical, Content::Scratch(Arc::new(target), None, None)));
+            let metadata = entry.metadata()?;
+            #[cfg(unix)]
+            let untouched = before_stamps.get(&key).filter(|(rel, sz, _hex, stamp)| {
+                rel == &relative_slash
+                    && *sz == metadata.len()
+                    && stamp.is_some_and(|s| {
+                        s == super::reviewed_patcher::FileStamp::from_metadata(&metadata)
+                    })
+            });
+            #[cfg(not(unix))]
+            let untouched: Option<&(String, u64, String, Option<()>)> = None;
+            if let Some((_, size, sha256_hex, _)) = untouched {
+                after_manifest.insert(relative_slash, (*size, sha256_hex.clone()));
+            } else {
+                let (size, hex) =
+                    super::reviewed_patcher::file_identity(entry.path(), &self.settings.cancelled)?;
+                after_manifest.insert(relative_slash, (size, hex.clone()));
+                if before_hex.get(&key) != Some(&hex) {
+                    let source = Content::Disk(entry.path().into());
+                    let mut target = tempfile::NamedTempFile::new_in(&scratch)?;
+                    let hash = self.k1_copy(&source, target.path(), &mut retained)?;
+                    let mut hash_hex = String::with_capacity(64);
+                    for byte in hash {
+                        use std::fmt::Write;
+                        let _ = write!(hash_hex, "{byte:02x}");
+                    }
+                    ensure!(
+                        hash_hex == hex,
+                        "Galaxy output changed while retaining bytes"
+                    );
+                    target.flush()?;
+                    pending.push((logical, Content::Scratch(Arc::new(target), None, None)));
+                }
             }
         }
+        let outcome = super::reviewed_patcher::finish_with_manifest(
+            strict,
+            base,
+            &report,
+            &installer.log.all_logs,
+            after_manifest,
+            &self.settings.cancelled,
+        )?;
         let removed: Vec<_> = self
             .files
             .iter()

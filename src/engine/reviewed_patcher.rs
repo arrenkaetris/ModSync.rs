@@ -61,6 +61,19 @@ fn unix_now_sec() -> Option<i64> {
         .and_then(|d| i64::try_from(d.as_secs()).ok())
 }
 
+#[cfg(unix)]
+pub(super) fn sentinel_time() -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)
+}
+
+#[cfg(unix)]
+pub(super) fn stamp_sentinel(path: &Path) -> Option<FileStamp> {
+    let file = std::fs::OpenOptions::new().write(true).open(path).ok()?;
+    file.set_modified(sentinel_time()).ok()?;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some(FileStamp::from_metadata(&meta))
+}
+
 fn check(cancelled: &AtomicBool) -> Result<()> {
     ensure!(
         !cancelled.load(Ordering::Acquire),
@@ -68,7 +81,7 @@ fn check(cancelled: &AtomicBool) -> Result<()> {
     );
     Ok(())
 }
-fn file_identity(path: &Path, cancelled: &AtomicBool) -> Result<(u64, String)> {
+pub(super) fn file_identity(path: &Path, cancelled: &AtomicBool) -> Result<(u64, String)> {
     let mut file = crate::paths::open_regular_read(path)?;
     let meta = file.metadata()?;
     let size = meta.len();

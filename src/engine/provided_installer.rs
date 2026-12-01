@@ -143,7 +143,12 @@ struct WinePrefixGuard {
     done: bool,
 }
 impl WinePrefixGuard {
-    fn server_command(&self, argument: &str, timeout: u64) -> Result<()> {
+    fn server_command(
+        &self,
+        argument: &str,
+        timeout: u64,
+        allow_absent_server: bool,
+    ) -> Result<()> {
         let mut command = Command::new(&self.server);
         command
             .arg(argument)
@@ -160,9 +165,15 @@ impl WinePrefixGuard {
             std::time::Duration::from_secs(timeout),
             &cancel,
         )?;
+        let ok_exit =
+            receipt.exit_code == Some(0) || (allow_absent_server && receipt.exit_code == Some(1));
         ensure!(
-            !receipt.cancelled && receipt.failure.is_none() && receipt.exit_code == Some(0),
-            "Dedicated Wine prefix quiescence is unproven; keep checkpoint pending and do not restore while writers may remain"
+            !receipt.cancelled && receipt.failure.is_none() && ok_exit,
+            "Dedicated Wine prefix quiescence is unproven; keep checkpoint pending and do not restore while writers may remain (arg={}, exit={:?}, cancelled={}, failure={:?})",
+            argument,
+            receipt.exit_code,
+            receipt.cancelled,
+            receipt.failure
         );
         Ok(())
     }
@@ -186,7 +197,7 @@ impl WinePrefixGuard {
             done: true,
         };
         // Wait without killing any pre-existing server; refuse a busy prefix.
-        guard.server_command("-w", 10)?;
+        guard.server_command("-w", 10, false)?;
         recovery::atomic_write(
             &guard.pending,
             &serde_json::to_vec_pretty(&serde_json::json!({
@@ -202,8 +213,8 @@ impl WinePrefixGuard {
         if self.done {
             return Ok(());
         }
-        self.server_command("-k", 30)?;
-        self.server_command("-w", 30)?;
+        self.server_command("-k", 30, true)?;
+        self.server_command("-w", 30, false)?;
         fs::remove_file(&self.pending)?;
         fs::File::open(self.pending.parent().context("Wine marker has no parent")?)?.sync_all()?;
         self.done = true;

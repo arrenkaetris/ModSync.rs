@@ -347,13 +347,22 @@ fn prepare_program(
         let mut expected = BTreeMap::new();
         for (name, input) in bundle.inputs() {
             let raw = if input.is_prepared_header() {
+                let valid_header = name == "nwscript.nss"
+                    && installer.game == Some(inputs.game())
+                    && match inputs.game() {
+                        odypatcher::Game::K1 => {
+                            input.sha256()
+                                == "13e64e3dc9f65a821c7ebf80e97cdfd65505d0c581f5464ea5845af2c310157f"
+                                && input.raw().len() == 216650
+                        }
+                        odypatcher::Game::K2 => {
+                            input.sha256()
+                                == "afb8adb2c2806b9c5ef75360ec75ecc62b74bcfe9d42cc4f4e1d305b26a7805d"
+                                && input.raw().len() == 266225
+                        }
+                    };
                 ensure!(
-                    installer.game == Some(odypatcher::Game::K2)
-                        && inputs.game() == odypatcher::Game::K2
-                        && name == "nwscript.nss"
-                        && input.sha256()
-                            == "afb8adb2c2806b9c5ef75360ec75ecc62b74bcfe9d42cc4f4e1d305b26a7805d"
-                        && input.raw().len() == 266225,
+                    valid_header,
                     "Original prepared header does not match actual typed game"
                 );
                 input.raw().to_vec()
