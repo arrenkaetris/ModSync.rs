@@ -161,7 +161,14 @@ impl Engine {
                 "K2 preparation cannot use managed deployment"
             );
             let inspection = store.inspect(&expected.session_id, Some(&expected.checkpoint_id))?;
-            if let Some(committed) = inspection.checkpoint.preparation.as_ref() {
+            let inherited = if inspection.checkpoint.preparation.is_some() {
+                inspection.checkpoint.preparation
+            } else if !self.completed.is_empty() {
+                self.inherited_completed_k2_preparation(&binding)?
+            } else {
+                None
+            };
+            if let Some(committed) = inherited.as_ref() {
                 self.prepare_k2(guide, Some(committed), emit)?;
             } else {
                 let intent =

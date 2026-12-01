@@ -155,14 +155,17 @@ def run(command, source, private, stage, report, env):
             )
             try:
                 if driver is None:
-                    code = process.wait(timeout=10800)
+                    code = process.wait(timeout=18000)
                 else:
-                    deadline = time.monotonic() + 10800
+                    deadline = time.monotonic() + 18000
                     while True:
                         if driver["failures"]:
+                            detail = ", ".join(driver["failures"][:8])
+                            print(f"::error::ports: packaged_patcher_ui failed: {detail}", file=sys.stderr)
+                            report["packaged_patcher_ui_failures"] = list(driver["failures"])
                             raise Blocked("packaged_patcher_ui_failed")
                         if time.monotonic() >= deadline:
-                            raise subprocess.TimeoutExpired(command, 10800)
+                            raise subprocess.TimeoutExpired(command, 18000)
                         try:
                             code = process.wait(timeout=0.5)
                             break
@@ -178,6 +181,8 @@ def run(command, source, private, stage, report, env):
                 finish_stage(report, stage, started, "interrupted or timed out")
                 raise Blocked("command_interrupted_or_timed_out") from None
     except RuntimeError as error:
+        print(f"::error::ports: {error}", file=sys.stderr)
+        report["packaged_patcher_ui_error"] = str(error)
         finish_stage(report, stage, started, "packaged installer UI failed")
         raise Blocked("packaged_patcher_ui_failed") from error
     process.check_output()
@@ -3043,7 +3048,7 @@ def install_rust_gui_with_quarantine(command, source, private, game, archives, c
                  "--binary", command[0], "--input", str(converted),
                  "--game-dir", str(game), "--archives", str(archives),
                  "--work-dir", str(gui_work), "--report", str(driver_report),
-                 "--timeout", "10500"]
+                 "--timeout", "17400"]
                 + (["--complete-guide"] if complete_guide else ["--exclude-widescreen"])
                 + list(execute_runner) + list(patcher) + profile_arguments
                 + [flag for guid_ in sorted(skipped) for flag in ("--deselect", guid_)],

@@ -639,11 +639,14 @@ def driver(requestdir, game):
         while not stopped.wait(0.25):
             try:
                 for path in sorted(requests.glob('*.json')):
-                    if path.name in seen:
+                    if path.name in seen or path.name == 'wine-prefix-active.json':
                         continue
-                    if path.stat().st_size > MAX_REQUEST:
-                        raise ValueError('packaged_ui_request_bound')
-                    data = json.loads(path.read_text())
+                    try:
+                        if path.stat().st_size > MAX_REQUEST:
+                            raise ValueError('packaged_ui_request_bound')
+                        data = json.loads(path.read_text())
+                    except FileNotFoundError:
+                        continue
                     if data.get('backend') != 'mod-packaged' or data.get('status') != 'awaitingHeadlessInteraction':
                         continue
                     try:

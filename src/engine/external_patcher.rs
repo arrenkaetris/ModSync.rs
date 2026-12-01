@@ -80,10 +80,20 @@ impl Engine {
             Some(value) => value.native_path().context("HoloPatcher program missing")?,
             None => executable.as_path(),
         };
+        let executable_identity =
+            backend_contract::file_identity(&executable, &self.settings.cancelled)?;
+        let executable_sha = executable_identity["sha256"]
+            .as_str()
+            .context("Original executable SHA256 absent")?
+            .to_owned();
+        let packaged_cli = packaged
+            && crate::archive_generation::external_patcher_source::is_cli_packaged_installer(
+                &executable_sha,
+            );
         let backend_identity = match invocation {
             Some(value) => backend_contract::invocation_identity(value, &self.settings.cancelled)?,
             None => serde_json::json!({ "kind": "originalPackagedExecutable",
-                "program": backend_contract::file_identity(&executable, &self.settings.cancelled)?,
+                "program": executable_identity,
                 "systemDependencyClosureVerified": false }),
         };
         let (lock, operation) = self
@@ -130,6 +140,29 @@ impl Engine {
                     .arg(index.to_string());
             }
         }
+        let mut packaged_cli_args = Vec::new();
+        if packaged_cli {
+            let game_dir = self.settings.roots.game.to_string_lossy().into_owned();
+            let data_dir = base.to_string_lossy().into_owned();
+            command
+                .arg("--game-dir")
+                .arg(&self.settings.roots.game)
+                .arg("--tslpatchdata")
+                .arg(base);
+            packaged_cli_args.extend([
+                "--game-dir".into(),
+                game_dir,
+                "--tslpatchdata".into(),
+                data_dir,
+            ]);
+            if let Some(index) = source.selected_namespace() {
+                let index_text = index.to_string();
+                command.arg("--namespace-option-index").arg(&index_text);
+                packaged_cli_args.extend(["--namespace-option-index".into(), index_text]);
+            }
+            command.arg("--install");
+            packaged_cli_args.push("--install".into());
+        }
         // Remove historical logs after any exact source-deletion interpretation.
         // The request retains both raw and submitted package identities.
         clear_patcher_logs(base)?;
@@ -139,20 +172,20 @@ impl Engine {
         let request_path = requests.join(format!("{request_id}.json"));
         let mut request = serde_json::json!({
             "schemaVersion": 1, "requestId": request_id,
-            "status": if packaged { "awaitingHeadlessInteraction" } else { "runningExternalBackend" },
+            "status": if packaged && !packaged_cli { "awaitingHeadlessInteraction" } else { "runningExternalBackend" },
             "backend": if packaged { "mod-packaged" } else { "holo-patcher" },
             "componentGuid": source.component_guid(), "operationIndex": source.operation_index(),
             "instruction": instruction, "originalSourceAuthority": source.provenance(),
             "sourceExecutable": source.original_package_root().join(source.executable_relative_path()),
             "stagedExecutable": executable, "selectedIni": selected_ini,
-            "executableSha256": backend_contract::file_identity(&executable, &self.settings.cancelled)?["sha256"],
+            "executableSha256": executable_sha,
             "namespaceIndex": source.selected_namespace(), "gameTarget": self.settings.roots.game,
             "headlessDisplay": session.headless.display, "checkpointOperations": [operation],
             "rawPackage": raw_package, "submittedPackage": submitted_package,
             "sourceIniInterpretation": ini_interpretation,
             "backendIdentity": backend_identity,
             "launch": backend_contract::launch_identity(&command)?,
-            "argumentsPassedToExecutable": if packaged { serde_json::json!([]) } else { serde_json::Value::Null },
+            "argumentsPassedToExecutable": if packaged { serde_json::json!(packaged_cli_args) } else { serde_json::Value::Null },
             "checkpointCommitVerified": false, "laneParityVerified": false,
             "effectPredictionVerified": false
         });

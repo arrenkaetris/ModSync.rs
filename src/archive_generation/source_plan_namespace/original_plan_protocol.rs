@@ -79,6 +79,10 @@ const CLI_INSTALLERS: [&str; 4] = [
     "5cc9fc7aeafefb8b18cd584de0ad530f5c7a057e4b0a1308ed7bc6a9e4bc3fbe",
 ];
 
+pub(in crate::archive_generation) fn cli_packaged_installer(sha256: &str) -> bool {
+    CLI_INSTALLERS.contains(&sha256)
+}
+
 fn fields(value: &Value, required: &[&str], optional: &[&str]) -> Result<()> {
     let map = value
         .as_object()

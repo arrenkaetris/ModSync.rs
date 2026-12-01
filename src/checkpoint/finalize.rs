@@ -157,6 +157,51 @@ impl Store {
         Ok(())
     }
 
+    /// Return the committed K2 preparation binding from a finalized completion
+    /// receipt's checkpoint session, if any.
+    pub fn completion_preparation(&self) -> Result<Option<serde_json::Value>> {
+        use std::io::Read;
+        let path = recovery::state_dir(&self.roots).join("completion.json");
+        let file = match crate::paths::open_regular_read(&path) {
+            Ok(file) => file,
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        ensure!(
+            file.metadata()?.len() <= 64 * 1024 * 1024,
+            "Completion receipt exceeds bound"
+        );
+        let mut bytes = Vec::new();
+        file.take(64 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() <= 64 * 1024 * 1024,
+            "Completion receipt exceeds bound"
+        );
+        let document: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let Some(report_value) = document.get("installReport") else {
+            return Ok(None);
+        };
+        let report: crate::engine::InstallReport = serde_json::from_value(report_value.clone())?;
+        let Some(identity) = report.checkpoint.as_ref() else {
+            return Ok(None);
+        };
+        let (_, head, _) = self.checked_history(&identity.session_id)?;
+        ensure!(
+            head.status == "Complete"
+                && head.checkpoint_id == identity.checkpoint_id
+                && head.generation == identity.generation,
+            "Completed preparation session is not finalized at its recorded HEAD"
+        );
+        let inspected = self.inspect(&identity.session_id, Some(&identity.checkpoint_id))?;
+        Ok(inspected.checkpoint.preparation)
+    }
+
     /// Idle component boundaries are still an unfinished install. Legacy whole-run
     /// restore cannot safely restore only roots and leave auxiliary state behind.
     pub fn ensure_no_unfinished_install_sessions(&self) -> Result<()> {

@@ -87,11 +87,11 @@ impl Engine {
                 self.k1_publish(candidate, emit)?;
             }
             Role::Galaxy => {
+                // `k1_galaxy_base` runs the linked built-in odypatcher in a
+                // private projection even when another patcher backend is
+                // configured for `Patcher` actions.
                 ensure!(
-                    self.settings.patcher_engine == PatcherEngine::OdyPatcher
-                        && self.settings.patcher.is_none()
-                        && self.patcher_invocation.is_none()
-                        && self.settings.provided_installer.is_none(),
+                    self.settings.provided_installer.is_none(),
                     "Galaxy Vanilla requires the linked built-in native backend"
                 );
                 let contract = recipe::galaxy_contract(

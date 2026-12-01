@@ -396,13 +396,12 @@ class ArtifactsClient:
             for artifact in batch:
                 found[artifact.get("id")] = artifact
             total = payload.get("total_count")
-            if len(batch) < self._per_page:
-                if has_next:
-                    raise ArtifactError("list artifacts: incomplete listing")
+            if has_next:
+                page += 1
+                continue
+            if link or len(batch) < self._per_page:
                 break
-            if not has_next and isinstance(total, int) and len(found) >= total:
-                break
-            if link and not has_next:
+            if isinstance(total, int) and len(found) >= total:
                 break
             page += 1
         else:

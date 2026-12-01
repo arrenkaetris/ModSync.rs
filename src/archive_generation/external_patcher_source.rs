@@ -740,6 +740,10 @@ pub(crate) fn resolve(
     Ok(Some(witness))
 }
 
+pub(crate) fn is_cli_packaged_installer(sha256: &str) -> bool {
+    super::source_plan_namespace::original_plan_protocol::cli_packaged_installer(sha256)
+}
+
 /// Validate complete original source owners before external backend processing.
 /// Nonpatcher file-effect owners remain with their existing runtime authority.
 pub(crate) fn verify_component_original(

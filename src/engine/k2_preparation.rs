@@ -74,6 +74,24 @@ impl Engine {
         Ok(())
     }
 
+    pub(super) fn inherited_completed_k2_preparation(
+        &self,
+        binding: &Value,
+    ) -> Result<Option<Value>> {
+        if self.completed.is_empty() {
+            return Ok(None);
+        }
+        let store = crate::checkpoint::Store::open(&self.settings.roots)?;
+        if let Some(preparation) = store.completion_preparation()? {
+            return Ok(Some(preparation));
+        }
+        // Non-checkpointed completed base phase whose receipt was already verified.
+        if self.verify_k2_prepared_bytes().is_ok() {
+            return Ok(Some(binding.clone()));
+        }
+        Ok(None)
+    }
+
     pub(super) fn prepare_k2(
         &mut self,
         guide: &Guide,
@@ -87,8 +105,10 @@ impl Engine {
             self.path_policy.case_insensitive,
             "K2 preparation requires collision-checked Windows path semantics"
         );
-        let inherited = if !self.install && committed.is_none() {
-            if let Some(request) = &self.checkpoint_resume {
+        let inherited = if committed.is_none() {
+            if !self.install
+                && let Some(request) = &self.checkpoint_resume
+            {
                 let store = crate::checkpoint::Store::open(&self.settings.roots)?;
                 let verified = store.verify(
                     &request.expected.session_id,
@@ -108,6 +128,8 @@ impl Engine {
                     "Preparation requires current committed HEAD"
                 );
                 inspected.checkpoint.preparation
+            } else if !self.completed.is_empty() {
+                self.inherited_completed_k2_preparation(&binding)?
             } else {
                 None
             }

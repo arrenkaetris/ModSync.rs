@@ -604,6 +604,7 @@ pub struct Engine {
     exact_patcher_prediction: bool,
     unobserved_external_installer_effects: bool,
     filesystem_trace: Option<filesystem_trace::Trace>,
+    prediction_projection: Option<patcher_prediction::PredictionProjection>,
     directories: BTreeMap<String, PathBuf>,
     selection_directory_stamps: BTreeMap<PathBuf, String>,
     install: bool,
@@ -845,6 +846,7 @@ impl Engine {
             exact_patcher_prediction: false,
             unobserved_external_installer_effects: false,
             filesystem_trace: None,
+            prediction_projection: None,
             directories: BTreeMap::new(),
             selection_directory_stamps: BTreeMap::new(),
             install: false,
@@ -2810,6 +2812,7 @@ impl Engine {
             },
         );
         self.install = true;
+        self.prediction_projection = None;
         self.begin_filesystem_trace()?;
         if self.component_checkpoints {
             self.run_checkpointed(

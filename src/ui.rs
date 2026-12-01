@@ -4232,6 +4232,32 @@ impl App {
                         )));
                         ctx.request_repaint();
                     };
+                    let log_validation_failure = |report: &modsync::validation::Report| {
+                        if report.success {
+                            return;
+                        }
+                        for stage in &report.stages {
+                            if !stage.passed {
+                                eprintln!(
+                                    "Validation stage {:?} failed: {}",
+                                    stage.stage, stage.summary
+                                );
+                                for message in &stage.messages {
+                                    eprintln!("  {message}");
+                                }
+                            }
+                        }
+                        if let Some(dry_run) = &report.dry_run {
+                            for issue in dry_run
+                                .issues
+                                .iter()
+                                .filter(|i| i.severity == "Error")
+                                .take(20)
+                            {
+                                eprintln!("Validation dry-run error: {}", issue.message);
+                            }
+                        }
+                    };
                     let report_settings = (job == Job::Validate).then(|| settings.clone());
                     let mut engine = match Engine::new_with_case_insensitive_pathing(
                         settings,
@@ -4252,6 +4278,7 @@ impl App {
                             }) else {
                                 return Err(error);
                             };
+                            log_validation_failure(&report);
                             let _ = tx.send(Message::ValidationTerminal(validation_run, report));
                             anyhow::bail!("Validation pipeline reported errors");
                         }
@@ -4294,6 +4321,7 @@ impl App {
                             ),
                         };
                         let success = report.success;
+                        log_validation_failure(&report);
                         let _ = tx.send(Message::ValidationTerminal(validation_run, report));
                         anyhow::ensure!(success, "Validation pipeline reported errors");
                         return Ok(());

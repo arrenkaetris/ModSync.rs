@@ -312,21 +312,24 @@ class ListingTests(ClientTestCase):
         result = self.client.list_artifacts()
         self.assertEqual(len(result), 103)
 
-    def test_short_page_with_rel_next_raises_incomplete_listing(self):
-        for index in range(1, 4):
+    def test_short_middle_page_with_rel_next_continues_paging(self):
+        for index in range(1, 104):
             self.api.add(index, "blob-%d" % index)
 
-        def short_responder(handler, _record):
-            send(
-                handler,
-                200,
-                {"total_count": 105, "artifacts": self.api.artifacts},
-                {"Link": '<https://api.github.com/artifacts?page=2>; rel="next"'},
-            )
+        def page_responder(handler, record):
+            page = int(record["query"]["page"][0])
+            if page == 1:
+                window = self.api.artifacts[:98]
+                link = '<https://api.github.com/artifacts?page=2>; rel="next"'
+            else:
+                window = self.api.artifacts[98:]
+                link = '<https://api.github.com/artifacts?page=1>; rel="prev"'
+            send(handler, 200, {"total_count": 105, "artifacts": window}, {"Link": link})
 
-        self.api.override(lambda r: r["method"] == "GET" and r["path"] == BASE, short_responder, times=1)
-        with self.assertRaisesRegex(ArtifactError, "incomplete listing"):
-            self.client.list_artifacts()
+        self.api.override(lambda r: r["method"] == "GET" and r["path"] == BASE, page_responder, times=2)
+        result = self.client.list_artifacts()
+        self.assertEqual(len(result), 103)
+        self.assertEqual([r["query"]["page"] for r in self.api.hits("/artifacts")], [["1"], ["2"]])
 
 
 class RedirectAndDownloadTests(ClientTestCase):

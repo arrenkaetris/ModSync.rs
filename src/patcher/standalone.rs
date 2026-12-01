@@ -407,6 +407,33 @@ fn run_unix(options: &Options, cancelled: &AtomicBool) -> Result<Output> {
     run_command(command, options.timeout, cancelled)?.into_output()
 }
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+fn pump_pipe_to_file(
+    mut pipe: impl std::io::Read + Send + 'static,
+    mut file: std::fs::File,
+    limit: u64,
+) -> std::thread::JoinHandle<Result<()>> {
+    std::thread::spawn(move || -> Result<()> {
+        use std::io::Write;
+        let mut buffer = [0u8; 64 * 1024];
+        let mut written = 0u64;
+        // Write at most `limit + 1` bytes so disk stays bounded while the
+        // polling loop still observes `len() > output_limit`.
+        let cap = limit.saturating_add(1);
+        loop {
+            let size = pipe.read(&mut buffer)?;
+            if size == 0 {
+                break;
+            }
+            if written < cap {
+                let take = ((cap - written) as usize).min(size);
+                file.write_all(&buffer[..take])?;
+                written += take as u64;
+            }
+        }
+        Ok(())
+    })
+}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_unix_command(
     mut command: std::process::Command,
     timeout: Duration,
@@ -418,30 +445,38 @@ fn run_unix_command(
     if streaming {
         live_output::command(&command)?;
     }
-    let launch = (|| -> Result<_> {
-        let stdout = tempfile::tempfile()?;
-        let stderr = tempfile::tempfile()?;
-        command
-            .stdout(stdout.try_clone()?)
-            .stderr(stderr.try_clone()?);
-        ensure!(
-            !cancelled.load(Ordering::Acquire),
-            "External program cancelled"
-        );
-        let child = command.spawn().context("Start external program")?;
-        Ok((stdout, stderr, child))
-    })();
-    let (stdout, stderr, child) = match launch {
-        Ok(value) => value,
-        Err(error) => return Ok(CommandReceipt::no_child_started(error, cancelled)),
-    };
-    let mut owner = OwnedChild(Some(child), false);
-    let mut output = streaming.then(|| live_output::LiveOutput::new(&stdout, &stderr));
     let output_limit = if streaming {
         live_output::STREAM_LIMIT
     } else {
         OUTPUT_LIMIT
     };
+    let launch = (|| -> Result<_> {
+        let stdout = tempfile::tempfile()?;
+        let stderr = tempfile::tempfile()?;
+        let stdout_writer = stdout.try_clone()?;
+        let stderr_writer = stderr.try_clone()?;
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        ensure!(
+            !cancelled.load(Ordering::Acquire),
+            "External program cancelled"
+        );
+        let mut child = command.spawn().context("Start external program")?;
+        let out_pump = child
+            .stdout
+            .take()
+            .map(|pipe| pump_pipe_to_file(pipe, stdout_writer, output_limit));
+        let err_pump = child
+            .stderr
+            .take()
+            .map(|pipe| pump_pipe_to_file(pipe, stderr_writer, output_limit));
+        Ok((stdout, stderr, child, out_pump, err_pump))
+    })();
+    let (stdout, stderr, child, out_pump, err_pump) = match launch {
+        Ok(value) => value,
+        Err(error) => return Ok(CommandReceipt::no_child_started(error, cancelled)),
+    };
+    let mut owner = OwnedChild(Some(child), false);
+    let mut output = streaming.then(|| live_output::LiveOutput::new(&stdout, &stderr));
     let outcome = (|| -> Result<()> {
         let started = Instant::now();
         let child = owner.0.as_mut().context("Missing child owner")?;
@@ -518,6 +553,21 @@ fn run_unix_command(
         }
     };
     drop(owner);
+    if process_group_quiescent {
+        for handle in [out_pump, err_pump].into_iter().flatten() {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    stream_error.get_or_insert(error);
+                }
+                Err(_) => {
+                    stream_error.get_or_insert_with(|| {
+                        anyhow::anyhow!("External output reader thread panicked")
+                    });
+                }
+            }
+        }
+    }
     if let Some(output) = &mut output
         && let Err(error) = output.finish()
     {
