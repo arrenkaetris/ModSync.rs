@@ -152,6 +152,22 @@ fn ordinary(path: &Path) -> Result<std::fs::Metadata> {
     Ok(metadata)
 }
 
+/// Copy the complete payload into a fresh directory under `parent` so
+/// namespace selection and relative assets retain their layout without
+/// altering source INIs or placing executables under `$TMPDIR`.
+pub(super) fn stage_in(
+    parent: &Path,
+    source: &Path,
+    cancelled: &AtomicBool,
+) -> Result<(tempfile::TempDir, std::path::PathBuf)> {
+    ensure!(
+        ordinary(source)?.is_dir(),
+        "Patcher source must be a directory"
+    );
+    let owner = tempfile::Builder::new().prefix("pkg-").tempdir_in(parent)?;
+    stage_into(owner, source, cancelled)
+}
+
 /// Copy the complete payload so namespace selection and relative assets retain
 /// their layout, while preparation and backend writes cannot alter source INIs.
 pub(super) fn stage(
@@ -163,6 +179,14 @@ pub(super) fn stage(
         "Patcher source must be a directory"
     );
     let owner = tempfile::tempdir()?;
+    stage_into(owner, source, cancelled)
+}
+
+fn stage_into(
+    owner: tempfile::TempDir,
+    source: &Path,
+    cancelled: &AtomicBool,
+) -> Result<(tempfile::TempDir, std::path::PathBuf)> {
     let root = owner.path().join(
         if source
             .file_name()

@@ -61,7 +61,13 @@ impl ProvidedInstallerRunner {
             .env_remove("XAUTHORITY")
             .env("DISPLAY", display);
         if windows_exe {
+            // Wine <= 9 forwards POSIX TMPDIR into Windows child environments, where
+            // Python resolves it onto Z:\... and trips HoloPatcher's temp-dir check;
+            // removing these lets Wine use the prefix-local Temp directory instead.
             command
+                .env_remove("TMPDIR")
+                .env_remove("TEMP")
+                .env_remove("TMP")
                 .env("WINEDLLOVERRIDES", "mscoree,mshtml=")
                 .env("PYTHONUNBUFFERED", "1");
         } else {
@@ -391,7 +397,10 @@ impl Engine {
         );
         let source_package =
             backend_contract::PackageIdentity::capture(base, &self.settings.cancelled)?;
-        let (_stage, staged_base) = patcher_prepare::stage(base, &self.settings.cancelled)?;
+        let staging_parent = requests.join("staged-packages");
+        fs::create_dir_all(&staging_parent)?;
+        let (_stage, staged_base) =
+            patcher_prepare::stage_in(&staging_parent, base, &self.settings.cancelled)?;
         ensure!(
             backend_contract::PackageIdentity::capture(&staged_base, &self.settings.cancelled)?
                 == source_package

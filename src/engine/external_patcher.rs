@@ -56,8 +56,13 @@ impl Engine {
                 && !requests.starts_with(&self.settings.roots.mods),
             "Backend request storage must be outside mod and game trees"
         );
-        let (_stage, staged_root) =
-            patcher_prepare::stage(source.original_package_root(), &self.settings.cancelled)?;
+        let staging_parent = requests.join("staged-packages");
+        fs::create_dir_all(&staging_parent)?;
+        let (_stage, staged_root) = patcher_prepare::stage_in(
+            &staging_parent,
+            source.original_package_root(),
+            &self.settings.cancelled,
+        )?;
         source.verify_staged_original(&staged_root, &self.settings.cancelled)?;
         let raw_package =
             backend_contract::PackageIdentity::capture(&staged_root, &self.settings.cancelled)?;
