@@ -253,6 +253,56 @@ class KotorCanonicalTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "digest mismatch"):
                 kc.collect_canonical_digests(game, trees)
 
+    def test_erf_trailing_nul_in_loc_string_normalizes_and_diff_structure_pinpoints(self):
+        utc = build_gff([("Hp", 5, struct.pack("<i", 10))])
+        # Build two MODs whose localized string differs only by trailing NUL bytes.
+        mod_a = bytearray(build_erf([(b"hero", 2027, utc)]))
+        mod_b = bytearray(build_erf([(b"hero", 2027, utc)]))
+
+        def with_loc_string(buf: bytes, text: bytes) -> bytes:
+            loc_entry = struct.pack("<II", 0, len(text)) + text
+            loc_cnt = 1
+            loc_sz = len(loc_entry)
+            loc_off = 160
+            key_off = loc_off + loc_sz
+            res_off = key_off + 24
+            data_off = res_off + 8
+            old_key = buf[160:184]
+            old_payload = buf[192:]
+            hdr = bytearray(b"MOD V1.0")
+            hdr.extend(struct.pack("<IIIIII", loc_cnt, loc_sz, 1, loc_off, key_off, res_off))
+            hdr.extend(b"\x00" * (160 - len(hdr)))
+            res_tbl = struct.pack("<II", data_off, len(old_payload))
+            return bytes(hdr) + loc_entry + old_key + res_tbl + old_payload
+
+        a_bytes = with_loc_string(bytes(mod_a), b"Title\x00\x00")
+        b_bytes = with_loc_string(bytes(mod_b), b"Title")
+        self.assertNotEqual(a_bytes, b_bytes)
+        self.assertEqual(kc.canonical_erf(a_bytes), kc.canonical_erf(b_bytes))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            g1, g2 = root / "g1", root / "g2"
+            (g1 / "override").mkdir(parents=True)
+            (g2 / "override").mkdir(parents=True)
+            da = build_2da([b"Col"], [b"0", b"1"], [b"same", b"old"])
+            db = build_2da([b"Col"], [b"0", b"1"], [b"same", b"new"])
+            (g1 / "override/spells.2da").write_bytes(da)
+            (g2 / "override/spells.2da").write_bytes(db)
+            t1 = {"rootMode": {"readonly": False, "unix": 0o755},
+                  "entries": {"override/spells.2da": {"kind": "file", "mode": {"readonly": False, "unix": 0o644},
+                                                      "sha256": hashlib.sha256(da).hexdigest(), "size": len(da)}}}
+            t2 = {"rootMode": {"readonly": False, "unix": 0o755},
+                  "entries": {"override/spells.2da": {"kind": "file", "mode": {"readonly": False, "unix": 0o644},
+                                                      "sha256": hashlib.sha256(db).hexdigest(), "size": len(db)}}}
+            d1 = kc.collect_canonical_digests_from_game_dir(g1, t1)
+            self.assertIn(f".2da:{hashlib.sha256(da).hexdigest()}", d1["objects"])
+            s1 = kc.describe_final_structure(g1, t1)
+            s2 = kc.describe_final_structure(g2, t2)
+            diff = kc.diff_structure(s1["files"]["override/spells.2da"], s2["files"]["override/spells.2da"])
+            self.assertEqual(diff["format"], "2da")
+            self.assertEqual([r["row"] for r in diff["differing_rows"]], [1])
+
 
 if __name__ == "__main__":
     unittest.main()

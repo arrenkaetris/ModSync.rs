@@ -366,5 +366,265 @@ class CanonicalComparisonTests(unittest.TestCase):
             pc.validate_canonical_digests({"schema": "kotor-canonical-digests-v1", "objects": {"bad": {}}})
 
 
+class GuiFinalTreeComparisonTests(unittest.TestCase):
+    def test_judge_supports_final_tree_only_gui_cells(self):
+        cells = lanes()
+        for backend in pc.BACKENDS:
+            cells[(backend, "gui")] = {"final": tree(**{"override/a.2da": "patched", "override/b.tga": "plain"})}
+        _, wrong = run(cells)
+        self.assertEqual(wrong, [])
+
+        cells[("holo-patcher", "gui")]["final"] = tree(**{"override/a.2da": "drift", "override/b.tga": "plain"})
+        _, wrong_one = run(cells)
+        self.assertEqual([w["lane"] for w in wrong_one], [["holo-patcher", "gui"]])
+        self.assertEqual([w["first_differing_boundary"] for w in wrong_one], ["final"])
+
+    def test_scan_game_tree_and_gui_export_and_artifacts_roundtrip(self):
+        import json
+        from unittest import mock
+        import patcher_comparison_artifacts as pca
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game = root / "game"
+            archives = root / "archives"
+            game.mkdir()
+            archives.mkdir()
+            (game / "override").mkdir()
+            (game / "override" / "sample.tga").write_bytes(b"IMGDATA")
+            guide = root / "converted.toml"
+            guide.write_text('Name = "g"\n[[Components]]\nGuid = "c1"\nName = "C1"\nIsSelected = true\n[[Components.Instructions]]\nAction = "Copy"\nSource = ["a"]\nDestination = "."\n', encoding="utf-8")
+            binary = root / "modsync"
+            binary.write_bytes(b"#!/bin/sh\n")
+            binary.chmod(0o755)
+            bin_sha = pc.file_hash(binary)
+            guide_sha = pc.file_hash(guide)
+            state_dir = pc.kotor_canonical.state_dir_for_game(game.resolve())
+            state_dir.mkdir(parents=True)
+            comp_def = {
+                "Guid": "c1",
+                "Name": "C1",
+                "IsSelected": True,
+                "Instructions": [{"Action": "Copy", "Source": ["a"], "Destination": "."}],
+            }
+            (state_dir / "completion.json").write_text(json.dumps({
+                "game": str(game.resolve()),
+                "mods": str(archives.resolve()),
+                "components": [comp_def],
+            }), encoding="utf-8")
+            report_path = root / "lane-report.json"
+            report_path.write_text(json.dumps({
+                "status": "installed",
+                "implementation": "rust",
+                "mode": "gui",
+                "partial": False,
+                "omitted_components": [],
+                "component_count": 1,
+                "lane_errors": {"count": 0},
+                "guide_sha256": guide_sha,
+                "converted_sha256": guide_sha,
+                "ui_completed": True,
+                "complete_guide": True,
+                "install_profile": {
+                    "game": "k2",
+                    "profile": "exhaustive",
+                    "selected_guids": ["c1"],
+                },
+                "patcher_comparison_execution": {
+                    "schema_version": 1,
+                    "backend": "ody-patcher",
+                    "mode": "gui",
+                    "command": [str(binary), "gui", "--patcher-engine", "ody-patcher"],
+                    "binary_sha256": bin_sha,
+                    "engine_sha": "a" * 40,
+                    "guide_digest": guide_sha,
+                    "input_digest": guide_sha,
+                    "profile": "exhaustive",
+                    "selected_guid_order": ["c1"],
+                    "session_id": None,
+                    "checkpoint_id": None,
+                    "request_dir": None,
+                    "binary": str(binary),
+                    "converted_guide": str(guide),
+                    "game_dir": str(game.resolve()),
+                    "archives": str(archives.resolve()),
+                    "output_dir": str(root / "export"),
+                },
+            }), encoding="utf-8")
+            with mock.patch.object(pc.fullrun_contract, "require_complete"):
+                rc = pc.export(argparse.Namespace(
+                    backend="ody-patcher",
+                    mode="gui",
+                    binary=str(binary),
+                    game_dir=str(game),
+                    archives=str(archives),
+                    converted_guide=str(guide),
+                    lane_report=str(report_path),
+                    output_dir=str(root / "export"),
+                ))
+            self.assertEqual(rc, None)
+            receipt, docs = pca.export_documents(root / "export")
+            self.assertFalse(receipt["checkpoint_commit_verified"])
+            self.assertIn("final-structure.json", docs)
+            self.assertEqual([b["key"] for b in receipt["boundaries"]], ["final"])
+
+            # Symlinks in game tree are rejected by scan_game_tree.
+            (game / "override" / "link").symlink_to(game / "override" / "sample.tga")
+            with self.assertRaisesRegex(ValueError, "Symlinks"):
+                pc.scan_game_tree(game)
+
+    def test_compare_mixed_cli_checkpointed_and_gui_final_tree_end_to_end(self):
+        import contextlib
+        import io
+        import json
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            guide = root / "converted.toml"
+            guide.write_text('Name = "g"\n', encoding="utf-8")
+            binary_cli = root / "modsync-cli"
+            binary_gui = root / "modsync-gui"
+            binary_cli.write_bytes(b"#!/bin/sh\ncli\n")
+            binary_gui.write_bytes(b"#!/bin/sh\ngui\n")
+            bin_sha_cli = pc.file_hash(binary_cli)
+            bin_sha_gui = pc.file_hash(binary_gui)
+            guide_sha = pc.file_hash(guide)
+            game_dir = root / "game"
+            game_dir.mkdir()
+            comp_def = {
+                "Guid": "c1",
+                "Name": "C1",
+                "IsSelected": True,
+                "Instructions": [{"Action": "Copy", "Source": ["a"], "Destination": "."}],
+            }
+            baseline_tree = tree()
+            final_tree_ok = tree(**{"override/a.2da": "same"})
+            final_tree_bad = tree(**{"override/a.2da": "drift"})
+            struct_ok = {"schema": pc.kotor_canonical.STRUCTURE_SCHEMA, "files": {
+                "override/a.2da": {"format": "2da", "cols": ["label"], "row_count": 1, "rows": [["0", "h1"]]},
+            }}
+            struct_bad = {"schema": pc.kotor_canonical.STRUCTURE_SCHEMA, "files": {
+                "override/a.2da": {"format": "2da", "cols": ["label"], "row_count": 1, "rows": [["0", "h2"]]},
+            }}
+
+            def write_cell(backend, mode, sid, bad=False):
+                cell_dir = root / f"{backend}-{mode}"
+                cell_dir.mkdir()
+                bin_path = binary_cli if mode == "cli" else binary_gui
+                bin_sha = bin_sha_cli if mode == "cli" else bin_sha_gui
+                subcmd = "install" if mode == "cli" else "gui"
+                report = {
+                    "status": "installed",
+                    "implementation": "rust",
+                    "mode": mode,
+                    "partial": False,
+                    "omitted_components": [],
+                    "component_count": 1,
+                    "lane_errors": {"count": 0},
+                    "guide_sha256": guide_sha,
+                    "converted_sha256": guide_sha,
+                    "install_profile": {"game": "k2", "profile": "exhaustive", "selected_guids": ["c1"]},
+                    "patcher_comparison_execution": {
+                        "schema_version": 1,
+                        "backend": backend,
+                        "mode": mode,
+                        "command": [str(bin_path), subcmd, "--patcher-engine", backend],
+                        "binary_sha256": bin_sha,
+                        "engine_sha": "a" * 40,
+                        "guide_digest": guide_sha,
+                        "input_digest": guide_sha,
+                        "profile": "exhaustive",
+                        "selected_guid_order": ["c1"],
+                        "game_dir": str(game_dir),
+                    },
+                }
+                pc.write(cell_dir / "lane-report.json", report)
+                pc.write(cell_dir / "external-requests.json", [])
+                pc.write(cell_dir / "canonical-digests.json", {"schema": pc.kotor_canonical.SCHEMA, "objects": {}})
+                pc.write(cell_dir / "final-structure.json", struct_bad if bad else struct_ok)
+                ftree = final_tree_bad if bad else final_tree_ok
+                if mode == "cli":
+                    cp_base_id = "cp-base"
+                    cp_comp_id = "cp-comp"
+                    defs_sha = pc.value_hash([comp_def])
+                    empty_sha = pc.value_hash([])
+                    fin_receipt = {"installReport": {"checkpoint": {"sessionId": sid, "checkpointId": cp_comp_id}}}
+                    session_obj = {
+                        "sessionId": sid, "installScope": "install", "origin": "rust",
+                        "definitionsSha256": defs_sha,
+                        "roots": {"game": str(game_dir), "mods": str(root / "archives")},
+                    }
+                    insp_base = {
+                        "schemaVersion": 1, "operation": "inspect", "sessionId": sid, "checkpointId": cp_base_id,
+                        "pendingOperations": [], "headCheckpointId": cp_comp_id, "session": session_obj,
+                        "finalizationReceipt": fin_receipt,
+                        "checkpoint": {"sessionId": sid, "checkpointId": cp_base_id, "sequence": 0, "kind": "Baseline",
+                                       "component": None, "completedComponents": [], "completedSha256": empty_sha, "game": baseline_tree},
+                    }
+                    insp_comp = {
+                        "schemaVersion": 1, "operation": "inspect", "sessionId": sid, "checkpointId": cp_comp_id,
+                        "pendingOperations": [], "headCheckpointId": cp_comp_id, "session": session_obj,
+                        "finalizationReceipt": fin_receipt,
+                        "checkpoint": {"sessionId": sid, "checkpointId": cp_comp_id, "sequence": 1, "kind": "Component",
+                                       "component": {"guid": "c1"}, "completedComponents": [comp_def], "completedSha256": defs_sha, "game": ftree},
+                    }
+                    ver_base = {"schemaVersion": 1, "operation": "verify", "sessionId": sid, "checkpointId": cp_base_id}
+                    ver_comp = {"schemaVersion": 1, "operation": "verify", "sessionId": sid, "checkpointId": cp_comp_id}
+                    cmds = []
+                    for fname, doc_obj in (("insp-0.json", insp_base), ("insp-1.json", insp_comp), ("ver-0.json", ver_base), ("ver-1.json", ver_comp)):
+                        pc.write(cell_dir / fname, doc_obj)
+                        cmds.append({"command": ["modsync"], "document": fname, "sha256": pc.file_hash(cell_dir / fname)})
+                    pc.write(cell_dir / "b-0.json", {"key": "sessionBaseline", "session_id": sid, "checkpoint_id": cp_base_id, "definition_prefix_sha256": empty_sha, "game": baseline_tree})
+                    pc.write(cell_dir / "b-1.json", {"key": "component/c1/1", "session_id": sid, "checkpoint_id": cp_comp_id, "definition_prefix_sha256": defs_sha, "game": ftree})
+                    boundaries = [
+                        {"key": "sessionBaseline", "document": "b-0.json", "sha256": pc.file_hash(cell_dir / "b-0.json"), "game_tree_sha256": pc.value_hash(baseline_tree), "definition_prefix_sha256": empty_sha},
+                        {"key": "component/c1/1", "document": "b-1.json", "sha256": pc.file_hash(cell_dir / "b-1.json"), "game_tree_sha256": pc.value_hash(ftree), "definition_prefix_sha256": defs_sha},
+                    ]
+                    chain = [{"session_id": sid, "checkpoint_id": cp_comp_id, "definitions_sha256": defs_sha, "finalization_receipt": fin_receipt}]
+                    baseline_sha = boundaries[0]["game_tree_sha256"]
+                    commit_verified = True
+                else:
+                    defs_sha = pc.value_hash([comp_def])
+                    pc.write(cell_dir / "b-0.json", {"key": "final", "definition_prefix_sha256": defs_sha, "completed_components": [comp_def], "game": ftree})
+                    boundaries = [{"key": "final", "document": "b-0.json", "sha256": pc.file_hash(cell_dir / "b-0.json"), "game_tree_sha256": pc.value_hash(ftree), "definition_prefix_sha256": defs_sha}]
+                    cmds, chain, baseline_sha, commit_verified = [], [], "", False
+                pc.write(cell_dir / "receipt.json", {
+                    "schema": pc.SCHEMA, "game": "k2", "backend": backend, "mode": mode,
+                    "engine_sha": "a" * 40, "binary_sha256": bin_sha, "guide_sha256": guide_sha, "input_sha256": guide_sha,
+                    "profile": "exhaustive", "selected_guid_order": ["c1"], "session_chain": chain, "boundaries": boundaries,
+                    "final_game_tree_sha256": boundaries[-1]["game_tree_sha256"], "baseline_game_tree_sha256": baseline_sha,
+                    "checkpoint_commit_verified": commit_verified, "patcher_operations": [["c1", 0]],
+                    "external_requests_sha256": pc.file_hash(cell_dir / "external-requests.json"),
+                    "canonical_digests_sha256": pc.file_hash(cell_dir / "canonical-digests.json"),
+                    "final_structure_sha256": pc.file_hash(cell_dir / "final-structure.json"),
+                    "lane_report_sha256": pc.file_hash(cell_dir / "lane-report.json"),
+                    "checkpoint_commands": cmds,
+                })
+                return str(cell_dir / "receipt.json")
+
+            ok_receipts = [
+                write_cell(b, m, f"{b}-{m}")
+                for b in pc.BACKENDS for m in pc.MODES
+            ]
+            # Remove requests empty-op check for this unit test by patching validate_requests & judge vacuous guard cleanly.
+            with mock.patch.object(pc.fullrun_contract, "require_complete"), \
+                 mock.patch.object(pc, "validate_requests", return_value=[("c1", 0)]):
+                rc = pc.compare(argparse.Namespace(receipt=ok_receipts, modes=None, output_dir=str(root / "cmp-ok")))
+                self.assertEqual(rc, 0)
+
+                # Now make gui/holo-patcher differ on override/a.2da and verify exit=1 + row detail emitted.
+                bad_receipts = [r for r in ok_receipts if "holo-patcher-gui" not in r]
+                import shutil
+                shutil.rmtree(root / "holo-patcher-gui")
+                bad_receipts.append(write_cell("holo-patcher", "gui", "holo-gui", bad=True))
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+                    rc_bad = pc.compare(argparse.Namespace(receipt=bad_receipts, modes=None, output_dir=str(root / "cmp-bad")))
+                self.assertEqual(rc_bad, 1)
+                self.assertIn("patcher_comparison_file_detail", buf.getvalue())
+                self.assertIn("differing_rows", buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

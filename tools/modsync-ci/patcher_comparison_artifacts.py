@@ -216,6 +216,7 @@ def export_documents(directory):
             "Unsupported packed comparison receipt")
     documents = {"receipt.json": comparison.file_hash(receipt_path),
                  "canonical-digests.json": receipt["canonical_digests_sha256"],
+                 "final-structure.json": receipt["final_structure_sha256"],
                  "lane-report.json": receipt["lane_report_sha256"],
                  "external-requests.json": receipt["external_requests_sha256"]}
     for row in receipt["boundaries"] + receipt["checkpoint_commands"]:

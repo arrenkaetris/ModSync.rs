@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+import stat
 import struct
 
 SCHEMA = "kotor-canonical-digests-v1"
+STRUCTURE_SCHEMA = "kotor-final-structure-v1"
 
 GFF_EXTS = frozenset({
     ".gff", ".utc", ".uti", ".utp", ".utd", ".utm", ".utt", ".utw", ".uts", ".ute",
@@ -122,8 +124,8 @@ def _norm_f64_bits(bits: int) -> bytes:
     return struct.pack("<Q", bits)
 
 
-def canonical_2da(data: bytes) -> str | None:
-    """Canonical SHA-256 of a binary 2DA V2.b table independent of string pool layout."""
+def _parse_2da(data: bytes) -> tuple[list[bytes], list[bytes], list[bytes]] | None:
+    """Parse a binary 2DA V2.b table into (lower_cols, row_labels, normalized_cells)."""
     if len(data) < 14 or data[:9] != b"2DA V2.b\n":
         return None
     nul = data.find(b"\x00", 9)
@@ -166,9 +168,17 @@ def canonical_2da(data: bytes) -> str | None:
             end = data.find(b"\x00", at)
             raw = data[at:] if end < 0 else data[at:end]
             cells.append(b"" if raw == b"****" else raw)
+    return cols, row_labels, cells
 
+
+def canonical_2da(data: bytes) -> str | None:
+    """Canonical SHA-256 of a binary 2DA V2.b table independent of string pool layout."""
+    parsed = _parse_2da(data)
+    if parsed is None:
+        return None
+    cols, row_labels, cells = parsed
     h = hashlib.sha256(b"kotor-2da-v1\x00")
-    h.update(struct.pack("<II", col_count, row_count))
+    h.update(struct.pack("<II", len(cols), len(row_labels)))
     for col in cols:
         _put_bytes(h, col)
     for label in row_labels:
@@ -424,9 +434,14 @@ def _member_digests(res_type: int, data: bytes) -> tuple[str, str]:
     return raw_sha, raw_sha
 
 
+def _norm_loc_strings(loc_strings: list[tuple[int, bytes]]) -> list[tuple[int, bytes]]:
+    cleaned = [(lid, text.rstrip(b"\x00")) for lid, text in loc_strings]
+    return sorted((lid, text) for lid, text in cleaned if text)
+
+
 def _hash_archive(tag: bytes, loc_strings: list[tuple[int, bytes]],
                   members: list[tuple[bytes, int, str, str]]) -> tuple[str, str]:
-    loc_sorted = sorted((lid, text) for lid, text in loc_strings if text)
+    loc_sorted = _norm_loc_strings(loc_strings)
 
     def build(cross: bool) -> str:
         h = hashlib.sha256(tag)
@@ -446,8 +461,7 @@ def _hash_archive(tag: bytes, loc_strings: list[tuple[int, bytes]],
     return build(False), build(True)
 
 
-def canonical_erf(data: bytes) -> tuple[str, str] | None:
-    """Canonical (strict, cross_backend) digests for ERF/MOD/SAV/HAK V1.0 archives."""
+def _parse_erf(data: bytes) -> tuple[list[tuple[int, bytes]], list[tuple[bytes, int, str, str]]] | None:
     if len(data) < 160 or data[4:8] != b"V1.0" or data[:4] not in (b"ERF ", b"MOD ", b"SAV ", b"HAK "):
         return None
     loc_cnt, _loc_sz, entry_cnt, loc_off, key_off, res_off = struct.unpack_from("<6I", data, 8)
@@ -474,11 +488,19 @@ def canonical_erf(data: bytes) -> tuple[str, str] | None:
         resref = resref_raw.split(b"\x00", 1)[0].lower()
         strict_m, cross_m = _member_digests(res_type, data[d_off:d_off + d_sz])
         members.append((resref, res_type, strict_m, cross_m))
+    return loc_strings, members
+
+
+def canonical_erf(data: bytes) -> tuple[str, str] | None:
+    """Canonical (strict, cross_backend) digests for ERF/MOD/SAV/HAK V1.0 archives."""
+    parsed = _parse_erf(data)
+    if parsed is None:
+        return None
+    loc_strings, members = parsed
     return _hash_archive(b"kotor-erf-v1\x00", loc_strings, members)
 
 
-def canonical_rim(data: bytes) -> tuple[str, str] | None:
-    """Canonical (strict, cross_backend) digests for RIM V1.0 archives."""
+def _parse_rim(data: bytes) -> list[tuple[bytes, int, str, str]] | None:
     if len(data) < 120 or data[:8] != b"RIM V1.0":
         return None
     entry_cnt, key_off = struct.unpack_from("<II", data, 12)
@@ -494,6 +516,14 @@ def canonical_rim(data: bytes) -> tuple[str, str] | None:
         resref = resref_raw.split(b"\x00", 1)[0].lower()
         strict_m, cross_m = _member_digests(res_type, data[d_off:d_off + d_sz])
         members.append((resref, res_type, strict_m, cross_m))
+    return members
+
+
+def canonical_rim(data: bytes) -> tuple[str, str] | None:
+    """Canonical (strict, cross_backend) digests for RIM V1.0 archives."""
+    members = _parse_rim(data)
+    if members is None:
+        return None
     return _hash_archive(b"kotor-rim-v1\x00", [], members)
 
 
@@ -525,27 +555,175 @@ def canonicalize_bytes(ext: str, data: bytes) -> dict[str, str] | None:
     return None
 
 
-def collect_canonical_digests(game_dir: Path, trees: list[dict]) -> dict[str, object]:
-    """Compute canonical digests for every structured KotOR object in the exported trees."""
-    store_dir = state_dir_for_game(game_dir)
-    needed: set[tuple[str, str]] = set()
+def _read_regular_verified(path: Path, expected_sha256: str) -> bytes:
+    st = path.lstat()
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Expected regular nonsymlink file: {path}")
+    payload = path.read_bytes()
+    if hashlib.sha256(payload).hexdigest() != expected_sha256:
+        raise ValueError(f"Object digest mismatch for {path.name}: {expected_sha256}")
+    return payload
+
+
+def _collect_canonical_from_trees(trees: list[dict], load_payload) -> dict[str, object]:
+    needed: dict[tuple[str, str], str] = {}
     for tree in trees:
         for rel_path, entry in tree.get("entries", {}).items():
             if entry.get("kind") != "file":
                 continue
             ext = Path(rel_path).suffix.lower()
             if ext in STRUCTURED_EXTS:
-                needed.add((ext, entry["sha256"]))
+                needed.setdefault((ext, entry["sha256"]), rel_path)
     data_cache: dict[str, bytes] = {}
     objects: dict[str, dict[str, str]] = {}
     for ext, digest in sorted(needed):
         if digest not in data_cache:
-            path = object_path(store_dir, digest)
-            payload = path.read_bytes()
-            if hashlib.sha256(payload).hexdigest() != digest:
-                raise ValueError(f"Checkpoint object digest mismatch: {digest}")
-            data_cache[digest] = payload
+            data_cache[digest] = load_payload(needed[(ext, digest)], digest)
         canon = canonicalize_bytes(ext, data_cache[digest])
         if canon is not None:
             objects[f"{ext}:{digest}"] = canon
     return {"schema": SCHEMA, "objects": objects}
+
+
+def collect_canonical_digests(game_dir: Path, trees: list[dict]) -> dict[str, object]:
+    """Compute canonical digests for every structured KotOR object in the exported trees."""
+    store_dir = state_dir_for_game(game_dir)
+    return _collect_canonical_from_trees(
+        trees,
+        lambda _rel_path, digest: _read_regular_verified(object_path(store_dir, digest), digest),
+    )
+
+
+def collect_canonical_digests_from_game_dir(game_dir: Path, tree: dict) -> dict[str, object]:
+    """Compute canonical digests directly from installed files in a final game directory."""
+    return _collect_canonical_from_trees(
+        [tree],
+        lambda rel_path, digest: _read_regular_verified(game_dir / rel_path, digest),
+    )
+
+
+def _archive_member_map(members: list[tuple[bytes, int, str, str]]) -> dict[str, list[str]]:
+    encoded: dict[str, list[str]] = {}
+    for resref, rtype, strict_m, cross_m in members:
+        ext = RES_TYPE_EXT.get(rtype, f".{rtype}")
+        base = f"{resref.decode('latin1')}{ext}"
+        key = base
+        if key in encoded:
+            suffix = 1
+            while f"{base}#{suffix}" in encoded:
+                suffix += 1
+            key = f"{base}#{suffix}"
+        encoded[key] = [strict_m, cross_m]
+    return encoded
+
+
+def describe_final_structure(game_dir: Path, tree: dict) -> dict[str, object]:
+    """Build compact structural metadata for ERF/MOD/RIM/2DA files in the final tree.
+
+    Supports pinpoint diff diagnostics (naming exact inner resource names or 2DA rows)
+    during cross-lane comparison without retaining full checkpoint stores on GUI lanes.
+    Reads from game_dir if files are present there, or falls back to the local checkpoint
+    object store if game_dir only has base files or objects live in checkpoints-v1."""
+    store_dir = state_dir_for_game(game_dir)
+    files: dict[str, dict[str, object]] = {}
+    for rel_path, entry in sorted(tree.get("entries", {}).items()):
+        if entry.get("kind") != "file":
+            continue
+        ext = Path(rel_path).suffix.lower()
+        if ext not in (".2da",) and ext not in ERF_EXTS and ext not in RIM_EXTS:
+            continue
+        digest = entry["sha256"]
+        disk_path = game_dir / rel_path
+        obj_path = object_path(store_dir, digest)
+        # Prefer the checkpoint object store when present (CLI checkpoints may point at
+        # objects committed in checkpoints-v1), otherwise read the installed game file.
+        if obj_path.exists() or obj_path.is_symlink():
+            payload = _read_regular_verified(obj_path, digest)
+        else:
+            payload = _read_regular_verified(disk_path, digest)
+        low_path = rel_path.lower()
+        if ext == ".2da":
+            parsed = _parse_2da(payload)
+            if parsed is None:
+                continue
+            cols, row_labels, cells = parsed
+            col_count = len(cols)
+            rows = []
+            for idx, label in enumerate(row_labels):
+                row_hasher = hashlib.sha256()
+                for c in cells[idx * col_count:(idx + 1) * col_count] if col_count else ():
+                    _put_bytes(row_hasher, c)
+                rows.append([label.decode("latin1"), row_hasher.hexdigest()])
+            files[low_path] = {
+                "format": "2da",
+                "cols": [c.decode("latin1") for c in cols],
+                "row_count": len(row_labels),
+                "rows": rows,
+            }
+        elif ext in ERF_EXTS:
+            parsed = _parse_erf(payload)
+            if parsed is None:
+                continue
+            loc_strings, members = parsed
+            files[low_path] = {
+                "format": "erf",
+                "loc_strings": [
+                    [lid, hashlib.sha256(text).hexdigest()]
+                    for lid, text in _norm_loc_strings(loc_strings)
+                ],
+                "members": _archive_member_map(members),
+            }
+        elif ext in RIM_EXTS:
+            members = _parse_rim(payload)
+            if members is None:
+                continue
+            files[low_path] = {
+                "format": "rim",
+                "loc_strings": [],
+                "members": _archive_member_map(members),
+            }
+    return {"schema": STRUCTURE_SCHEMA, "files": files}
+
+
+def diff_structure(left_info: dict | None, right_info: dict | None, *, cross_backend: bool = False) -> dict | None:
+    """Summarize exact inner ERF/RIM member or 2DA row differences between two structures."""
+    if not isinstance(left_info, dict) or not isinstance(right_info, dict):
+        return None
+    lfmt = left_info.get("format")
+    if lfmt != right_info.get("format"):
+        return None
+    if lfmt in ("erf", "rim"):
+        idx = 1 if cross_backend else 0
+        l_mem = left_info.get("members", {})
+        r_mem = right_info.get("members", {})
+        added = sorted(k for k in r_mem if k not in l_mem)[:20]
+        removed = sorted(k for k in l_mem if k not in r_mem)[:20]
+        changed = sorted(
+            k for k in (l_mem.keys() & r_mem.keys()) if l_mem[k][idx] != r_mem[k][idx]
+        )[:20]
+        return {
+            "format": lfmt,
+            "loc_strings_differ": left_info.get("loc_strings") != right_info.get("loc_strings"),
+            "added_members": added,
+            "removed_members": removed,
+            "changed_members": changed,
+        }
+    if lfmt == "2da":
+        l_rows = left_info.get("rows", [])
+        r_rows = right_info.get("rows", [])
+        diffs = []
+        for idx in range(max(len(l_rows), len(r_rows))):
+            lr = l_rows[idx] if idx < len(l_rows) else None
+            rr = r_rows[idx] if idx < len(r_rows) else None
+            if lr != rr:
+                diffs.append({"row": idx, "left": lr, "right": rr})
+                if len(diffs) >= 20:
+                    break
+        return {
+            "format": "2da",
+            "cols_differ": left_info.get("cols") != right_info.get("cols"),
+            "left_row_count": left_info.get("row_count"),
+            "right_row_count": right_info.get("row_count"),
+            "differing_rows": diffs,
+        }
+    return None

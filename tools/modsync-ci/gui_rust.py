@@ -1234,7 +1234,7 @@ def drive(args, private, result):
                 raise Blocked(reason)
             time.sleep(0.5)
 
-    command = [str(args.binary), "gui", "--stream-output", "--component-checkpoints", "--allow-multiple-instances",
+    command = [str(args.binary), "gui", "--stream-output", "--allow-multiple-instances",
                "--input", str(driven_input), "--game-dir", str(args.game_dir),
                "--source-dir", str(args.archives),
                "--settings-dir", str(private / "settings")]

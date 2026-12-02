@@ -4936,6 +4936,11 @@ impl eframe::App for App {
                             if self.job == Job::ProtocolOpen {
                                 ui.label("Downloading ModSync build link…");
                             }
+                            if self.selection_panel.busy()
+                                && !self.selection_panel.status.is_empty()
+                            {
+                                ui.label(&self.selection_panel.status);
+                            }
                             if ui.button("Stop").clicked() {
                                 self.stop_confirmation = true;
                             }

@@ -32,8 +32,8 @@ RECEIPT_KEYS = {
     "schema", "game", "backend", "mode", "engine_sha", "binary_sha256", "guide_sha256",
     "input_sha256", "profile", "selected_guid_order", "session_chain", "boundaries",
     "final_game_tree_sha256", "baseline_game_tree_sha256", "patcher_operations",
-    "external_requests_sha256", "canonical_digests_sha256", "lane_report_sha256",
-    "checkpoint_commands", "checkpoint_commit_verified",
+    "external_requests_sha256", "canonical_digests_sha256", "final_structure_sha256",
+    "lane_report_sha256", "checkpoint_commands", "checkpoint_commit_verified",
 }
 
 
@@ -327,6 +327,58 @@ def execution_command(execution):
     return command
 
 
+def _tree_mode(st):
+    return {"readonly": (st.st_mode & 0o222) == 0, "unix": stat.S_IMODE(st.st_mode)}
+
+
+def scan_game_tree(game_dir):
+    """Scan an installed game directory without checkpoints, hashing every regular file."""
+    game_dir = Path(game_dir)
+    root_stat = game_dir.lstat()
+    require(stat.S_ISDIR(root_stat.st_mode), "Game directory must be a regular directory")
+    entries = {}
+    for current, dirnames, filenames in os.walk(game_dir, followlinks=False):
+        current_path = Path(current)
+        dirnames.sort()
+        filenames.sort()
+        for dname in dirnames:
+            full = current_path / dname
+            st = full.lstat()
+            require(stat.S_ISDIR(st.st_mode), "Symlinks or special files are forbidden in game directory")
+            rel = full.relative_to(game_dir).as_posix()
+            entries[rel] = {"kind": "directory", "mode": _tree_mode(st)}
+        for fname in filenames:
+            full = current_path / fname
+            st = full.lstat()
+            require(stat.S_ISREG(st.st_mode), "Symlinks or special files are forbidden in game directory")
+            rel = full.relative_to(game_dir).as_posix()
+            entries[rel] = {
+                "kind": "file",
+                "mode": _tree_mode(st),
+                "sha256": file_hash(full),
+                "size": st.st_size,
+            }
+    tree = {"rootMode": _tree_mode(root_stat), "entries": dict(sorted(entries.items()))}
+    tree_valid(tree)
+    return tree
+
+
+def _verify_selected_definitions(definitions, selected, converted_guide):
+    require([c["Guid"] for c in definitions] == selected, "Completed order differs from admitted profile")
+    components = {c["Guid"]: c for c in ports.components_of(Path(converted_guide))}
+    require(set(selected) <= components.keys(), "Converted input lacks installed owners")
+    for definition in definitions:
+        # Guide reload canonicalizes instruction Source separators before Store capture.
+        admitted = components[definition["Guid"]]
+        normalized = {**admitted, "Instructions": [
+            {**step, "Source": [source.replace("\\", "/") for source in step["Source"]]}
+            if isinstance(step.get("Source"), list) else step
+            for step in admitted.get("Instructions", [])]}
+        require(ports.source_context_equal(admitted, definition)
+                or ports.source_context_equal(normalized, definition),
+                "Completed definition differs from admitted converted owner")
+
+
 def export(args):
     output = Path(args.output_dir)
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -355,46 +407,78 @@ def export(args):
     selected = execution.get("selected_guid_order")
     require(isinstance(selected, list) and len(selected) == len(set(selected))
             and set(selected) == set(profile["selected_guids"]), "Selected execution order differs from profile")
-    reader = Checkpoints(args.binary, archives, game, output)
-    reader.batch(execution["session_id"], execution["checkpoint_id"])
-    checkpoints, chain = collect_history(reader, execution["session_id"], execution["checkpoint_id"])
-    definitions = reader.checkpoint(checkpoints[-1])["completedComponents"]
-    require([c["Guid"] for c in definitions] == selected, "Store completed order differs from admitted profile")
-    require([cp["component"]["guid"] for cp in checkpoints if cp["kind"] == "Component"] == selected,
-            "Missing, repeated or out-of-order component boundary")
-    components = {c["Guid"]: c for c in ports.components_of(Path(args.converted_guide))}
-    require(set(selected) <= components.keys(), "Converted input lacks installed owners")
-    for definition in definitions:
-        # Guide reload canonicalizes instruction Source separators before Store capture.
-        admitted = components[definition["Guid"]]
-        normalized = {**admitted, "Instructions": [
-            {**step, "Source": [source.replace("\\", "/") for source in step["Source"]]}
-            if isinstance(step.get("Source"), list) else step
-            for step in admitted.get("Instructions", [])]}
-        require(ports.source_context_equal(admitted, definition)
-                or ports.source_context_equal(normalized, definition),
-                "Store definition differs from admitted converted owner")
-    requests, operations = request_evidence(execution.get("request_dir"), args.backend, definitions, game,
-                                            execution["guide_digest"])
-    boundaries, exported_trees, occurrences = [], [], Counter()
-    for index, boundary in enumerate(checkpoints):
-        cp = reader.checkpoint(boundary)
-        if cp["kind"] == "Component":
-            guid = cp["component"]["guid"]
-            occurrences[guid] += 1
-            key = f"component/{guid}/{occurrences[guid]}"
-        else:
-            key = "sessionBaseline" if cp["kind"] == "Baseline" else "preparation"
-        exported_trees.append(cp["game"])
-        name = f"boundary-{index:04}.json"
-        value = {"key": key, "session_id": cp["sessionId"], "checkpoint_id": cp["checkpointId"],
-                 "definition_prefix_sha256": cp["completedSha256"], "game": cp["game"]}
-        require(sha(value["definition_prefix_sha256"]), "Missing Store definition prefix digest")
-        write(output / name, value)
-        boundaries.append({"key": key, "document": name, "sha256": file_hash(output / name),
-                           "game_tree_sha256": value_hash(cp["game"]),
-                           "definition_prefix_sha256": cp["completedSha256"]})
-    write(output / "canonical-digests.json", kotor_canonical.collect_canonical_digests(game, exported_trees))
+    has_checkpoints = bool(execution.get("session_id") and execution.get("checkpoint_id"))
+    if args.mode == "cli":
+        require(has_checkpoints, "CLI comparison export requires committed component checkpoints")
+    if has_checkpoints:
+        reader = Checkpoints(args.binary, archives, game, output)
+        reader.batch(execution["session_id"], execution["checkpoint_id"])
+        checkpoints, chain = collect_history(reader, execution["session_id"], execution["checkpoint_id"])
+        definitions = reader.checkpoint(checkpoints[-1])["completedComponents"]
+        require([cp["component"]["guid"] for cp in checkpoints if cp["kind"] == "Component"] == selected,
+                "Missing, repeated or out-of-order component boundary")
+        _verify_selected_definitions(definitions, selected, args.converted_guide)
+        requests, operations = request_evidence(execution.get("request_dir"), args.backend, definitions, game,
+                                                execution["guide_digest"])
+        boundaries, exported_trees, occurrences = [], [], Counter()
+        for index, boundary in enumerate(checkpoints):
+            cp = reader.checkpoint(boundary)
+            if cp["kind"] == "Component":
+                guid = cp["component"]["guid"]
+                occurrences[guid] += 1
+                key = f"component/{guid}/{occurrences[guid]}"
+            else:
+                key = "sessionBaseline" if cp["kind"] == "Baseline" else "preparation"
+            exported_trees.append(cp["game"])
+            name = f"boundary-{index:04}.json"
+            value = {"key": key, "session_id": cp["sessionId"], "checkpoint_id": cp["checkpointId"],
+                     "definition_prefix_sha256": cp["completedSha256"], "game": cp["game"]}
+            require(sha(value["definition_prefix_sha256"]), "Missing Store definition prefix digest")
+            write(output / name, value)
+            boundaries.append({"key": key, "document": name, "sha256": file_hash(output / name),
+                               "game_tree_sha256": value_hash(cp["game"]),
+                               "definition_prefix_sha256": cp["completedSha256"]})
+        canonical_doc = kotor_canonical.collect_canonical_digests(game, exported_trees)
+        final_tree = exported_trees[-1]
+        baseline_sha = boundaries[0]["game_tree_sha256"]
+        checkpoint_calls = reader.calls
+        commit_verified = True
+    else:
+        completion_path = kotor_canonical.state_dir_for_game(game) / "completion.json"
+        completion = load(completion_path)
+        require(Path(completion.get("game", "")).resolve() == game
+                and Path(completion.get("mods", "")).resolve() == archives
+                and isinstance(completion.get("components"), list),
+                "Completion receipt roots or components differ")
+        definitions = completion["components"]
+        _verify_selected_definitions(definitions, selected, args.converted_guide)
+        requests, operations = request_evidence(execution.get("request_dir"), args.backend, definitions, game,
+                                                execution["guide_digest"])
+        final_tree = scan_game_tree(game)
+        def_prefix_sha = value_hash(definitions)
+        boundary_value = {
+            "key": "final",
+            "definition_prefix_sha256": def_prefix_sha,
+            "completed_components": definitions,
+            "completion_sha256": file_hash(completion_path),
+            "game": final_tree,
+        }
+        write(output / "boundary-0000.json", boundary_value)
+        boundaries = [{
+            "key": "final",
+            "document": "boundary-0000.json",
+            "sha256": file_hash(output / "boundary-0000.json"),
+            "game_tree_sha256": value_hash(final_tree),
+            "definition_prefix_sha256": def_prefix_sha,
+        }]
+        canonical_doc = kotor_canonical.collect_canonical_digests_from_game_dir(game, final_tree)
+        chain = []
+        baseline_sha = ""
+        checkpoint_calls = []
+        commit_verified = False
+    structure_doc = kotor_canonical.describe_final_structure(game, final_tree)
+    write(output / "canonical-digests.json", canonical_doc)
+    write(output / "final-structure.json", structure_doc)
     write(output / "external-requests.json", requests)
     write(output / "lane-report.json", report)
     receipt = {"schema": SCHEMA, "game": profile["game"], "backend": args.backend, "mode": args.mode,
@@ -403,12 +487,14 @@ def export(args):
                "profile": profile["profile"], "selected_guid_order": selected,
                "session_chain": chain, "boundaries": boundaries,
                "final_game_tree_sha256": boundaries[-1]["game_tree_sha256"],
-               "baseline_game_tree_sha256": boundaries[0]["game_tree_sha256"],
-               "checkpoint_commit_verified": True,
+               "baseline_game_tree_sha256": baseline_sha,
+               "checkpoint_commit_verified": commit_verified,
                "patcher_operations": operations,
                "external_requests_sha256": file_hash(output / "external-requests.json"),
                "canonical_digests_sha256": file_hash(output / "canonical-digests.json"),
-               "lane_report_sha256": file_hash(output / "lane-report.json"), "checkpoint_commands": reader.calls}
+               "final_structure_sha256": file_hash(output / "final-structure.json"),
+               "lane_report_sha256": file_hash(output / "lane-report.json"),
+               "checkpoint_commands": checkpoint_calls}
     require(file_hash(args.binary) == binary_digest, "Production binary changed during export")
     write(output / "receipt.json", receipt)
     print(json.dumps({"event": "patcher_comparison_export", "backend": args.backend, "mode": args.mode,
@@ -518,10 +604,14 @@ def judge(trees, operations, load_tree, modes=MODES, canonical=None):
     comparisons, wrong = [], []
     for reference, candidate in comparison_pairs(modes):
         ordered = list(trees[reference])
-        keys = (route_boundaries(ordered) if reference[0] == candidate[0]
-                else patcher_boundaries(ordered, operations))
-        if not keys or keys[-1] != ordered[-1]:
-            keys.append("final")
+        cand_ordered = list(trees[candidate])
+        if ordered == ["final"] or cand_ordered == ["final"]:
+            keys = ["final"]
+        else:
+            keys = (route_boundaries(ordered) if reference[0] == candidate[0]
+                    else patcher_boundaries(ordered, operations))
+            if not keys or keys[-1] != ordered[-1]:
+                keys.append("final")
         left_canonical = canonical.get(reference) if canonical else None
         right_canonical = canonical.get(candidate) if canonical else None
         cross_backend = reference[0] != candidate[0]
@@ -571,18 +661,23 @@ def compare(args):
     lanes = []
     cells = set()
     canonical_by_cell = {}
+    structure_by_cell = {}
     for path in map(Path, args.receipt):
         receipt = load(path)
         require(set(receipt) == RECEIPT_KEYS and receipt.get("schema") == SCHEMA,
                 "Unsupported comparison receipt schema")
-        require(isinstance(receipt["session_chain"], list) and receipt["session_chain"]
-                and isinstance(receipt["boundaries"], list) and receipt["boundaries"]
+        require(isinstance(receipt["boundaries"], list) and receipt["boundaries"]
                 and isinstance(receipt["selected_guid_order"], list) and receipt["selected_guid_order"],
-                "Empty session, boundary or selected owner coverage")
-        require(receipt["checkpoint_commit_verified"] is True,
-                "Component checkpoint commits have not been verified")
-        require(all(sha(receipt[key]) for key in ("binary_sha256", "guide_sha256", "input_sha256",
-                                                "baseline_game_tree_sha256", "final_game_tree_sha256"))
+                "Empty boundary or selected owner coverage")
+        require(isinstance(receipt["checkpoint_commit_verified"], bool),
+                "Missing checkpoint commit verification flag")
+        required_hashes = [
+            "binary_sha256", "guide_sha256", "input_sha256",
+            "final_game_tree_sha256", "final_structure_sha256",
+        ]
+        if receipt["checkpoint_commit_verified"]:
+            required_hashes.append("baseline_game_tree_sha256")
+        require(all(sha(receipt[key]) for key in required_hashes)
                 and re.fullmatch(r"[0-9a-f]{40}", receipt["engine_sha"]) is not None,
                 "Invalid source or engine digest")
         cell = (receipt["backend"], receipt["mode"])
@@ -604,85 +699,125 @@ def compare(args):
                 and execution.get("profile") == receipt["profile"]
                 and execution.get("selected_guid_order") == receipt["selected_guid_order"],
                 "Exported execution identity differs from installed lane")
-        inspections, verified = {}, set()
-        for command in receipt["checkpoint_commands"]:
-            document = retained(root, command["document"], command["sha256"])
-            require(document.get("schemaVersion") == 1 and document.get("operation") in
-                    ("list", "history", "inspect", "verify"), "Unexpected retained Store command")
-            if document["operation"] in ("inspect", "verify"):
-                identity = (document["sessionId"], document["checkpointId"])
-                if document["operation"] == "inspect":
-                    require(not document["pendingOperations"], "Retained inspection has pending work")
-                    inspections[identity] = command
-                else:
-                    verified.add(identity)
-        final = receipt["session_chain"][-1]
-        final_id = (final["session_id"], final["checkpoint_id"])
-        require(final_id in inspections and final_id in verified, "Final Store verification is missing")
-        final_command = inspections[final_id]
-        inspection = retained(root, final_command["document"], final_command["sha256"])
-        require(inspection["finalizationReceipt"] == final["finalization_receipt"]
-                and inspection["session"]["definitionsSha256"] == final["definitions_sha256"],
-                "Exported session differs from Store inspection")
-        previous = None
-        for session in receipt["session_chain"]:
-            identity = (session["session_id"], session["checkpoint_id"])
-            require(identity in inspections and identity in verified, "Session lineage verification missing")
-            command = inspections[identity]
-            original = retained(root, command["document"], command["sha256"])
-            parent = original["session"]
-            require(original["finalizationReceipt"] == session["finalization_receipt"]
-                    and parent["definitionsSha256"] == session["definitions_sha256"],
-                    "Session lineage finalization/definitions differ")
-            if previous is None:
-                require(not parent.get("parentSessionId") and not parent.get("initialCompletedComponents"),
-                        "Original session baseline has an inherited prefix")
-            else:
-                require(parent.get("parentSessionId") == previous["session_id"]
-                        and parent.get("parentCheckpointId") == previous["checkpoint_id"],
-                        "Exported session lineage is disconnected")
-            previous = session
-        definitions = inspection["checkpoint"]["completedComponents"]
-        require([c["Guid"] for c in definitions] == receipt["selected_guid_order"],
-                "Retained Store completed order differs")
-        requests = retained(root, "external-requests.json", receipt["external_requests_sha256"])
-        operations = validate_requests(requests, receipt["backend"], definitions,
-                                       Path(inspection["session"]["roots"]["game"]), receipt["guide_sha256"])
-        require([list(op) for op in operations] == receipt["patcher_operations"],
-                "Retained backend operation coverage differs")
         trees = {}
-        for boundary in receipt["boundaries"]:
+        if receipt["checkpoint_commit_verified"]:
+            require(isinstance(receipt["session_chain"], list) and receipt["session_chain"],
+                    "Empty session coverage for checkpointed lane")
+            inspections, verified = {}, set()
+            for command in receipt["checkpoint_commands"]:
+                document = retained(root, command["document"], command["sha256"])
+                require(document.get("schemaVersion") == 1 and document.get("operation") in
+                        ("list", "history", "inspect", "verify"), "Unexpected retained Store command")
+                if document["operation"] in ("inspect", "verify"):
+                    identity = (document["sessionId"], document["checkpointId"])
+                    if document["operation"] == "inspect":
+                        require(not document["pendingOperations"], "Retained inspection has pending work")
+                        inspections[identity] = command
+                    else:
+                        verified.add(identity)
+            final = receipt["session_chain"][-1]
+            final_id = (final["session_id"], final["checkpoint_id"])
+            require(final_id in inspections and final_id in verified, "Final Store verification is missing")
+            final_command = inspections[final_id]
+            inspection = retained(root, final_command["document"], final_command["sha256"])
+            require(inspection["finalizationReceipt"] == final["finalization_receipt"]
+                    and inspection["session"]["definitionsSha256"] == final["definitions_sha256"],
+                    "Exported session differs from Store inspection")
+            previous = None
+            for session in receipt["session_chain"]:
+                identity = (session["session_id"], session["checkpoint_id"])
+                require(identity in inspections and identity in verified, "Session lineage verification missing")
+                command = inspections[identity]
+                original = retained(root, command["document"], command["sha256"])
+                parent = original["session"]
+                require(original["finalizationReceipt"] == session["finalization_receipt"]
+                        and parent["definitionsSha256"] == session["definitions_sha256"],
+                        "Session lineage finalization/definitions differ")
+                if previous is None:
+                    require(not parent.get("parentSessionId") and not parent.get("initialCompletedComponents"),
+                            "Original session baseline has an inherited prefix")
+                else:
+                    require(parent.get("parentSessionId") == previous["session_id"]
+                            and parent.get("parentCheckpointId") == previous["checkpoint_id"],
+                            "Exported session lineage is disconnected")
+                previous = session
+            definitions = inspection["checkpoint"]["completedComponents"]
+            require([c["Guid"] for c in definitions] == receipt["selected_guid_order"],
+                    "Retained Store completed order differs")
+            requests = retained(root, "external-requests.json", receipt["external_requests_sha256"])
+            operations = validate_requests(requests, receipt["backend"], definitions,
+                                           Path(inspection["session"]["roots"]["game"]), receipt["guide_sha256"])
+            require([list(op) for op in operations] == receipt["patcher_operations"],
+                    "Retained backend operation coverage differs")
+            for boundary in receipt["boundaries"]:
+                value = retained(root, boundary["document"], boundary["sha256"])
+                identity = (value["session_id"], value["checkpoint_id"])
+                require(identity in inspections and identity in verified,
+                        "Boundary lacks production Store inspection and verification")
+                command = inspections[identity]
+                checkpoint = retained(root, command["document"], command["sha256"])["checkpoint"]
+                require(checkpoint["game"] == value["game"]
+                        and checkpoint["completedSha256"] == value["definition_prefix_sha256"]
+                        and value_hash(checkpoint["completedComponents"]) == checkpoint["completedSha256"],
+                        "Exported game tree or definition prefix differs from Store")
+                require(value["key"] == boundary["key"] and value_hash(value["game"]) == boundary["game_tree_sha256"]
+                        and value["definition_prefix_sha256"] == boundary["definition_prefix_sha256"]
+                        and value["key"] not in trees, "Exported boundary identity differs")
+                tree_valid(value["game"])
+                trees[value["key"]] = (root, boundary)
+            require(list(trees) == ["sessionBaseline"] + (["preparation"] if "preparation" in trees else [])
+                    + [f"component/{guid}/1" for guid in receipt["selected_guid_order"]],
+                    "Exported boundary coverage/order is incomplete")
+        else:
+            require(receipt["mode"] == "gui",
+                    "Only GUI lanes may use final-tree comparison without component checkpoints")
+            require(receipt["session_chain"] == [] and receipt["checkpoint_commands"] == []
+                    and receipt["baseline_game_tree_sha256"] == "",
+                    "Final-tree receipt must not carry partial checkpoint metadata")
+            require(len(receipt["boundaries"]) == 1 and receipt["boundaries"][0]["key"] == "final",
+                    "Final-tree receipt requires exactly one final boundary")
+            boundary = receipt["boundaries"][0]
             value = retained(root, boundary["document"], boundary["sha256"])
-            identity = (value["session_id"], value["checkpoint_id"])
-            require(identity in inspections and identity in verified,
-                    "Boundary lacks production Store inspection and verification")
-            command = inspections[identity]
-            checkpoint = retained(root, command["document"], command["sha256"])["checkpoint"]
-            require(checkpoint["game"] == value["game"]
-                    and checkpoint["completedSha256"] == value["definition_prefix_sha256"]
-                    and value_hash(checkpoint["completedComponents"]) == checkpoint["completedSha256"],
-                    "Exported game tree or definition prefix differs from Store")
-            require(value["key"] == boundary["key"] and value_hash(value["game"]) == boundary["game_tree_sha256"]
-                    and value["definition_prefix_sha256"] == boundary["definition_prefix_sha256"]
-                    and value["key"] not in trees, "Exported boundary identity differs")
+            definitions = value.get("completed_components")
+            require(value.get("key") == "final"
+                    and isinstance(definitions, list)
+                    and [c["Guid"] for c in definitions] == receipt["selected_guid_order"]
+                    and value_hash(definitions) == value.get("definition_prefix_sha256") == boundary["definition_prefix_sha256"]
+                    and value_hash(value.get("game")) == boundary["game_tree_sha256"] == receipt["final_game_tree_sha256"],
+                    "Final-tree boundary identity or digest differs")
             tree_valid(value["game"])
-            trees[value["key"]] = (root, boundary)
-        require(list(trees) == ["sessionBaseline"] + (["preparation"] if "preparation" in trees else [])
-                + [f"component/{guid}/1" for guid in receipt["selected_guid_order"]],
-                "Exported boundary coverage/order is incomplete")
+            requests = retained(root, "external-requests.json", receipt["external_requests_sha256"])
+            operations = validate_requests(requests, receipt["backend"], definitions,
+                                           Path(execution["game_dir"]).resolve(), receipt["guide_sha256"])
+            require([list(op) for op in operations] == receipt["patcher_operations"],
+                    "Retained backend operation coverage differs")
+            trees["final"] = (root, boundary)
         canonical_doc = retained(root, "canonical-digests.json", receipt["canonical_digests_sha256"])
         canonical_by_cell[cell] = validate_canonical_digests(canonical_doc)
+        structure_doc = retained(root, "final-structure.json", receipt["final_structure_sha256"])
+        require(isinstance(structure_doc, dict)
+                and structure_doc.get("schema") == kotor_canonical.STRUCTURE_SCHEMA
+                and isinstance(structure_doc.get("files"), dict),
+                "Unsupported final structure schema")
+        structure_by_cell[cell] = structure_doc["files"]
         lanes.append((receipt, trees))
     first = lanes[0][0]
+    checkpointed = [(receipt, trees) for receipt, trees in lanes if receipt["checkpoint_commit_verified"]]
     for receipt, trees in lanes:
-        for key in ("game", "engine_sha", "guide_sha256", "profile", "selected_guid_order", "baseline_game_tree_sha256"):
-            require(receipt[key] == first[key], "Six-lane comparison identity/baseline differs")
-        require(list(trees) == list(lanes[0][1]), "Preparation/component boundary sets differ")
-        require(trees["sessionBaseline"][1]["game_tree_sha256"] == receipt["baseline_game_tree_sha256"]
-                and list(trees.values())[-1][1]["game_tree_sha256"] == receipt["final_game_tree_sha256"],
-                "Baseline or final tree digest differs")
-    require(len({lane[0]["session_chain"][-1]["session_id"] for lane in lanes}) == expected_cells,
-            "Comparison cells reused an installation session")
+        for key in ("game", "engine_sha", "guide_sha256", "profile", "selected_guid_order"):
+            require(receipt[key] == first[key], "Six-lane comparison identity differs")
+        require(list(trees.values())[-1][1]["game_tree_sha256"] == receipt["final_game_tree_sha256"],
+                "Final tree digest differs")
+    if checkpointed:
+        first_cp = checkpointed[0]
+        for receipt, trees in checkpointed:
+            require(receipt["baseline_game_tree_sha256"] == first_cp[0]["baseline_game_tree_sha256"],
+                    "Checkpointed baseline identity differs")
+            require(list(trees) == list(first_cp[1]), "Preparation/component boundary sets differ")
+            require(trees["sessionBaseline"][1]["game_tree_sha256"] == receipt["baseline_game_tree_sha256"],
+                    "Baseline tree digest differs")
+        require(len({lane[0]["session_chain"][-1]["session_id"] for lane in checkpointed}) == len(checkpointed),
+                "Comparison cells reused an installation session")
     for mode in modes:
         require(len({receipt["binary_sha256"] for receipt, _ in lanes if receipt["mode"] == mode}) == 1,
                 "Backend cells used different binaries for the same route")
@@ -698,8 +833,29 @@ def compare(args):
     total, pairs = 0, []
     for pair_index, result in enumerate(comparisons):
         pair = {"reference": result["reference"], "candidate": result["candidate"], "boundaries": []}
+        ref_cell = tuple(result["reference"])
+        cand_cell = tuple(result["candidate"])
+        cross_backend = ref_cell[0] != cand_cell[0]
+        last_b = len(result["boundaries"]) - 1
         for boundary_index, boundary in enumerate(result["boundaries"]):
             changes = boundary["changes"]
+            if changes and boundary_index == last_b:
+                ref_struct = structure_by_cell.get(ref_cell, {})
+                cand_struct = structure_by_cell.get(cand_cell, {})
+                for ch in changes:
+                    detail = kotor_canonical.diff_structure(
+                        ref_struct.get(ch["path"]), cand_struct.get(ch["path"]),
+                        cross_backend=cross_backend,
+                    )
+                    if detail is not None:
+                        ch["detail"] = detail
+                        print(json.dumps({
+                            "event": "patcher_comparison_file_detail",
+                            "left": pair["reference"],
+                            "right": pair["candidate"],
+                            "path": ch["path"],
+                            "detail": detail,
+                        }), flush=True)
             total += len(changes)
             observed = Counter(change["change"] for change in changes)
             counts = {kind: observed[kind] for kind in ("added", "removed", "changed")}

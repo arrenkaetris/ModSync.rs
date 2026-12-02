@@ -4186,9 +4186,15 @@ def record_patcher_comparison(args, report, source, private, command, converted,
     if not completion.is_file() or completion.is_symlink() or completion.stat().st_size > 64 * 1024 ** 2:
         raise Blocked("comparison_completion_receipt_missing_or_oversized")
     receipt = json.loads(completion.read_text(encoding="utf-8"))
-    identity = (receipt.get("installReport") or {}).get("checkpoint") or {}
-    if not identity.get("sessionId") or not identity.get("checkpointId"):
-        raise Blocked("comparison_requires_committed_checkpoint_completion")
+    if args.mode == "gui":
+        session_id = None
+        checkpoint_id = None
+    else:
+        identity = (receipt.get("installReport") or {}).get("checkpoint") or {}
+        if not identity.get("sessionId") or not identity.get("checkpointId"):
+            raise Blocked("comparison_requires_committed_checkpoint_completion")
+        session_id = identity["sessionId"]
+        checkpoint_id = identity["checkpointId"]
     git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=source,
                          capture_output=True, text=True, check=True)
     head = git.stdout.strip()
@@ -4201,7 +4207,7 @@ def record_patcher_comparison(args, report, source, private, command, converted,
         "guide_digest": report["guide_sha256"], "input_digest": digest(converted),
         "profile": report["install_profile"]["profile"],
         "selected_guid_order": [component["Guid"] for component in receipt["components"]],
-        "session_id": identity["sessionId"], "checkpoint_id": identity["checkpointId"],
+        "session_id": session_id, "checkpoint_id": checkpoint_id,
         "request_dir": request_dir, "binary": str(command[0]), "converted_guide": str(converted),
         "game_dir": str(game), "archives": str(archives),
         "output_dir": str(getattr(args, "comparison_output_dir", None) or private / "patcher-comparison")}
