@@ -271,5 +271,100 @@ class Integration(unittest.TestCase):
                 pc.validate_requests(bad_args, "holo-patcher", [definitions[1]], game.resolve(), "g" * 64)
 
 
+class CanonicalComparisonTests(unittest.TestCase):
+    def test_case_folding_non_game_exclusions_and_mode_insensitivity(self):
+        mode_a = {"readonly": False, "unix": 0o644}
+        mode_b = {"readonly": False, "unix": 0o700}
+        digest = hashlib.sha256(b"wav-bytes").hexdigest()
+        left = {
+            "rootMode": mode_a,
+            "entries": {
+                "override/nwscript.nss": {"kind": "file", "mode": mode_a, "sha256": hashlib.sha256(b"nss1").hexdigest(), "size": 4},
+                "unins000.dat": {"kind": "file", "mode": mode_a, "sha256": hashlib.sha256(b"u1").hexdigest(), "size": 2},
+                "streamvoice/AVO/A_01.wav": {"kind": "file", "mode": mode_a, "sha256": digest, "size": 9},
+                "override": {"kind": "directory", "mode": mode_a},
+            },
+        }
+        right = {
+            "rootMode": mode_b,
+            "entries": {
+                "unins000.dat": {"kind": "file", "mode": mode_b, "sha256": hashlib.sha256(b"u2").hexdigest(), "size": 3},
+                "streamvoice/avo/a_01.wav": {"kind": "file", "mode": mode_b, "sha256": digest, "size": 9},
+                "Override": {"kind": "directory", "mode": mode_b},
+            },
+        }
+        self.assertEqual(pc.differences(left, right), [])
+
+    def test_within_lane_case_collision_fails_closed(self):
+        left = tree(**{"override/Foo.tga": "a", "override/foo.tga": "b"})
+        right = tree(**{"override/foo.tga": "a"})
+        with self.assertRaisesRegex(ValueError, "Case collision"):
+            pc.differences(left, right)
+
+    def test_judge_strict_for_same_backend_and_cross_backend_for_ncs(self):
+        ncs1 = hashlib.sha256(b"ncs1").hexdigest()
+        ncs2 = hashlib.sha256(b"ncs2").hexdigest()
+        ncs_canon = hashlib.sha256(b"kotor-ncs-valid-v1").hexdigest()
+        twoda1 = hashlib.sha256(b"2da1").hexdigest()
+        twoda2 = hashlib.sha256(b"2da2").hexdigest()
+        twoda_canon = hashlib.sha256(b"same-2da").hexdigest()
+
+        base = lanes()
+        for cell in base:
+            val_ncs = ncs1 if cell[0] == "mod-packaged" else ncs2
+            val_2da = twoda1 if cell[0] == "mod-packaged" else twoda2
+            if cell == ("mod-packaged", "gui"):
+                # Give mod-packaged gui a different raw ncs to ensure same-backend catches it!
+                val_ncs = ncs2
+            base[cell][f"component/{PATCHED}/1"] = {
+                "rootMode": MODE,
+                "entries": {
+                    "override/k_test.ncs": {"kind": "file", "mode": MODE, "sha256": val_ncs, "size": 10},
+                    "override/spells.2da": {"kind": "file", "mode": MODE, "sha256": val_2da, "size": 20},
+                },
+            }
+            base[cell][f"component/{PLAIN}/1"] = base[cell][f"component/{PATCHED}/1"]
+
+        canonical = {
+            cell: {
+                f".ncs:{ncs1}": {"format": "ncs", "strict": ncs1, "cross_backend": ncs_canon},
+                f".ncs:{ncs2}": {"format": "ncs", "strict": ncs2, "cross_backend": ncs_canon},
+                f".2da:{twoda1}": {"format": "2da", "strict": twoda_canon, "cross_backend": twoda_canon},
+                f".2da:{twoda2}": {"format": "2da", "strict": twoda_canon, "cross_backend": twoda_canon},
+            }
+            for cell in base
+        }
+        # Test when mod-packaged gui matches mod-packaged cli strictly on ncs: 0 wrong!
+        base_ok = lanes()
+        for cell in base_ok:
+            val_ncs = ncs1 if cell[0] == "mod-packaged" else ncs2
+            val_2da = twoda1 if cell[0] == "mod-packaged" else twoda2
+            base_ok[cell][f"component/{PATCHED}/1"] = {
+                "rootMode": MODE,
+                "entries": {
+                    "override/k_test.ncs": {"kind": "file", "mode": MODE, "sha256": val_ncs, "size": 10},
+                    "override/spells.2da": {"kind": "file", "mode": MODE, "sha256": val_2da, "size": 20},
+                },
+            }
+            base_ok[cell][f"component/{PLAIN}/1"] = base_ok[cell][f"component/{PATCHED}/1"]
+        _, wrong_ok = pc.judge(base_ok, OPERATIONS, lambda h: h, canonical=canonical)
+        self.assertEqual(wrong_ok, [])
+
+        # Same-backend (mod-packaged cli vs mod-packaged gui) still uses strict .ncs digests.
+        _, wrong_route = pc.judge(base, OPERATIONS, lambda h: h, canonical=canonical)
+        self.assertEqual([tuple(w["lane"]) for w in wrong_route], [("mod-packaged", "gui")])
+
+    def test_validate_canonical_digests_rejects_malformed_entries(self):
+        good = {
+            "schema": "kotor-canonical-digests-v1",
+            "objects": {
+                f".2da:{'a' * 64}": {"format": "2da", "strict": "b" * 64, "cross_backend": "b" * 64},
+            },
+        }
+        self.assertEqual(pc.validate_canonical_digests(good), good["objects"])
+        with self.assertRaisesRegex(ValueError, "Invalid canonical digest key"):
+            pc.validate_canonical_digests({"schema": "kotor-canonical-digests-v1", "objects": {"bad": {}}})
+
+
 if __name__ == "__main__":
     unittest.main()

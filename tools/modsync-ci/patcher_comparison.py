@@ -14,6 +14,7 @@ import subprocess
 import sys
 
 import fullrun_contract
+import kotor_canonical
 import live_output
 import ports
 
@@ -25,12 +26,14 @@ MODES = ("cli", "gui")
 # When another lane's tree differs from it, that other lane is the wrong one.
 AUTHORITY = "mod-packaged"
 SCHEMA = "production-patcher-comparison-v1"
+NON_GAME_ARTIFACTS = frozenset({"unins000.dat", "override/nwscript.nss"})
+CANONICAL_KEY_RE = re.compile(r"^\.[a-z0-9]+:[0-9a-f]{64}$")
 RECEIPT_KEYS = {
     "schema", "game", "backend", "mode", "engine_sha", "binary_sha256", "guide_sha256",
     "input_sha256", "profile", "selected_guid_order", "session_chain", "boundaries",
     "final_game_tree_sha256", "baseline_game_tree_sha256", "patcher_operations",
-    "external_requests_sha256", "lane_report_sha256", "checkpoint_commands",
-    "checkpoint_commit_verified",
+    "external_requests_sha256", "canonical_digests_sha256", "lane_report_sha256",
+    "checkpoint_commands", "checkpoint_commit_verified",
 }
 
 
@@ -373,7 +376,7 @@ def export(args):
                 "Store definition differs from admitted converted owner")
     requests, operations = request_evidence(execution.get("request_dir"), args.backend, definitions, game,
                                             execution["guide_digest"])
-    boundaries, occurrences = [], Counter()
+    boundaries, exported_trees, occurrences = [], [], Counter()
     for index, boundary in enumerate(checkpoints):
         cp = reader.checkpoint(boundary)
         if cp["kind"] == "Component":
@@ -382,6 +385,7 @@ def export(args):
             key = f"component/{guid}/{occurrences[guid]}"
         else:
             key = "sessionBaseline" if cp["kind"] == "Baseline" else "preparation"
+        exported_trees.append(cp["game"])
         name = f"boundary-{index:04}.json"
         value = {"key": key, "session_id": cp["sessionId"], "checkpoint_id": cp["checkpointId"],
                  "definition_prefix_sha256": cp["completedSha256"], "game": cp["game"]}
@@ -390,6 +394,7 @@ def export(args):
         boundaries.append({"key": key, "document": name, "sha256": file_hash(output / name),
                            "game_tree_sha256": value_hash(cp["game"]),
                            "definition_prefix_sha256": cp["completedSha256"]})
+    write(output / "canonical-digests.json", kotor_canonical.collect_canonical_digests(game, exported_trees))
     write(output / "external-requests.json", requests)
     write(output / "lane-report.json", report)
     receipt = {"schema": SCHEMA, "game": profile["game"], "backend": args.backend, "mode": args.mode,
@@ -400,7 +405,9 @@ def export(args):
                "final_game_tree_sha256": boundaries[-1]["game_tree_sha256"],
                "baseline_game_tree_sha256": boundaries[0]["game_tree_sha256"],
                "checkpoint_commit_verified": True,
-               "patcher_operations": operations, "external_requests_sha256": file_hash(output / "external-requests.json"),
+               "patcher_operations": operations,
+               "external_requests_sha256": file_hash(output / "external-requests.json"),
+               "canonical_digests_sha256": file_hash(output / "canonical-digests.json"),
                "lane_report_sha256": file_hash(output / "lane-report.json"), "checkpoint_commands": reader.calls}
     require(file_hash(args.binary) == binary_digest, "Production binary changed during export")
     write(output / "receipt.json", receipt)
@@ -416,15 +423,57 @@ def retained(root, name, checksum):
     return load(path)
 
 
-def differences(left, right):
+def validate_canonical_digests(doc):
+    require(isinstance(doc, dict) and doc.get("schema") == kotor_canonical.SCHEMA,
+            "Unsupported canonical digests schema")
+    objects = doc.get("objects")
+    require(isinstance(objects, dict), "Missing canonical digests object map")
+    for key, value in objects.items():
+        require(isinstance(key, str) and CANONICAL_KEY_RE.fullmatch(key) is not None,
+                "Invalid canonical digest key")
+        require(isinstance(value, dict) and set(value) == {"format", "strict", "cross_backend"},
+                "Invalid canonical digest value schema")
+        require(isinstance(value["format"], str) and bool(value["format"])
+                and sha(value["strict"]) and sha(value["cross_backend"]),
+                "Invalid canonical digest entry")
+    return objects
+
+
+def _fold_tree(tree):
+    folded = {}
+    for path, entry in tree["entries"].items():
+        low = path.lower()
+        if low in NON_GAME_ARTIFACTS:
+            continue
+        require(low not in folded, f"Case collision within one lane: {low}")
+        folded[low] = entry
+    return folded
+
+
+def _effective_identity(low_path, entry, canonical_objects, cross_backend):
+    kind = entry["kind"]
+    if kind != "file":
+        return (kind,)
+    raw_sha = entry["sha256"]
+    ext = PurePosixPath(low_path).suffix
+    if canonical_objects is not None:
+        canon = canonical_objects.get(f"{ext}:{raw_sha}")
+        if canon is not None:
+            return ("file", canon["cross_backend" if cross_backend else "strict"])
+    return ("file", raw_sha)
+
+
+def differences(left, right, *, left_canonical=None, right_canonical=None, cross_backend=False):
     tree_valid(left)
     tree_valid(right)
+    left_folded = _fold_tree(left)
+    right_folded = _fold_tree(right)
     changes = []
-    if left["rootMode"] != right["rootMode"]:
-        changes.append({"path": ".", "change": "changed", "before": left["rootMode"], "after": right["rootMode"]})
-    for path in sorted(left["entries"].keys() | right["entries"].keys()):
-        before, after = left["entries"].get(path), right["entries"].get(path)
-        if before != after:
+    for path in sorted(left_folded.keys() | right_folded.keys()):
+        before, after = left_folded.get(path), right_folded.get(path)
+        left_id = None if before is None else _effective_identity(path, before, left_canonical, cross_backend)
+        right_id = None if after is None else _effective_identity(path, after, right_canonical, cross_backend)
+        if left_id != right_id:
             changes.append({"path": path, "change": "added" if before is None else "removed" if after is None else "changed",
                             "before": before, "after": after})
     return changes
@@ -457,7 +506,7 @@ def route_boundaries(keys):
     return [key for key in keys if key != "sessionBaseline"]
 
 
-def judge(trees, operations, load_tree, modes=MODES):
+def judge(trees, operations, load_tree, modes=MODES, canonical=None):
     """Compare every candidate lane with its reference after each relevant component.
 
     trees maps (backend, mode) to an ordered {boundary key: handle}; load_tree(handle)
@@ -473,12 +522,17 @@ def judge(trees, operations, load_tree, modes=MODES):
                 else patcher_boundaries(ordered, operations))
         if not keys or keys[-1] != ordered[-1]:
             keys.append("final")
+        left_canonical = canonical.get(reference) if canonical else None
+        right_canonical = canonical.get(candidate) if canonical else None
+        cross_backend = reference[0] != candidate[0]
         result = {"reference": list(reference), "candidate": list(candidate), "boundaries": []}
         first, widest = None, 0
         for key in keys:
             ref_handle = list(trees[reference].values())[-1] if key == "final" else trees[reference][key]
             cand_handle = list(trees[candidate].values())[-1] if key == "final" else trees[candidate][key]
-            changes = differences(load_tree(ref_handle), load_tree(cand_handle))
+            changes = differences(load_tree(ref_handle), load_tree(cand_handle),
+                                  left_canonical=left_canonical, right_canonical=right_canonical,
+                                  cross_backend=cross_backend)
             result["boundaries"].append({"key": key, "changes": changes})
             if changes and first is None:
                 first = key
@@ -516,6 +570,7 @@ def compare(args):
             f"Exactly {expected_cells} independently exported receipts are required")
     lanes = []
     cells = set()
+    canonical_by_cell = {}
     for path in map(Path, args.receipt):
         receipt = load(path)
         require(set(receipt) == RECEIPT_KEYS and receipt.get("schema") == SCHEMA,
@@ -615,6 +670,8 @@ def compare(args):
         require(list(trees) == ["sessionBaseline"] + (["preparation"] if "preparation" in trees else [])
                 + [f"component/{guid}/1" for guid in receipt["selected_guid_order"]],
                 "Exported boundary coverage/order is incomplete")
+        canonical_doc = retained(root, "canonical-digests.json", receipt["canonical_digests_sha256"])
+        canonical_by_cell[cell] = validate_canonical_digests(canonical_doc)
         lanes.append((receipt, trees))
     first = lanes[0][0]
     for receipt, trees in lanes:
@@ -636,7 +693,8 @@ def compare(args):
     require(all(receipt["patcher_operations"] == authority["patcher_operations"] for receipt, _ in lanes),
             "Lanes disagree on which components run a Patcher operation")
     comparisons, wrong = judge({cell: trees for cell, (_, trees) in cells.items()},
-                               authority["patcher_operations"], load_boundary, modes)
+                               authority["patcher_operations"], load_boundary, modes,
+                               canonical=canonical_by_cell)
     total, pairs = 0, []
     for pair_index, result in enumerate(comparisons):
         pair = {"reference": result["reference"], "candidate": result["candidate"], "boundaries": []}

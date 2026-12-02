@@ -59,10 +59,17 @@ impl ProvidedInstallerRunner {
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
             .env_remove("SESSION_MANAGER")
             .env_remove("XAUTHORITY")
-            .env("DISPLAY", display)
-            .env("QT_QPA_PLATFORM", "xcb")
-            .env("QT_QUICK_BACKEND", "software")
-            .env("LIBGL_ALWAYS_SOFTWARE", "1");
+            .env("DISPLAY", display);
+        if windows_exe {
+            command
+                .env("WINEDLLOVERRIDES", "mscoree,mshtml=")
+                .env("PYTHONUNBUFFERED", "1");
+        } else {
+            command
+                .env("QT_QPA_PLATFORM", "xcb")
+                .env("QT_QUICK_BACKEND", "software")
+                .env("LIBGL_ALWAYS_SOFTWARE", "1");
+        }
         Ok(command)
     }
 }

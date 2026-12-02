@@ -276,7 +276,7 @@ impl Engine {
         &self,
         command: Command,
     ) -> Result<crate::patcher::standalone::CommandReceipt> {
-        let timeout = std::time::Duration::from_secs(24 * 60 * 60);
+        let timeout = std::time::Duration::from_secs(20 * 60);
         #[cfg(windows)]
         if self.component_checkpoints {
             let (lock, intent) = self.checkpoint_process.as_ref().context(

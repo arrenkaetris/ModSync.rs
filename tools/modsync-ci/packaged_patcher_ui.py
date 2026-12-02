@@ -682,12 +682,48 @@ def interact(request, game):
     return report
 
 
+def capture_cli_slow_diagnostic(requests, name, data, elapsed_s):
+    """Best-effort Xvfb window/screenshot capture if a packaged CLI run stalls >= 90s."""
+    try:
+        display = str(data.get('headlessDisplay') or '')
+        if not display:
+            return
+        env = {key: os.environ[key] for key in ('PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR')
+               if key in os.environ}
+        env['DISPLAY'] = display
+        for key in ('WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS', 'SESSION_MANAGER', 'XAUTHORITY'):
+            env.pop(key, None)
+        windows = []
+        found = subprocess.run(['xdotool', 'search', '--onlyvisible', '--name', '.'],
+                               env=env, capture_output=True, text=True, timeout=5)
+        if found.returncode == 0:
+            for wid in found.stdout.split():
+                wname = subprocess.run(['xdotool', 'getwindowname', wid],
+                                       env=env, capture_output=True, text=True, timeout=5)
+                windows.append({'id': wid, 'name': wname.stdout.strip() if wname.returncode == 0 else ''})
+        stem = Path(name).stem
+        shot = requests / f'packaged-cli-diag-{stem}.png'
+        from PIL import ImageGrab
+        ImageGrab.grab(xdisplay=display).save(shot)
+        print(json.dumps({
+            'event': 'packaged_cli_slow_diagnostic',
+            'request': name,
+            'elapsed_s': round(elapsed_s, 1),
+            'windows': windows,
+            'screenshot': str(shot),
+        }), file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
 @contextmanager
 def driver(requestdir, game):
     """Monitor only this operation's request directory and exact game target."""
     requests, game = ordinary(requestdir, directory=True), ordinary(game, directory=True)
     stopped, failures, children, seen = threading.Event(), [], {}, set()
     prefix_pending = {}
+    cli_running = {}
+    cli_diagnosed = set()
 
     def monitor():
         while not stopped.wait(0.25):
@@ -701,7 +737,18 @@ def driver(requestdir, game):
                         data = json.loads(path.read_text())
                     except FileNotFoundError:
                         continue
-                    if data.get('backend') != 'mod-packaged' or data.get('status') != 'awaitingHeadlessInteraction':
+                    if data.get('backend') != 'mod-packaged':
+                        continue
+                    status = data.get('status')
+                    if status == 'runningExternalBackend':
+                        started = cli_running.setdefault(path.name, time.monotonic())
+                        elapsed_s = time.monotonic() - started
+                        if elapsed_s >= 90 and path.name not in cli_diagnosed:
+                            cli_diagnosed.add(path.name)
+                            capture_cli_slow_diagnostic(requests, path.name, data, elapsed_s)
+                        continue
+                    cli_running.pop(path.name, None)
+                    if status != 'awaitingHeadlessInteraction':
                         continue
                     try:
                         read_request(path, game)

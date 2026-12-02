@@ -3,6 +3,16 @@ use super::*;
 use crate::archive_generation::external_patcher_source::ExternalPatcherSource;
 use sha2::{Digest, Sha256};
 
+#[cfg(unix)]
+fn wine_windows_path(path: &Path) -> String {
+    let converted = path.to_string_lossy().replace('/', "\\");
+    if converted.starts_with('\\') {
+        format!("Z:{converted}")
+    } else {
+        format!("Z:\\{converted}")
+    }
+}
+
 impl Engine {
     pub(super) fn process_original_external(
         &mut self,
@@ -142,13 +152,31 @@ impl Engine {
         }
         let mut packaged_cli_args = Vec::new();
         if packaged_cli {
-            let game_dir = self.settings.roots.game.to_string_lossy().into_owned();
-            let data_dir = base.to_string_lossy().into_owned();
+            #[cfg(unix)]
+            let (game_dir, data_dir) = if windows {
+                (
+                    wine_windows_path(&self.settings.roots.game),
+                    wine_windows_path(base),
+                )
+            } else {
+                (
+                    self.settings.roots.game.to_string_lossy().into_owned(),
+                    base.to_string_lossy().into_owned(),
+                )
+            };
+            #[cfg(not(unix))]
+            let (game_dir, data_dir) = {
+                let _ = windows;
+                (
+                    self.settings.roots.game.to_string_lossy().into_owned(),
+                    base.to_string_lossy().into_owned(),
+                )
+            };
             command
                 .arg("--game-dir")
-                .arg(&self.settings.roots.game)
+                .arg(&game_dir)
                 .arg("--tslpatchdata")
-                .arg(base);
+                .arg(&data_dir);
             packaged_cli_args.extend([
                 "--game-dir".into(),
                 game_dir,
