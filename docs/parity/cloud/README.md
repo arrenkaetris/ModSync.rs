@@ -54,7 +54,7 @@ Fetch exact commits, not default branches:
 mkdir -p ../modsync-reference
 cd ../modsync-reference
 git init csharp
-git -C csharp remote add origin https://github.com/arrenkaetris/ModOrchestration.git
+git -C csharp remote add origin https://github.com/kolto-labs/ModOrchestration.git
 git -C csharp fetch --depth=1 origin d31ccbd3bfcddb4705917eafa6483715c166de3b
 git -C csharp checkout --detach FETCH_HEAD
 git init guides

@@ -412,8 +412,8 @@ impl App {
                     if ui.add_enabled(available, egui::Button::new("Fix file/folder permissions")).clicked() { self.maintenance_open(true); ui.close(); }
                 });
                 ui.menu_button("Help", |ui| {
-                    ui.hyperlink_to("Create GitHub Issue", "https://github.com/arrenkaetris/ModSync/issues/new");
-                    ui.hyperlink_to("Sponsor on GitHub", "https://github.com/sponsors/arrenkaetris");
+                    ui.hyperlink_to("Create GitHub Issue", "https://github.com/arrenkaetris/ModSync.rs/issues/new");
+                    ui.hyperlink_to("Sponsor on GitHub", "https://www.patreon.com/koltolabs");
                     ui.separator();
                     link_menu(ui, "DeadlyStream", &[("Discord", "https://discord.gg/nDkHXfc36s"), ("Website", "https://deadlystream.com")]);
                     link_menu(ui, "KOTOR Community Portal", &[("Discord", "https://discord.com/invite/kotor"), ("Website", "https://kotor.neocities.org")]);
@@ -421,7 +421,7 @@ impl App {
                 });
                 ui.menu_button("About", |ui| {
                     if ui.button("About ModSync.rs").clicked() { self.shell.about = true; }
-                    link_menu(ui, "The ModSync Project", &[("DeadlyStream", "https://deadlystream.com/files/file/2317-kotormodsync/"), ("GitHub", "https://github.com/arrenkaetris/ModSync")]);
+                    link_menu(ui, "The ModSync Project", &[("DeadlyStream", "https://deadlystream.com/files/file/2317-kotormodsync/"), ("GitHub", "https://github.com/arrenkaetris/ModSync.rs")]);
                     holopatcher_links(ui);
                 });
                 ui.menu_button("More", |ui| {

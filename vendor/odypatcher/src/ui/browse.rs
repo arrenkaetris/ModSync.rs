@@ -9,7 +9,7 @@ const PCGAMINGWIKI_KOTOR1: &str =
     "https://www.pcgamingwiki.com/wiki/Star_Wars:_Knights_of_the_Old_Republic";
 const PCGAMINGWIKI_KOTOR2: &str =
     "https://www.pcgamingwiki.com/wiki/Star_Wars:_Knights_of_the_Old_Republic_II_-_The_Sith_Lords";
-const PROJECT_SOURCE: &str = "https://github.com/arrenkaetris/OdyPatcher";
+const PROJECT_SOURCE: &str = "https://github.com/kolto-labs/OdyPatcher";
 
 impl App {
     pub(super) fn show_browse(&mut self, ctx: &egui::Context) {
@@ -101,7 +101,7 @@ impl App {
                 self.dialogs.push_back(Dialog::info(
                     "About",
                     format!(
-                        "{} {}\nGame data patcher and mod installer for KotOR and TSL.\n\nWritten by arrenkaetris.\n{}",
+                        "{} {}\nGame data patcher and mod installer for KotOR and TSL.\n\nMaintained by Kolto Labs.\n{}",
                         crate::APP_NAME,
                         crate::VERSION,
                         crate::HOMEPAGE

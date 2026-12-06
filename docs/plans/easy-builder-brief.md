@@ -1,6 +1,6 @@
 # Easy-mode instruction builder: restated brief (2026-10-09)
 
-Restated from Arren's request, plus earlier ModSync design discussions
+Restated from the initial request, plus earlier ModSync design discussions
 (private notes, not in this repo).
 
 ## Goal in one line
@@ -8,7 +8,7 @@ Restated from Arren's request, plus earlier ModSync design discussions
 Let a guide author build a mod build in ModSync the same way they build it by hand
 from the mod-builds `full.md`, and get a working instruction file out as a side effect.
 
-## What Arren asked for
+## Requested behavior
 
 1. **Start over and do manual installs first.** Redo K1 and TSL from a clean vanilla
    copy. Install every mod by hand, following
@@ -86,7 +86,7 @@ The detailed source notes are private and are not in this repo.
   - a hot-reload dev loop.
   - OdyPatcher wiring as the default engine.
 
-## Session goal (set by Arren, 2026-10-09)
+## Session goal (2026-10-09)
 
 Build ModSync's easy-mode builder in tandem with installing the K1 and TSL mod
 builds inside it by hand from the guides. Then prove the automated installs built

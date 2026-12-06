@@ -2,7 +2,7 @@
 
 Your build. In order.
 
-ModSync is a [Kolto Labs](https://koltolabs.arrenkaetris.workers.dev/) tool for installing Knights of the Old Republic I and II mod builds. Bring your own game, choose your mods, and follow the guide's install order, with a check before anything changes and a snapshot to restore from. The desktop app and command line share one engine for selection, validation, archives and installation. ModSync contains no mods or game files.
+ModSync is a [Kolto Labs](https://kolto-labs.org/) tool for installing Knights of the Old Republic I and II mod builds. Bring your own game, choose your mods, and follow the guide's install order, with a check before anything changes and a snapshot to restore from. The desktop app and command line share one engine for selection, validation, archives and installation. ModSync contains no mods or game files.
 
 **Website and documentation: https://kolto-labs.github.io/ModSync.rs/**
 
@@ -19,7 +19,7 @@ ModSync is a [Kolto Labs](https://koltolabs.arrenkaetris.workers.dev/) tool for 
 
 The site's source is in [`site/`](site/) and deploys from `main` through `.github/workflows/pages.yml`.
 
-A Cloudflare Workers deployment is also available at [modsync-site.arrenkaetris.workers.dev](https://modsync-site.arrenkaetris.workers.dev/). The site is static HTML, CSS and JavaScript and needs no build step. To deploy the checked-out site's contents to Workers, run these commands from the repository root with Node.js and npm installed.
+The site is static HTML, CSS and JavaScript and needs no build step. To deploy the checked-out site's contents to Workers, run these commands from the repository root with Node.js and npm installed.
 
 ```sh
 npx wrangler login
