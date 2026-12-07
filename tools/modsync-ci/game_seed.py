@@ -37,7 +37,7 @@ MESSAGE_LIMIT = 300
 SHA256_LENGTH = 64
 HEX_DIGITS = frozenset("0123456789abcdef")
 RCLONE_CONF_ENV = "MOD_CACHE_RCLONE_CONF_B64"
-RCLONE_URL = re.compile(r"^rclone://([A-Za-z0-9_-]+)/([^\s]+)$")
+RCLONE_URL = re.compile(r"^(rclone|rclone-parts)://([A-Za-z0-9_-]+)/([^\s]+)$")
 MAX_CONF_BYTES = 64 * 1024
 
 Seed = namedtuple("Seed", "url key_env sha256")
@@ -68,9 +68,9 @@ def read_config(game, environ):
     missing = [names[field] for field, value in (("url", url), ("key", key)) if not value]
     if missing:
         return None, "not set: " + ", ".join(missing)
-    if url.lower().startswith("rclone://"):
+    if url.lower().startswith(("rclone://", "rclone-parts://")):
         match = RCLONE_URL.fullmatch(url)
-        if not match or ".." in Path(match.group(2)).parts or any(c in match.group(2) for c in "\\:\r\n"):
+        if not match or ".." in Path(match.group(3)).parts or any(c in match.group(3) for c in "\\:\r\n"):
             return None, "%s is not a safe rclone://REMOTE/path URI" % names["url"]
         if not environ.get(RCLONE_CONF_ENV, "").strip():
             return None, "%s is required for rclone:// game seeds" % RCLONE_CONF_ENV
@@ -161,20 +161,40 @@ def _clear_dir(path):
 
 
 def download(seed, archive, runner=subprocess.run, attempts=CURL_ATTEMPTS, environ=None):
-    if seed.url.lower().startswith("rclone://"):
+    if seed.url.lower().startswith(("rclone://", "rclone-parts://")):
         match = RCLONE_URL.fullmatch(seed.url)
         if not match:
             raise ValueError("invalid rclone:// game seed URI")
-        remote, rel_path = match.group(1), match.group(2)
+        scheme, remote, rel_path = match.group(1).lower(), match.group(2), match.group(3).rstrip("/")
         text = _decode_rclone_conf(os.environ if environ is None else environ, remote)
         archive_path = Path(archive)
         archive_path.parent.mkdir(parents=True, exist_ok=True)
         fd, raw_conf = tempfile.mkstemp(prefix="seed-rclone-", suffix=".conf", dir=archive_path.parent)
         conf_path = Path(raw_conf)
+        parts_dir = None
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
                 os.fchmod(stream.fileno(), 0o600)
                 stream.write(text)
+            if scheme == "rclone-parts":
+                parts_dir = Path(tempfile.mkdtemp(prefix="seed-parts-", dir=archive_path.parent))
+                result = runner(
+                    ["rclone", "copy", "--config", str(conf_path),
+                     "--transfers", "8", "--retries", "3", "--low-level-retries", "5",
+                     f"{remote}:{rel_path}", str(parts_dir)],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if result.returncode != 0:
+                    _say("rclone-parts seed download failed (exit %d)" % result.returncode)
+                    return False
+                parts = sorted(p for p in parts_dir.iterdir() if p.is_file())
+                if not parts:
+                    _say("rclone-parts seed directory is empty")
+                    return False
+                with archive_path.open("wb") as out:
+                    for part in parts:
+                        with part.open("rb") as src:
+                            shutil.copyfileobj(src, out, length=HASH_BLOCK)
+                return True
             result = runner(
                 ["rclone", "copyto", "--config", str(conf_path),
                  "--retries", "3", "--low-level-retries", "5",
@@ -186,6 +206,8 @@ def download(seed, archive, runner=subprocess.run, attempts=CURL_ATTEMPTS, envir
             return False
         finally:
             conf_path.unlink(missing_ok=True)
+            if parts_dir is not None:
+                shutil.rmtree(parts_dir, ignore_errors=True)
     config = curl_config(seed.url)
     for attempt in range(1, attempts + 1):
         result = runner(curl_command(archive), input=config, text=True,

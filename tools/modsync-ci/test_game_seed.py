@@ -286,5 +286,30 @@ class CommandLineTests(unittest.TestCase):
                 self.assertIn("::error::", out.getvalue())
 
 
+    def test_rclone_parts_download_reassembles_sorted_parts(self):
+        import base64
+        conf_b64 = base64.b64encode(b"[MODCACHE]\ntype = drive\n").decode("ascii")
+        env = {
+            "GAME_SEED_URL_K1": "rclone-parts://MODCACHE/modsync-ci-seed/seed-k1-v2",
+            "GAME_SEED_KEY_K1": "secret",
+            "MOD_CACHE_RCLONE_CONF_B64": conf_b64,
+        }
+        seed, err = game_seed.read_config("k1", env)
+        self.assertEqual(err, "")
+        self.assertIsNotNone(seed)
+        with tempfile.TemporaryDirectory() as directory:
+            out_archive = Path(directory) / "seed.bin"
+            def fake_runner(cmd, **kwargs):
+                self.assertEqual(cmd[:2], ["rclone", "copy"])
+                self.assertEqual(cmd[-2], "MODCACHE:modsync-ci-seed/seed-k1-v2")
+                parts_dir = Path(cmd[-1])
+                (parts_dir / "part.001").write_bytes(b"world")
+                (parts_dir / "part.000").write_bytes(b"hello ")
+                return SimpleNamespace(returncode=0)
+            ok = game_seed.download(seed, out_archive, runner=fake_runner, environ=env)
+            self.assertTrue(ok)
+            self.assertEqual(out_archive.read_bytes(), b"hello world")
+
+
 if __name__ == "__main__":
     unittest.main()
