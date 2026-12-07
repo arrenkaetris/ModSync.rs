@@ -252,6 +252,9 @@ class WorkflowGraph(unittest.TestCase):
                      if "RCLONE_CONFIG_MODCACHE_ENDPOINT" in step.get("env", {}))
             self.assertEqual(step["env"]["RCLONE_CONFIG_MODCACHE_ENDPOINT"],
                              "${{ secrets.MOD_CACHE_S3_ENDPOINT || vars.MOD_CACHE_S3_ENDPOINT }}")
+        for file in ("cache-game.yml", "cache-archives.yml", "fullrun-lane.yml"):
+            doc = yaml.load((ROOT / ".github/workflows" / file).read_text(), Loader=yaml.BaseLoader)
+            self.assertEqual(doc["on"]["workflow_call"]["secrets"]["MOD_CACHE_RCLONE_CONF_B64"]["required"], "false")
     def test_evidence_upload_requires_a_successful_new_seal_or_skips_when_unconfigured(self):
         action = yaml.load((ROOT / ".github/actions/retain-fullrun-evidence/action.yml").read_text(), Loader=yaml.BaseLoader)
         seal, upload = action["runs"]["steps"]

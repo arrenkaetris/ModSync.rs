@@ -110,12 +110,31 @@ class StageInputs(unittest.TestCase):
 
     def test_installer_environment_drops_storage_keys_runtime_tokens_and_credentials(self):
         secrets = {"CACHE_ENCRYPTION_KEY":"fixture", "ARTSTORE_TOKEN":"fixture", "MODSYNC_SOURCE_TOKEN":"fixture",
+                   "MOD_CACHE_RCLONE_CONF_B64":"fixture", "RCLONE_CONFIG":"/tmp/fixture.conf",
                    "RCLONE_CONFIG_MODCACHE_ACCESS_KEY_ID":"fixture", "AWS_SECRET_ACCESS_KEY":"fixture",
                    "ACTIONS_RUNTIME_TOKEN":"fixture", "GIT_CONFIG_GLOBAL":"credential-file", "SSH_AUTH_SOCK":"agent"}
         with mock.patch.dict(os.environ, {**secrets, "RUSTUP_TOOLCHAIN":"1.95.0", "PATH":"/bin"}, clear=True):
             env = stage.installer_environment()
         self.assertFalse(set(secrets) & set(env))
         self.assertEqual(env["RUSTUP_TOOLCHAIN"], "1.95.0")
+
+    def test_mod_cache_rclone_context_writes_temp_config_and_selects_remote_path(self):
+        import base64
+        conf_b64 = base64.b64encode(b"[MODCACHE]\ntype = drive\nscope = drive\n").decode()
+        with tempfile.TemporaryDirectory() as root:
+            with mock.patch.dict(os.environ, {
+                "MOD_CACHE_RCLONE_CONF_B64": conf_b64,
+                "MOD_CACHE_REMOTE_PATH": "custom-archives",
+                "RUNNER_TEMP": root,
+            }, clear=True):
+                with stage.mod_cache_rclone_context() as enabled:
+                    self.assertTrue(enabled)
+                    conf_path = Path(os.environ["RCLONE_CONFIG"])
+                    self.assertTrue(conf_path.is_file())
+                    self.assertIn("[MODCACHE]", conf_path.read_text())
+                    self.assertEqual(stage.remote_options(), ["--remote", "MODCACHE:custom-archives"])
+                self.assertNotIn("RCLONE_CONFIG", os.environ)
+                self.assertFalse(conf_path.exists())
 
     def test_seed_pin_selection_uses_only_the_requested_game_inventory(self):
         import seed_archives

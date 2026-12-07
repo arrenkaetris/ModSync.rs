@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Thin repository-local adapters for existing archive and install tools."""
 import argparse
+import base64
+import binascii
+import configparser
+import contextlib
 import hashlib
 import json
 import os
@@ -134,7 +138,50 @@ def guides(root, games):
     return result
 
 
+@contextlib.contextmanager
+def mod_cache_rclone_context(environ=None):
+    target_env = os.environ if environ is None else environ
+    encoded = target_env.get("MOD_CACHE_RCLONE_CONF_B64", "").strip()
+    if not encoded:
+        yield False
+        return
+    try:
+        text = base64.b64decode(encoded, validate=True).decode("utf-8")
+    except (binascii.Error, ValueError) as error:
+        raise ValueError("MOD_CACHE_RCLONE_CONF_B64 is not valid base64 UTF-8") from error
+    if not text.strip() or len(text.encode()) > 64 * 1024:
+        raise ValueError("MOD_CACHE_RCLONE_CONF_B64 is empty or exceeds 64 KiB")
+    parser = configparser.RawConfigParser(interpolation=None, strict=False)
+    try:
+        parser.read_string(text)
+    except configparser.Error as error:
+        raise ValueError("MOD_CACHE_RCLONE_CONF_B64 is not valid rclone config INI") from error
+    if not parser.has_section("MODCACHE"):
+        raise ValueError("MOD_CACHE_RCLONE_CONF_B64 must define a [MODCACHE] remote")
+    base_dir = target_env.get("RUNNER_TEMP") or None
+    fd, raw_path = tempfile.mkstemp(prefix="modcache-rclone-", suffix=".conf", dir=base_dir)
+    conf_path = Path(raw_path)
+    previous = target_env.get("RCLONE_CONFIG")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(text if text.endswith("\n") else text + "\n")
+        target_env["RCLONE_CONFIG"] = str(conf_path)
+        yield True
+    finally:
+        if previous is None:
+            target_env.pop("RCLONE_CONFIG", None)
+        else:
+            target_env["RCLONE_CONFIG"] = previous
+        conf_path.unlink(missing_ok=True)
+
+
 def remote_options():
+    if os.environ.get("MOD_CACHE_RCLONE_CONF_B64") and os.environ.get("RCLONE_CONFIG"):
+        path = (os.environ.get("MOD_CACHE_REMOTE_PATH") or "modsync-archives").strip().strip("/")
+        if not path or ".." in Path(path).parts or any(c in path for c in "\\:\r\n"):
+            raise ValueError("invalid cache remote path")
+        return ["--remote", "MODCACHE:" + path]
     if os.environ.get("RCLONE_CONFIG_MODCACHE_ACCESS_KEY_ID") and os.environ.get("MOD_CACHE_BUCKET"):
         bucket = os.environ["MOD_CACHE_BUCKET"]
         if not bucket or any(c in bucket for c in "/\\:\r\n"):
@@ -421,50 +468,51 @@ def refresh_archives(args, games):
             if getattr(args, "download_mode", "cache-first") == "sample" else None)
     # Restore verifies every required archive; the cache cap is a storage policy,
     # never permission to count an unfetched OVER_LIMIT object as verified.
-    for game in games:
-        scope = scopes[game]
-        contract.write_json(evidence / ("install-profile-%s.json" % game), scope)
-        report_path = evidence / ("verify-%s.json" % game)
-        chosen = draw[1] if draw is not None and draw[0] == game else None
-        if chosen is not None:
-            # One live provider download per run keeps the downloaders exercised
-            # without asking every mod site for every archive. Its verified bytes land in
-            # the cache, so the complete restore below reads them like any other archive.
-            with tempfile.TemporaryDirectory(prefix="archive-live-sample-", dir=cache_root.parent) as live:
-                checked([sys.executable, str(HERE / "cache.py"), "restore", *guides(args.guides, [game]),
-                         "--cache-dir", args.cache, "--destination", live,
-                         "--report", str(sample_report(evidence, game)), "--download-mode", "refresh",
-                         "--source-id", chosen, *uncached_options([game]), *remote_options()],
-                        evidence / ("live-sample-%s-private.log" % game))
-        with tempfile.TemporaryDirectory(prefix="archive-verification-", dir=cache_root.parent) as temporary:
-            map_path = evidence / ("verify-%s-archive-map.json" % game)
-            restore_with_public_supplement([sys.executable, str(HERE / "cache.py"), "restore", *guides(args.guides, [game]),
-                     "--cache-dir", args.cache, "--destination", temporary, "--report", str(report_path),
-                     "--download-mode", cache_mode(args),
-                     *source_filter(scope),
-                     *(["--archive-map", str(map_path)] if game == "k2" else []),
-                     *uncached_options([game]), *remote_options()], evidence / ("verify-%s-private.log" % game),
-                     args, game, Path(temporary), report_path, map_path, scope["archive_source_ids"])
-            report = json.loads(report_path.read_text())
-            entries = report.get("entries")
-            expected = set(scope["archive_source_ids"])
-            if (report.get("ok") is not True or not isinstance(entries, list) or not entries
-                    or len(entries) != len(expected) or {entry.get("id") for entry in entries} != expected
-                    or any(entry.get("status") not in ("restored", cache.UNCACHED_SKIPPED) for entry in entries)):
-                raise ValueError("Archive verification did not restore every required guide input")
-            receipts.append({"game": game, "restored": sum(entry["status"] == "restored" for entry in entries),
-                             "policy_skipped": sum(entry["status"] == cache.UNCACHED_SKIPPED for entry in entries),
-                             "install_profile": scope["profile"], "selected_owner_count": scope["selected_count"],
-                             "original_definition_count": scope["source_definition_count"],
-                             "selected_archive_sources": len(expected)})
-            if scope["requires_k1_widescreen_inputs"] and native_k1_scope(args.guides):
-                auxiliary = k1_widescreen_inputs.ensure(
-                    Path(temporary), cache_root, evidence / "k1-native-inputs.json",
-                    download_mode=cache_mode(args))
-                if auxiliary.get("ok") is not True:
-                    raise ValueError("Pinned K1 native inputs unavailable; inspect encrypted acquisition evidence")
-                receipts[-1]["native_widescreen_inputs_verified"] = 6
-                k1_auxiliary_verified = True
+    with mod_cache_rclone_context():
+        for game in games:
+            scope = scopes[game]
+            contract.write_json(evidence / ("install-profile-%s.json" % game), scope)
+            report_path = evidence / ("verify-%s.json" % game)
+            chosen = draw[1] if draw is not None and draw[0] == game else None
+            if chosen is not None:
+                # One live provider download per run keeps the downloaders exercised
+                # without asking every mod site for every archive. Its verified bytes land in
+                # the cache, so the complete restore below reads them like any other archive.
+                with tempfile.TemporaryDirectory(prefix="archive-live-sample-", dir=cache_root.parent) as live:
+                    checked([sys.executable, str(HERE / "cache.py"), "restore", *guides(args.guides, [game]),
+                             "--cache-dir", args.cache, "--destination", live,
+                             "--report", str(sample_report(evidence, game)), "--download-mode", "refresh",
+                             "--source-id", chosen, *uncached_options([game]), *remote_options()],
+                            evidence / ("live-sample-%s-private.log" % game))
+            with tempfile.TemporaryDirectory(prefix="archive-verification-", dir=cache_root.parent) as temporary:
+                map_path = evidence / ("verify-%s-archive-map.json" % game)
+                restore_with_public_supplement([sys.executable, str(HERE / "cache.py"), "restore", *guides(args.guides, [game]),
+                         "--cache-dir", args.cache, "--destination", temporary, "--report", str(report_path),
+                         "--download-mode", cache_mode(args),
+                         *source_filter(scope),
+                         *(["--archive-map", str(map_path)] if game == "k2" else []),
+                         *uncached_options([game]), *remote_options()], evidence / ("verify-%s-private.log" % game),
+                         args, game, Path(temporary), report_path, map_path, scope["archive_source_ids"])
+                report = json.loads(report_path.read_text())
+                entries = report.get("entries")
+                expected = set(scope["archive_source_ids"])
+                if (report.get("ok") is not True or not isinstance(entries, list) or not entries
+                        or len(entries) != len(expected) or {entry.get("id") for entry in entries} != expected
+                        or any(entry.get("status") not in ("restored", cache.UNCACHED_SKIPPED) for entry in entries)):
+                    raise ValueError("Archive verification did not restore every required guide input")
+                receipts.append({"game": game, "restored": sum(entry["status"] == "restored" for entry in entries),
+                                 "policy_skipped": sum(entry["status"] == cache.UNCACHED_SKIPPED for entry in entries),
+                                 "install_profile": scope["profile"], "selected_owner_count": scope["selected_count"],
+                                 "original_definition_count": scope["source_definition_count"],
+                                 "selected_archive_sources": len(expected)})
+                if scope["requires_k1_widescreen_inputs"] and native_k1_scope(args.guides):
+                    auxiliary = k1_widescreen_inputs.ensure(
+                        Path(temporary), cache_root, evidence / "k1-native-inputs.json",
+                        download_mode=cache_mode(args))
+                    if auxiliary.get("ok") is not True:
+                        raise ValueError("Pinned K1 native inputs unavailable; inspect encrypted acquisition evidence")
+                    receipts[-1]["native_widescreen_inputs_verified"] = 6
+                    k1_auxiliary_verified = True
     # The trim below keeps only a bounded cache, so identities are created while every
     # restored archive's verified bytes are still present.
     p2p_identities(cache_root / "objects", evidence.parent / "p2p-identity", games)
@@ -603,13 +651,14 @@ def install(args):
         contract.write_json(temp / "install-profile-source-scope.json", scope)
     fullrun_archive_manifest.recover(args.cache, args.guides, [args.game])
     options = uncached_options([args.game])
-    restore_with_public_supplement([sys.executable, str(HERE / "cache.py"), "restore", *guides(args.guides, [args.game]),
-             "--cache-dir", args.cache, "--destination", str(work / "archives"),
-             "--download-mode", cache_mode(args),
-             *(source_filter(scope) if scope is not None else []),
-             "--archive-map", str(temp / "archive-map.json"), "--report", str(temp / "restore.json"),
-             *options, *remote_options()], temp / "restore-private.log", args, args.game,
-             work / "archives", temp / "restore.json", temp / "archive-map.json", scope["archive_source_ids"] if scope is not None else None)
+    with mod_cache_rclone_context():
+        restore_with_public_supplement([sys.executable, str(HERE / "cache.py"), "restore", *guides(args.guides, [args.game]),
+                 "--cache-dir", args.cache, "--destination", str(work / "archives"),
+                 "--download-mode", cache_mode(args),
+                 *(source_filter(scope) if scope is not None else []),
+                 "--archive-map", str(temp / "archive-map.json"), "--report", str(temp / "restore.json"),
+                 *options, *remote_options()], temp / "restore-private.log", args, args.game,
+                 work / "archives", temp / "restore.json", temp / "archive-map.json", scope["archive_source_ids"] if scope is not None else None)
     if getattr(args, "prune_restored_object_cache", False):
         prune_restored_object_cache(args, work / "archives", temp / "restore.json", temp / "archive-map.json")
     if (scope is None or scope["requires_k1_widescreen_inputs"]) and native_k1_scope(args.guides):

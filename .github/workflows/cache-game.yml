@@ -28,6 +28,7 @@ on:
     secrets:
       ARTSTORE_READ_TOKEN: {required: false}
       CACHE_ENCRYPTION_KEY: {required: false}
+      MOD_CACHE_RCLONE_CONF_B64: {required: false}
       GAME_SEED_URL_K1: {required: false}
       GAME_SEED_KEY_K1: {required: false}
       GAME_SEED_SHA256_K1: {required: false}
@@ -104,6 +105,7 @@ jobs:
         if: ${{ inputs.cache_writer && steps.baseline.outputs.available != 'true' }}
         timeout-minutes: 30
         env:
+          MOD_CACHE_RCLONE_CONF_B64: ${{ secrets.MOD_CACHE_RCLONE_CONF_B64 }}
           GAME_SEED_URL_K1: ${{ matrix.game == 'k1' && secrets.GAME_SEED_URL_K1 || '' }}
           GAME_SEED_KEY_K1: ${{ matrix.game == 'k1' && secrets.GAME_SEED_KEY_K1 || '' }}
           GAME_SEED_SHA256_K1: ${{ matrix.game == 'k1' && (secrets.GAME_SEED_SHA256_K1 || vars.GAME_SEED_SHA256_K1) || '' }}
@@ -118,6 +120,10 @@ jobs:
           if os.environ.get('GAME_SEED_URL_' + suffix) and sha and not re.fullmatch(r'[0-9a-fA-F]{64}', sha):
               sys.exit('GAME_SEED_SHA256_' + suffix + ' must be 64 hexadecimal characters when set.')
           PY_SEED
+          if [[ -n "${MOD_CACHE_RCLONE_CONF_B64:-}" ]]; then
+            python tools/modsync-ci/bootstrap_rclone.py --directory "$RUNNER_TEMP/rclone"
+            export PATH="$RUNNER_TEMP/rclone:$PATH"
+          fi
           python tools/modsync-ci/game_seed.py restore --game "$GAME" --game-dir "$RUNNER_TEMP/game"
 
       - name: Require a restored baseline or seed for the probe
