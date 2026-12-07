@@ -6,8 +6,9 @@ on:
       # JSON list of installed routes, e.g. '["cli","gui"]' or '["cli"]'.
       modes: {type: string, default: '["cli","gui"]'}
     secrets:
-      CACHE_ENCRYPTION_KEY: {required: true}
+      CACHE_ENCRYPTION_KEY: {required: false}
       DIAGNOSTICS_ENCRYPTION_KEY: {required: false}
+      DIAGNOSTICS_ENCRYPTION_RECIPIENT: {required: false}
 permissions: {contents: read, actions: read}
 jobs:
   compare:
@@ -42,4 +43,4 @@ jobs:
           source: ${{ runner.temp }}/comparison-evidence
           name: fullrun-comparison-${{ inputs.game }}-${{ github.run_id }}-${{ github.run_attempt }}
           encryption-key: ${{ secrets.DIAGNOSTICS_ENCRYPTION_KEY }}
-          encryption-recipient: ${{ vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
+          encryption-recipient: ${{ vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT || secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}

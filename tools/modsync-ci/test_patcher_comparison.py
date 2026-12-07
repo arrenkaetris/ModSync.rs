@@ -625,6 +625,83 @@ class GuiFinalTreeComparisonTests(unittest.TestCase):
                 self.assertIn("patcher_comparison_file_detail", buf.getvalue())
                 self.assertIn("differing_rows", buf.getvalue())
 
+    def test_comparison_transport_stages_unsealed_and_sealed_envelopes(self):
+        import json
+        import os
+        import zipfile
+        from unittest import mock
+        import patcher_comparison_artifacts as pca
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            export_dir = root / "export"
+            export_dir.mkdir()
+            b0 = {"key": "final", "game": {"override/a.tga": {"size": 1, "sha256": "a" * 64}}}
+            ext, can, fstr, lrep = [], {"schema": pc.kotor_canonical.SCHEMA, "objects": {}}, {
+                "schema": pc.kotor_canonical.STRUCTURE_SCHEMA, "files": {}}, {"status": "installed"}
+            pc.write(export_dir / "b-0.json", b0)
+            pc.write(export_dir / "external-requests.json", ext)
+            pc.write(export_dir / "canonical-digests.json", can)
+            pc.write(export_dir / "final-structure.json", fstr)
+            pc.write(export_dir / "lane-report.json", lrep)
+            pc.write(export_dir / "receipt.json", {
+                "schema": pc.SCHEMA, "game": "k2", "backend": "ody-patcher", "mode": "cli",
+                "engine_sha": "a" * 40, "binary_sha256": "b" * 64, "guide_sha256": "c" * 64,
+                "input_sha256": "c" * 64, "profile": "minimal", "selected_guid_order": [],
+                "session_chain": [],
+                "boundaries": [{"key": "final", "document": "b-0.json", "sha256": pc.file_hash(export_dir / "b-0.json"),
+                                "game_tree_sha256": "d" * 64, "definition_prefix_sha256": "e" * 64}],
+                "final_game_tree_sha256": "d" * 64, "baseline_game_tree_sha256": "",
+                "checkpoint_commit_verified": False, "patcher_operations": [],
+                "external_requests_sha256": pc.file_hash(export_dir / "external-requests.json"),
+                "canonical_digests_sha256": pc.file_hash(export_dir / "canonical-digests.json"),
+                "final_structure_sha256": pc.file_hash(export_dir / "final-structure.json"),
+                "lane_report_sha256": pc.file_hash(export_dir / "lane-report.json"),
+                "checkpoint_commands": [],
+            })
+            ident = {
+                "schema_version": 1, "repository": pca.REPOSITORY, "sha": "a" * 40,
+                "ref": "refs/heads/main", "run_id": "123", "run_attempt": "1",
+                "workflow_ref": pca.REPOSITORY + "/" + pca.WORKFLOW + "@refs/heads/main",
+                "workflow_sha": "a" * 40, "job": "install",
+            }
+            runner_temp = root / "runner"
+            runner_temp.mkdir()
+            with mock.patch.dict(os.environ, {"RUNNER_TEMP": str(runner_temp)}, clear=True), \
+                 mock.patch.object(pca.evidence_receipt, "identity", return_value=ident):
+                # 1. Unsealed transport when CACHE_ENCRYPTION_KEY is absent.
+                out_plain = root / "stage-plain"
+                res_plain = pca.stage_transport(export_dir, out_plain, {})
+                self.assertEqual(res_plain["encryption"], "none")
+                zip_plain = root / "plain.zip"
+                with zipfile.ZipFile(zip_plain, "w") as zf:
+                    zf.write(out_plain / pca.PACK_NAME, pca.PACK_NAME)
+                    zf.write(out_plain / "fullrun-provenance.json", "fullrun-provenance.json")
+                unpacked_plain = root / "unpacked-plain"
+                unpacked_plain.mkdir()
+                self.assertEqual(pca.unpack_envelope(zip_plain, unpacked_plain), "unsealed")
+                outer_plain = json.loads((unpacked_plain / "fullrun-provenance.json").read_text())
+                pca.validate_outer_provenance(outer_plain, ident, pc.file_hash(unpacked_plain / pca.PACK_NAME),
+                                              encrypted=False)
+                restored_plain = root / "restored-plain"
+                pca.unpack_export(unpacked_plain / pca.PACK_NAME, restored_plain)
+                pca.export_documents(restored_plain)
+
+                # 2. Sealed transport when CACHE_ENCRYPTION_KEY is set.
+                out_sealed = root / "stage-sealed"
+                res_sealed = pca.stage_transport(export_dir, out_sealed, {"CACHE_ENCRYPTION_KEY": "k" * 32})
+                self.assertEqual(res_sealed["encryption"], "legacy-v1")
+                zip_sealed = root / "sealed.zip"
+                with zipfile.ZipFile(zip_sealed, "w") as zf:
+                    zf.write(out_sealed / "evidence.seal", "evidence.seal")
+                    zf.write(out_sealed / "fullrun-provenance.json", "fullrun-provenance.json")
+                unpacked_sealed = root / "unpacked-sealed"
+                unpacked_sealed.mkdir()
+                self.assertEqual(pca.unpack_envelope(zip_sealed, unpacked_sealed), "sealed")
+                outer_sealed = json.loads((unpacked_sealed / "fullrun-provenance.json").read_text())
+                pca.validate_outer_provenance(outer_sealed, ident, pc.file_hash(unpacked_sealed / "evidence.seal"),
+                                              encrypted=True)
+
 
 if __name__ == "__main__":
     unittest.main()

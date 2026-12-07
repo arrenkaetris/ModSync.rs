@@ -21,6 +21,7 @@ runs:
       if: ${{ success() || failure() }}
       shell: bash
       env:
+        ARTIFACT_NAME: ${{ inputs.name }}
         SOURCE_DIR: ${{ inputs.source }}
         CACHE_ENCRYPTION_KEY: ${{ !inputs.encryption-recipient && inputs.encryption-key || '' }}
         DIAGNOSTICS_ENCRYPTION_RECIPIENT: ${{ inputs.encryption-recipient }}
@@ -28,7 +29,6 @@ runs:
         python -c 'import os,pathlib; p=pathlib.Path(os.environ["SOURCE_DIR"]).resolve(); assert p.is_relative_to(pathlib.Path(os.environ["RUNNER_TEMP"]).resolve())'
         umask 077
         mkdir -p "$SOURCE_DIR"
-        sealed_dir=$(mktemp -d "$RUNNER_TEMP/fullrun-encrypted.XXXXXX")
         options=()
         if [[ -n "$DIAGNOSTICS_ENCRYPTION_RECIPIENT" ]]; then
           if ! command -v age >/dev/null; then
@@ -36,16 +36,20 @@ runs:
             sudo apt-get install -y --no-install-recommends age
           fi
           options+=(--recipient "$DIAGNOSTICS_ENCRYPTION_RECIPIENT")
-        else
-          test -n "$CACHE_ENCRYPTION_KEY"
+        elif [[ -z "$CACHE_ENCRYPTION_KEY" ]]; then
+          echo "::notice::Skipping encrypted evidence retention for ${ARTIFACT_NAME}: neither DIAGNOSTICS_ENCRYPTION_RECIPIENT nor DIAGNOSTICS_ENCRYPTION_KEY is configured."
+          echo "retained=false" >> "$GITHUB_OUTPUT"
+          exit 0
         fi
+        sealed_dir=$(mktemp -d "$RUNNER_TEMP/fullrun-encrypted.XXXXXX")
         python "$GITHUB_ACTION_PATH/../../../tools/modsync-ci/evidence_receipt.py" identity --directory "$SOURCE_DIR"
         python "$GITHUB_ACTION_PATH/../../../tools/modsync-ci/seal.py" seal --source "$SOURCE_DIR" \
           --destination "$sealed_dir/evidence.seal" "${options[@]}"
         python "$GITHUB_ACTION_PATH/../../../tools/modsync-ci/evidence_receipt.py" receipt --directory "$sealed_dir"
         echo "path=$sealed_dir" >> "$GITHUB_OUTPUT"
+        echo "retained=true" >> "$GITHUB_OUTPUT"
     - name: Upload authenticated ciphertext only
-      if: ${{ (success() || failure()) && steps.seal.outcome == 'success' }}
+      if: ${{ (success() || failure()) && steps.seal.outcome == 'success' && steps.seal.outputs.retained == 'true' }}
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
       with:
         name: ${{ inputs.name }}

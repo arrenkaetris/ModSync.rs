@@ -209,12 +209,12 @@ def produce(args):
 def seal_bundle(args):
     import seal
     ident = identity()
-    require(not os.environ.get("GITHUB_TOKEN") and os.environ.get("CACHE_ENCRYPTION_KEY"),
-            "Only the existing cache key may enter post-build sealing")
+    require(not os.environ.get("GITHUB_TOKEN"),
+            "Publishing step must not receive API token alongside optional cache key")
     source = Path(args.input)
     require(source.is_dir() and not source.is_symlink()
             and sorted(p.name for p in source.iterdir()) == ["build-provenance.json", "modsync"],
-            "Only the fixed public application bundle may be sealed")
+            "Only the fixed public application bundle may be staged")
     body = regular(source / "modsync", MAX_BINARY)
     elf(body)
     manifest = regular(source / "build-provenance.json", MAX_JSON)
@@ -226,12 +226,19 @@ def seal_bundle(args):
             "Post-build bundle changed")
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=False)
-    seal.seal(source, output / "production.seal")
-    cipher = regular(output / "production.seal", MAX_ZIP)
     outer = {key: record[key] for key in ("schema", "repository", "ref", "head_sha", "repository_id", "repository_owner_id",
              "run_id", "run_attempt", "workflow_ref", "workflow_sha", "job", "event", "recipe_sha256")}
-    outer.update(mode=args.mode, ciphertext_sha256=digest(cipher), ciphertext_bytes=len(cipher),
-                 inner_provenance_sha256=digest(manifest), encryption="modsync-seal-v1")
+    outer.update(mode=args.mode, inner_provenance_sha256=digest(manifest))
+    if os.environ.get("CACHE_ENCRYPTION_KEY"):
+        seal.seal(source, output / "production.seal")
+        cipher = regular(output / "production.seal", MAX_ZIP)
+        outer.update(ciphertext_sha256=digest(cipher), ciphertext_bytes=len(cipher), encryption="modsync-seal-v1")
+    else:
+        with (output / "modsync").open("xb") as stream:
+            stream.write(body)
+        with (output / "inner-provenance.json").open("xb") as stream:
+            stream.write(manifest)
+        outer.update(binary_sha256=digest(body), binary_bytes=len(body), encryption="none")
     (output / "build-provenance.json").write_bytes(stable(outer))
 
 
@@ -375,40 +382,64 @@ def fetch_once(api, ident, expected, mode):
         require(digest(body) == artifact["digest"][7:], "Artifact API ZIP digest mismatch")
         with zipfile.ZipFile(io.BytesIO(body)) as archive:
             entries = archive.infolist()
-            require(sorted(i.filename for i in entries) == ["build-provenance.json", "production.seal"], "Unexpected artifact ZIP members")
+            names = sorted(i.filename for i in entries)
+            require(names in (["build-provenance.json", "production.seal"],
+                              ["build-provenance.json", "inner-provenance.json", "modsync"]),
+                    "Unexpected artifact ZIP members")
             for item in entries:
                 kind = stat.S_IFMT(item.external_attr >> 16)
+                limit = (MAX_ZIP if item.filename == "production.seal"
+                         else MAX_BINARY if item.filename == "modsync" else MAX_JSON)
                 require(not item.is_dir() and kind in (0, stat.S_IFREG) and not item.flag_bits & 1
-                        and item.file_size <= (MAX_ZIP if item.filename == "production.seal" else MAX_JSON), "Unsafe artifact ZIP member")
-            cipher = archive.read("production.seal")
+                        and item.file_size <= limit, "Unsafe artifact ZIP member")
             outer = json.loads(archive.read("build-provenance.json"))
-        outer_identity = {**ident, "schema": 1, "mode": mode,
-                          "repository_id": str(repo["id"]), "repository_owner_id": str(repo["owner"]["id"]),
-                          "run_id": str(run["id"]), "run_attempt": str(attempt), "event": run["event"],
-                          "workflow_ref": producer_execution["workflow_ref"],
-                          "workflow_sha": producer_execution["workflow_sha"], "job": "production",
-                          "recipe_sha256": digest(stable(expected)), "encryption": "modsync-seal-v1"}
-        require(all(outer.get(k) == v for k, v in outer_identity.items())
-                and outer.get("ciphertext_sha256") == digest(cipher)
-                and outer.get("ciphertext_bytes") == len(cipher), "Outer build identity or ciphertext differs")
-        import seal
-        with tempfile.TemporaryDirectory(prefix="production-verified-") as scratch:
-            sealed = Path(scratch) / "production.seal"
-            sealed.write_bytes(cipher)
-            # Existing HMAC envelope is verified before decryption. The OpenSSL
-            # child receives the derived password, never the API bearer token.
-            token = os.environ.pop("GITHUB_TOKEN", None)
-            try:
-                seal.unseal(sealed, Path(scratch) / "inner")
-            finally:
-                if token is not None:
-                    os.environ["GITHUB_TOKEN"] = token
-            inner = Path(scratch) / "inner"
-            require(sorted(p.name for p in inner.iterdir()) == ["build-provenance.json", "modsync"], "Unexpected decrypted bundle members")
-            binary = regular(inner / "modsync", MAX_BINARY)
-            record_body = regular(inner / "build-provenance.json", MAX_JSON)
-            require(digest(record_body) == outer.get("inner_provenance_sha256"), "Inner build manifest digest differs")
-            record = json.loads(record_body)
+            outer_identity = {**ident, "schema": 1, "mode": mode,
+                              "repository_id": str(repo["id"]), "repository_owner_id": str(repo["owner"]["id"]),
+                              "run_id": str(run["id"]), "run_attempt": str(attempt), "event": run["event"],
+                              "workflow_ref": producer_execution["workflow_ref"],
+                              "workflow_sha": producer_execution["workflow_sha"], "job": "production",
+                              "recipe_sha256": digest(stable(expected))}
+            require(all(outer.get(k) == v for k, v in outer_identity.items()),
+                    "Outer build identity differs")
+            if names == ["build-provenance.json", "production.seal"]:
+                cipher = archive.read("production.seal")
+                ciphertext_sha256 = digest(cipher)
+                require(outer.get("encryption") == "modsync-seal-v1"
+                        and outer.get("ciphertext_sha256") == ciphertext_sha256
+                        and outer.get("ciphertext_bytes") == len(cipher),
+                        "Outer build identity or ciphertext differs")
+                require(os.environ.get("CACHE_ENCRYPTION_KEY"),
+                        "CACHE_ENCRYPTION_KEY is required to decrypt a sealed production build")
+                import seal
+                with tempfile.TemporaryDirectory(prefix="production-verified-") as scratch:
+                    sealed = Path(scratch) / "production.seal"
+                    sealed.write_bytes(cipher)
+                    # Existing HMAC envelope is verified before decryption. The OpenSSL
+                    # child receives the derived password, never the API bearer token.
+                    token = os.environ.pop("GITHUB_TOKEN", None)
+                    try:
+                        seal.unseal(sealed, Path(scratch) / "inner")
+                    finally:
+                        if token is not None:
+                            os.environ["GITHUB_TOKEN"] = token
+                    inner = Path(scratch) / "inner"
+                    require(sorted(p.name for p in inner.iterdir()) == ["build-provenance.json", "modsync"],
+                            "Unexpected decrypted bundle members")
+                    binary = regular(inner / "modsync", MAX_BINARY)
+                    record_body = regular(inner / "build-provenance.json", MAX_JSON)
+                    require(digest(record_body) == outer.get("inner_provenance_sha256"),
+                            "Inner build manifest digest differs")
+                    record = json.loads(record_body)
+            else:
+                ciphertext_sha256 = None
+                binary = archive.read("modsync")
+                record_body = archive.read("inner-provenance.json")
+                require(outer.get("encryption") == "none"
+                        and outer.get("binary_sha256") == digest(binary)
+                        and outer.get("binary_bytes") == len(binary)
+                        and outer.get("inner_provenance_sha256") == digest(record_body),
+                        "Outer unsealed build provenance or binary digest differs")
+                record = json.loads(record_body)
         wanted = {**ident, "schema": 1, "mode": mode, "repository_id": str(repo["id"]), "repository_owner_id": str(repo["owner"]["id"]),
                   "run_id": str(run["id"]), "run_attempt": str(attempt),
                   "workflow_ref": producer_execution["workflow_ref"],
@@ -422,7 +453,7 @@ def fetch_once(api, ident, expected, mode):
         require(record["binary"] == {"filename": "modsync", "bytes": len(binary), "sha256": digest(binary)}, "Binary digest/size differs")
         return binary, {"producer_run_id": run["id"], "producer_run_attempt": attempt,
                         "artifact_id": artifact["id"], "artifact_zip_sha256": artifact["digest"][7:],
-                        "ciphertext_sha256": digest(cipher), "build_provenance": record}
+                        "ciphertext_sha256": ciphertext_sha256, "build_provenance": record}
     return None
 
 

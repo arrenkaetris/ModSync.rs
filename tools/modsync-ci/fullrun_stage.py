@@ -51,8 +51,7 @@ def production_build_capability(engine, mode, output):
     if (os.name != "posix" or not Path("/proc/self/fd").is_dir()
             or os.environ.get("GITHUB_ACTIONS") != "true"
             or os.environ.get("GITHUB_REPOSITORY") != "arrenkaetris/ModSync.rs"
-            or not os.environ.get("GITHUB_TOKEN")
-            or not os.environ.get("CACHE_ENCRYPTION_KEY")):
+            or not os.environ.get("GITHUB_TOKEN")):
         return None
     import production_build
     # Actions executes PRs at a merge ref, while the owned producer builds the

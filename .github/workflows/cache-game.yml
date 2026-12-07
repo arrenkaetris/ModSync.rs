@@ -114,8 +114,9 @@ jobs:
           python - <<'PY_SEED'
           import os, re, sys
           suffix = os.environ['GAME'].upper()
-          if os.environ.get('GAME_SEED_URL_' + suffix) and not re.fullmatch(r'[0-9a-f]{64}', os.environ.get('GAME_SEED_SHA256_' + suffix, '')):
-              sys.exit('A pinned SHA-256 is required for an external game seed.')
+          sha = os.environ.get('GAME_SEED_SHA256_' + suffix, '').strip()
+          if os.environ.get('GAME_SEED_URL_' + suffix) and sha and not re.fullmatch(r'[0-9a-fA-F]{64}', sha):
+              sys.exit('GAME_SEED_SHA256_' + suffix + ' must be 64 hexadecimal characters when set.')
           PY_SEED
           python tools/modsync-ci/game_seed.py restore --game "$GAME" --game-dir "$RUNNER_TEMP/game"
 

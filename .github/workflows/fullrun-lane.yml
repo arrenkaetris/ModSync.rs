@@ -17,13 +17,13 @@ on:
     secrets:
       MODSYNC_SOURCE_TOKEN: {required: false}
       ARTSTORE_READ_TOKEN: {required: false}
-      CACHE_ENCRYPTION_KEY: {required: true}
+      CACHE_ENCRYPTION_KEY: {required: false}
       DIAGNOSTICS_ENCRYPTION_KEY: {required: false}
+      DIAGNOSTICS_ENCRYPTION_RECIPIENT: {required: false}
+      MOD_CACHE_BUCKET: {required: false}
       MOD_CACHE_S3_READ_ACCESS_KEY_ID: {required: false}
       MOD_CACHE_S3_READ_SECRET_ACCESS_KEY: {required: false}
       MOD_CACHE_S3_ENDPOINT: {required: false}
-env:
-  DIAGNOSTICS_ENCRYPTION_RECIPIENT: ${{ vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
 permissions: {contents: read, actions: read}
 jobs:
   install:
@@ -49,6 +49,7 @@ jobs:
         env:
           CACHE_ENCRYPTION_KEY: ${{ secrets.CACHE_ENCRYPTION_KEY }}
           DIAGNOSTICS_ENCRYPTION_KEY: ${{ secrets.DIAGNOSTICS_ENCRYPTION_KEY }}
+          DIAGNOSTICS_ENCRYPTION_RECIPIENT: ${{ vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT || secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
         run: python tools/modsync-ci/fullrun_contract.py check-credentials --stage install
       - name: Checkout admitted guides
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -74,6 +75,8 @@ jobs:
           echo "FULLRUN_STORAGE_ROOT=$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Prepare native production runtime
         shell: bash
+        env:
+          DIAGNOSTICS_ENCRYPTION_RECIPIENT: ${{ vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT || secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
         run: |
           rustup toolchain install 1.95.0 --profile minimal
           packages=(age 7zip 7zip-rar unrar megatools libarchive-tools pkg-config libssl-dev)
@@ -239,10 +242,10 @@ jobs:
           RCLONE_CONFIG_MODCACHE_PROVIDER: Cloudflare
           RCLONE_CONFIG_MODCACHE_REGION: auto
           RCLONE_CONFIG_MODCACHE_NO_CHECK_BUCKET: 'true'
-          RCLONE_CONFIG_MODCACHE_ACCESS_KEY_ID: ${{ vars.MOD_CACHE_BUCKET && secrets.MOD_CACHE_S3_READ_ACCESS_KEY_ID || '' }}
-          RCLONE_CONFIG_MODCACHE_SECRET_ACCESS_KEY: ${{ vars.MOD_CACHE_BUCKET && secrets.MOD_CACHE_S3_READ_SECRET_ACCESS_KEY || '' }}
+          RCLONE_CONFIG_MODCACHE_ACCESS_KEY_ID: ${{ (vars.MOD_CACHE_BUCKET || secrets.MOD_CACHE_BUCKET) && secrets.MOD_CACHE_S3_READ_ACCESS_KEY_ID || '' }}
+          RCLONE_CONFIG_MODCACHE_SECRET_ACCESS_KEY: ${{ (vars.MOD_CACHE_BUCKET || secrets.MOD_CACHE_BUCKET) && secrets.MOD_CACHE_S3_READ_SECRET_ACCESS_KEY || '' }}
           RCLONE_CONFIG_MODCACHE_ENDPOINT: ${{ secrets.MOD_CACHE_S3_ENDPOINT || vars.MOD_CACHE_S3_ENDPOINT }}
-          MOD_CACHE_BUCKET: ${{ vars.MOD_CACHE_BUCKET }}
+          MOD_CACHE_BUCKET: ${{ vars.MOD_CACHE_BUCKET || secrets.MOD_CACHE_BUCKET }}
         run: |
           if [[ -z "${MOD_CACHE_BUCKET:-}" ]]; then
             unset RCLONE_CONFIG_MODCACHE_ACCESS_KEY_ID RCLONE_CONFIG_MODCACHE_SECRET_ACCESS_KEY RCLONE_CONFIG_MODCACHE_ENDPOINT
@@ -256,18 +259,22 @@ jobs:
             --cache "$RUNNER_TEMP/mod-cache" --work-dir "$FULLRUN_STORAGE_ROOT/lane-work" --output "$RUNNER_TEMP/lane-evidence" \
             --prune-restored-object-cache --install-profile "$INSTALL_PROFILE" --download-mode "$DOWNLOAD_MODE" \
             "${backend_options[@]}"
-      - name: Compress complete comparison manifests
+      - name: Stage comparison manifests for the same-run comparison job
         if: steps.installation.outcome == 'success'
+        env:
+          CACHE_ENCRYPTION_KEY: ${{ secrets.CACHE_ENCRYPTION_KEY }}
         run: |
-          python tools/modsync-ci/patcher_comparison_artifacts.py pack \
+          umask 077
+          python tools/modsync-ci/patcher_comparison_artifacts.py stage \
             --source "$RUNNER_TEMP/lane-evidence/patcher-comparison" --output-dir "$RUNNER_TEMP/comparison-transport"
-      - name: Retain encrypted comparison manifests for the same-run comparison job
+      - name: Upload comparison manifests for the same-run comparison job
         if: steps.installation.outcome == 'success'
-        uses: ./.github/actions/retain-fullrun-evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          source: ${{ runner.temp }}/comparison-transport
           name: comparison-${{ inputs.game }}-${{ inputs.patcher_backend }}-${{ inputs.mode }}-${{ github.run_id }}-${{ github.run_attempt }}
-          encryption-key: ${{ secrets.CACHE_ENCRYPTION_KEY }}
+          path: ${{ runner.temp }}/comparison-transport
+          retention-days: 7
+          if-no-files-found: error
       - name: Retain encrypted lane evidence
         if: ${{ (success() || failure()) && steps.admission.outcome == 'success' }}
         uses: ./.github/actions/retain-fullrun-evidence
@@ -275,7 +282,7 @@ jobs:
           source: ${{ runner.temp }}/lane-evidence
           name: fullrun-${{ inputs.game }}-${{ inputs.patcher_backend }}-${{ inputs.mode }}-${{ github.run_id }}-${{ github.run_attempt }}
           encryption-key: ${{ secrets.DIAGNOSTICS_ENCRYPTION_KEY }}
-          encryption-recipient: ${{ vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
+          encryption-recipient: ${{ vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT || secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
       - name: Release disposable exhaustive storage
         if: ${{ always() && steps.storage.outcome == 'success' }}
         env:

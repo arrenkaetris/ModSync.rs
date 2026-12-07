@@ -251,20 +251,30 @@ def aggregate(operation, results, require_downloader=False, require_comparison=F
 
 def require_stage_credentials(stage):
     required = {"games": ("CACHE_ENCRYPTION_KEY",),
-                "archives": ("DIAGNOSTICS_ENCRYPTION_KEY",),
-                "install": ("CACHE_ENCRYPTION_KEY", "DIAGNOSTICS_ENCRYPTION_KEY"),
-                "seed": ("DIAGNOSTICS_ENCRYPTION_KEY",)}
+                "archives": (),
+                "install": ("CACHE_ENCRYPTION_KEY",),
+                "seed": ()}
     if stage not in required:
         raise ValueError("unknown credential-bearing stage")
-    # GitHub resolves repository-over-organization secrets before passing them.
-    # Diagnostics can be encrypted using only an offline custodian's public key.
+    # GitHub resolves repository-over-organization secrets/variables natively.
+    # Diagnostics encryption is optional; if configured via age recipient or
+    # legacy symmetric key, validate it before acquisition or installation.
     recipient = os.environ.get("DIAGNOSTICS_ENCRYPTION_RECIPIENT", "")
-    if stage != "games" and recipient:
-        validate_recipient(recipient)  # age also verifies its checksum before sealing.
-        required[stage] = tuple(key for key in required[stage] if key != "DIAGNOSTICS_ENCRYPTION_KEY")
+    diagnostics_key = os.environ.get("DIAGNOSTICS_ENCRYPTION_KEY", "")
+    diagnostics_mode = "disabled"
+    short = []
+    if stage != "games":
+        if recipient:
+            validate_recipient(recipient)  # age also verifies its checksum before sealing.
+            diagnostics_mode = "recipient"
+        elif diagnostics_key:
+            if len(diagnostics_key.encode()) < MIN_KEY_BYTES:
+                short.append("DIAGNOSTICS_ENCRYPTION_KEY")
+            else:
+                diagnostics_mode = "symmetric"
     missing = [key for key in required[stage] if not os.environ.get(key)]
-    short = [key for key in required[stage]
-             if key not in missing and len(os.environ[key].encode()) < MIN_KEY_BYTES]
+    short.extend(key for key in required[stage]
+                 if key not in missing and len(os.environ[key].encode()) < MIN_KEY_BYTES)
     if missing or short:
         problems = []
         if missing:
@@ -273,10 +283,10 @@ def require_stage_credentials(stage):
             problems.append(f"shorter than {MIN_KEY_BYTES} bytes: " + ", ".join(short))
         raise ValueError(f"{stage} credential setup is incomplete ({'; '.join(problems)}). "
                          "Set or expose the named Actions secrets in the owning repository "
-                         "(organization secrets are supported). Diagnostics may instead use the "
-                         "DIAGNOSTICS_ENCRYPTION_RECIPIENT public Actions variable; "
+                         "or organization (repository values take priority). Diagnostics may optionally "
+                         "use DIAGNOSTICS_ENCRYPTION_RECIPIENT or DIAGNOSTICS_ENCRYPTION_KEY; "
                          "see docs/ci-fullruns.md#minimum-setup.")
-    return {"stage": stage, "status": "credentials-present"}
+    return {"stage": stage, "status": "credentials-present", "diagnostics_retention": diagnostics_mode}
 
 
 def write_json(path, value):

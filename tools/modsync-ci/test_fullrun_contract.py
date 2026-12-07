@@ -75,29 +75,64 @@ class Plans(unittest.TestCase):
         for operation in ("check", "install", "seed", "p2p"):
             self.assertFalse(ci.plan(c, c["repository"], OWN, operation=operation, write_cache=True)["cache_writer"])
 
+def _dummy_age_recipient():
+    alphabet = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+    data = [0] * 52
+    prefix = [ord(c) >> 5 for c in "age"] + [0] + [ord(c) & 31 for c in "age"]
+    gen = (0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3)
+    chk = 1
+    for v in prefix + data + [0] * 6:
+        b = chk >> 25
+        chk = ((chk & 0x1ffffff) << 5) ^ v
+        for i in range(5):
+            if (b >> i) & 1:
+                chk ^= gen[i]
+    chk ^= 1
+    checksum = [(chk >> (5 * (5 - i))) & 31 for i in range(6)]
+    return "age1" + "".join(alphabet[i] for i in data + checksum)
+
+
 class StageCredentials(unittest.TestCase):
-    def test_missing_keys_fail_only_the_stage_that_needs_them(self):
-        for stage, keys in (("games", ("CACHE_ENCRYPTION_KEY",)),
-                            ("archives", ("DIAGNOSTICS_ENCRYPTION_KEY",)),
-                            ("install", ("CACHE_ENCRYPTION_KEY", "DIAGNOSTICS_ENCRYPTION_KEY")),
-                            ("seed", ("DIAGNOSTICS_ENCRYPTION_KEY",))):
-            present = {key: "test-private-value" * 2 for key in keys}
+    def test_optional_stages_succeed_without_secrets_and_install_needs_cache_key_only(self):
+        for stage in ("archives", "seed"):
+            with self.subTest(stage=stage), mock.patch.dict(os.environ, {}, clear=True):
+                res = ci.require_stage_credentials(stage)
+                self.assertEqual(res["status"], "credentials-present")
+                self.assertEqual(res["diagnostics_retention"], "disabled")
+        for stage in ("games", "install"):
+            with self.subTest(stage=stage), mock.patch.dict(os.environ, {}, clear=True):
+                with self.assertRaisesRegex(ValueError, "CACHE_ENCRYPTION_KEY"):
+                    ci.require_stage_credentials(stage)
+            present = {"CACHE_ENCRYPTION_KEY": "test-private-value" * 2}
             with self.subTest(stage=stage), mock.patch.dict(os.environ, present, clear=True):
-                self.assertEqual(ci.require_stage_credentials(stage)["status"], "credentials-present")
-                for key in keys:
-                    with mock.patch.dict(os.environ, {key: ""}), self.assertRaisesRegex(ValueError, key) as raised:
-                        ci.require_stage_credentials(stage)
-                    self.assertNotIn("test-private-value", str(raised.exception))
-    def test_cli_failure_names_missing_configuration_without_exposing_values(self):
+                res = ci.require_stage_credentials(stage)
+                self.assertEqual(res["status"], "credentials-present")
+                self.assertEqual(res["diagnostics_retention"], "disabled")
+    def test_optional_diagnostics_credentials_are_validated_when_present(self):
+        valid_recipient = _dummy_age_recipient()
+        with mock.patch.dict(os.environ, {"DIAGNOSTICS_ENCRYPTION_KEY": "short"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "DIAGNOSTICS_ENCRYPTION_KEY"):
+                ci.require_stage_credentials("archives")
+        with mock.patch.dict(os.environ, {"DIAGNOSTICS_ENCRYPTION_RECIPIENT": "age1invalid"}, clear=True):
+            with self.assertRaises(ValueError):
+                ci.require_stage_credentials("archives")
+        with mock.patch.dict(os.environ, {"DIAGNOSTICS_ENCRYPTION_RECIPIENT": valid_recipient,
+                                          "DIAGNOSTICS_ENCRYPTION_KEY": "short"}, clear=True):
+            res = ci.require_stage_credentials("archives")
+            self.assertEqual(res["diagnostics_retention"], "recipient")
+    def test_cli_failure_names_missing_or_short_cache_key_without_exposing_values(self):
         import contextlib
         import io
         errors = io.StringIO()
         with mock.patch.dict(os.environ, {"CACHE_ENCRYPTION_KEY": "test-private-value"}, clear=True), contextlib.redirect_stderr(errors):
             self.assertEqual(ci.main(["check-credentials", "--stage", "install"]), 1)
-        self.assertIn("missing: DIAGNOSTICS_ENCRYPTION_KEY", errors.getvalue())
         self.assertIn("shorter than 32 bytes: CACHE_ENCRYPTION_KEY", errors.getvalue())
         self.assertIn("docs/ci-fullruns.md#minimum-setup", errors.getvalue())
         self.assertNotIn("test-private-value", errors.getvalue())
+        errors = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), contextlib.redirect_stderr(errors):
+            self.assertEqual(ci.main(["check-credentials", "--stage", "games"]), 1)
+        self.assertIn("missing: CACHE_ENCRYPTION_KEY", errors.getvalue())
 
 class CompleteCoverage(unittest.TestCase):
     def test_complete_cli_and_gui_are_single_lane_evidence_only(self):

@@ -178,12 +178,14 @@ jobs:
       cache_writer: ${{ fromJSON(needs.plan.outputs.cache_writer) }}
       artifact_repository: ${{ vars.FULLRUN_ARTIFACT_REPOSITORY || github.repository }}
     secrets:
-      DIAGNOSTICS_ENCRYPTION_KEY: ${{ !vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT && secrets.DIAGNOSTICS_ENCRYPTION_KEY || '' }}
+      DIAGNOSTICS_ENCRYPTION_KEY: ${{ !vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT && !secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT && secrets.DIAGNOSTICS_ENCRYPTION_KEY || '' }}
+      DIAGNOSTICS_ENCRYPTION_RECIPIENT: ${{ secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
       ARTSTORE_READ_TOKEN: ${{ vars.FULLRUN_ARTIFACT_REPOSITORY && vars.FULLRUN_ARTIFACT_REPOSITORY != github.repository && secrets.ARTSTORE_READ_TOKEN || '' }}
       CACHE_ENCRYPTION_KEY: ${{ secrets.CACHE_ENCRYPTION_KEY }}
-      MOD_CACHE_S3_READ_ACCESS_KEY_ID: ${{ vars.MOD_CACHE_BUCKET && secrets.MOD_CACHE_S3_READ_ACCESS_KEY_ID || '' }}
-      MOD_CACHE_S3_READ_SECRET_ACCESS_KEY: ${{ vars.MOD_CACHE_BUCKET && secrets.MOD_CACHE_S3_READ_SECRET_ACCESS_KEY || '' }}
-      MOD_CACHE_S3_ENDPOINT: ${{ vars.MOD_CACHE_BUCKET && secrets.MOD_CACHE_S3_ENDPOINT || '' }}
+      MOD_CACHE_BUCKET: ${{ secrets.MOD_CACHE_BUCKET }}
+      MOD_CACHE_S3_READ_ACCESS_KEY_ID: ${{ (vars.MOD_CACHE_BUCKET || secrets.MOD_CACHE_BUCKET) && secrets.MOD_CACHE_S3_READ_ACCESS_KEY_ID || '' }}
+      MOD_CACHE_S3_READ_SECRET_ACCESS_KEY: ${{ (vars.MOD_CACHE_BUCKET || secrets.MOD_CACHE_BUCKET) && secrets.MOD_CACHE_S3_READ_SECRET_ACCESS_KEY || '' }}
+      MOD_CACHE_S3_ENDPOINT: ${{ (vars.MOD_CACHE_BUCKET || secrets.MOD_CACHE_BUCKET) && secrets.MOD_CACHE_S3_ENDPOINT || '' }}
   install:
     needs: [plan, production, games, archives]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.production.result == 'success' && (needs.plan.outputs.operation == 'full' || needs.plan.outputs.operation == 'install') }}
@@ -213,10 +215,12 @@ jobs:
       MODSYNC_SOURCE_TOKEN: ${{ secrets.MODSYNC_SOURCE_TOKEN }}
       ARTSTORE_READ_TOKEN: ${{ vars.FULLRUN_ARTIFACT_REPOSITORY && vars.FULLRUN_ARTIFACT_REPOSITORY != github.repository && secrets.ARTSTORE_READ_TOKEN || '' }}
       CACHE_ENCRYPTION_KEY: ${{ secrets.CACHE_ENCRYPTION_KEY }}
-      DIAGNOSTICS_ENCRYPTION_KEY: ${{ !vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT && secrets.DIAGNOSTICS_ENCRYPTION_KEY || '' }}
-      MOD_CACHE_S3_READ_ACCESS_KEY_ID: ${{ vars.MOD_CACHE_BUCKET && secrets.MOD_CACHE_S3_READ_ACCESS_KEY_ID || '' }}
-      MOD_CACHE_S3_READ_SECRET_ACCESS_KEY: ${{ vars.MOD_CACHE_BUCKET && secrets.MOD_CACHE_S3_READ_SECRET_ACCESS_KEY || '' }}
-      MOD_CACHE_S3_ENDPOINT: ${{ vars.MOD_CACHE_BUCKET && secrets.MOD_CACHE_S3_ENDPOINT || '' }}
+      DIAGNOSTICS_ENCRYPTION_KEY: ${{ !vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT && !secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT && secrets.DIAGNOSTICS_ENCRYPTION_KEY || '' }}
+      DIAGNOSTICS_ENCRYPTION_RECIPIENT: ${{ secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
+      MOD_CACHE_BUCKET: ${{ secrets.MOD_CACHE_BUCKET }}
+      MOD_CACHE_S3_READ_ACCESS_KEY_ID: ${{ (vars.MOD_CACHE_BUCKET || secrets.MOD_CACHE_BUCKET) && secrets.MOD_CACHE_S3_READ_ACCESS_KEY_ID || '' }}
+      MOD_CACHE_S3_READ_SECRET_ACCESS_KEY: ${{ (vars.MOD_CACHE_BUCKET || secrets.MOD_CACHE_BUCKET) && secrets.MOD_CACHE_S3_READ_SECRET_ACCESS_KEY || '' }}
+      MOD_CACHE_S3_ENDPOINT: ${{ (vars.MOD_CACHE_BUCKET || secrets.MOD_CACHE_BUCKET) && secrets.MOD_CACHE_S3_ENDPOINT || '' }}
   comparison:
     needs: [plan, install]
     # Every installation plan runs all three patcher backends per route, so every
@@ -232,7 +236,8 @@ jobs:
       modes: ${{ needs.plan.outputs.modes }}
     secrets:
       CACHE_ENCRYPTION_KEY: ${{ secrets.CACHE_ENCRYPTION_KEY }}
-      DIAGNOSTICS_ENCRYPTION_KEY: ${{ !vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT && secrets.DIAGNOSTICS_ENCRYPTION_KEY || '' }}
+      DIAGNOSTICS_ENCRYPTION_KEY: ${{ !vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT && !secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT && secrets.DIAGNOSTICS_ENCRYPTION_KEY || '' }}
+      DIAGNOSTICS_ENCRYPTION_RECIPIENT: ${{ secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
   seed:
     name: Optional archive-store import
     needs: plan
@@ -244,8 +249,10 @@ jobs:
       games: ${{ needs.plan.outputs.games }}
       dry_run: ${{ inputs.seed_dry_run }}
     secrets:
-      DIAGNOSTICS_ENCRYPTION_KEY: ${{ !vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT && secrets.DIAGNOSTICS_ENCRYPTION_KEY || '' }}
+      DIAGNOSTICS_ENCRYPTION_KEY: ${{ !vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT && !secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT && secrets.DIAGNOSTICS_ENCRYPTION_KEY || '' }}
+      DIAGNOSTICS_ENCRYPTION_RECIPIENT: ${{ secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
       SEED_STAGING_RCLONE_CONF_B64: ${{ secrets.SEED_STAGING_RCLONE_CONF_B64 }}
+      MOD_CACHE_BUCKET: ${{ secrets.MOD_CACHE_BUCKET }}
       MOD_CACHE_S3_ACCESS_KEY_ID: ${{ !inputs.seed_dry_run && secrets.MOD_CACHE_S3_ACCESS_KEY_ID || '' }}
       MOD_CACHE_S3_SECRET_ACCESS_KEY: ${{ !inputs.seed_dry_run && secrets.MOD_CACHE_S3_SECRET_ACCESS_KEY || '' }}
       MOD_CACHE_S3_ENDPOINT: ${{ !inputs.seed_dry_run && secrets.MOD_CACHE_S3_ENDPOINT || '' }}
@@ -255,6 +262,8 @@ jobs:
     uses: ./.github/workflows/retain-k1-public-inputs.yml
     secrets:
       CACHE_ENCRYPTION_KEY: ${{ secrets.CACHE_ENCRYPTION_KEY }}
+      DIAGNOSTICS_ENCRYPTION_KEY: ${{ !vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT && !secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT && secrets.DIAGNOSTICS_ENCRYPTION_KEY || '' }}
+      DIAGNOSTICS_ENCRYPTION_RECIPIENT: ${{ secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
   p2p:
     needs: plan
     if: ${{ needs.plan.outputs.operation == 'full' || needs.plan.outputs.operation == 'p2p' }}

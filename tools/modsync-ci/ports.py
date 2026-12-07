@@ -4036,9 +4036,13 @@ def consume_verified_build(fd, source, mode, private, report):
             and receipt["repository"] == production_build.REPOSITORY
             and isinstance(receipt["head_sha"], str)
             and re.fullmatch(r"[0-9a-f]{40}", receipt["head_sha"]), "identity_differs")
-    for key in ("binary_sha256", "artifact_zip_sha256", "ciphertext_sha256"):
+    for key in ("binary_sha256", "artifact_zip_sha256"):
         require(isinstance(receipt[key], str) and re.fullmatch(r"[0-9a-f]{64}", receipt[key]),
                 "digest_invalid")
+    require(receipt["ciphertext_sha256"] is None
+            or (isinstance(receipt["ciphertext_sha256"], str)
+                and re.fullmatch(r"[0-9a-f]{64}", receipt["ciphertext_sha256"])),
+            "digest_invalid")
     for key in ("producer_run_id", "producer_run_attempt", "artifact_id", "binary_bytes"):
         require(type(receipt[key]) is int and receipt[key] > 0, "size_or_identifier_invalid")
     require(receipt["binary_bytes"] <= production_build.MAX_BINARY, "binary_oversized")

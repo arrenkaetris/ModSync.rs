@@ -5,7 +5,7 @@ on:
       feature_sha: {type: string, required: true}
       modes: {type: string, default: '["cli","gui"]'}
     secrets:
-      CACHE_ENCRYPTION_KEY: {required: true}
+      CACHE_ENCRYPTION_KEY: {required: false}
   workflow_dispatch:
     inputs:
       feature_sha:
@@ -67,20 +67,18 @@ jobs:
             GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" GITHUB_OUTPUT="$GITHUB_OUTPUT" \
             GITHUB_EVENT_PATH="$GITHUB_EVENT_PATH" \
             python tools/modsync-ci/production_build.py produce --mode "$MODE" --output "$RUNNER_TEMP/production-publish"
-      - name: Seal only application binary and provenance after credential-free build
+      - name: Stage or seal application binary and provenance after credential-free build
         env:
           CACHE_ENCRYPTION_KEY: ${{ secrets.CACHE_ENCRYPTION_KEY }}
           MODE: ${{ matrix.mode }}
         run: |
           umask 077
           python tools/modsync-ci/production_build.py seal --mode "$MODE" --input "$RUNNER_TEMP/production-publish" --output "$RUNNER_TEMP/production-encrypted"
-      - name: Publish encrypted application bundle and nonsecret outer metadata only
+      - name: Publish application bundle and nonsecret outer metadata
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ${{ steps.build.outputs.artifact_name }}
-          path: |
-            ${{ runner.temp }}/production-encrypted/production.seal
-            ${{ runner.temp }}/production-encrypted/build-provenance.json
+          path: ${{ runner.temp }}/production-encrypted
           if-no-files-found: error
           compression-level: 0
           retention-days: 7

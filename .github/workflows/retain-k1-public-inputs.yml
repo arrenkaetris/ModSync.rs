@@ -4,7 +4,9 @@ on:
   workflow_dispatch:
   workflow_call:
     secrets:
-      CACHE_ENCRYPTION_KEY: {required: true}
+      CACHE_ENCRYPTION_KEY: {required: false}
+      DIAGNOSTICS_ENCRYPTION_KEY: {required: false}
+      DIAGNOSTICS_ENCRYPTION_RECIPIENT: {required: false}
 permissions: {contents: read, actions: read}
 env:
   ARTSTORE_NAME_SUFFIX: k1-aux
@@ -61,7 +63,9 @@ jobs:
           python - <<'PY'
           import contextlib, json, os, sys
           from pathlib import Path
-          sys.path.insert(0,'tools/modsync-ci'); import artstore_core as core, cache, k1_widescreen_inputs as inputs
+          sys.path.insert(0,'tools/modsync-ci'); import artstore_core as core, cache, k1_widescreen_inputs as inputs, seal
+          if len(os.environ.get('CACHE_ENCRYPTION_KEY', '').encode()) < seal.MIN_KEY_BYTES:
+              raise SystemExit('CACHE_ENCRYPTION_KEY (>=32 bytes) is required to encrypt/decrypt artstore packs.')
           base=Path(os.environ['RUNNER_TEMP'])/'k1-aux'
           cache_root=Path(os.environ['RUNNER_TEMP'])/'mod-cache'
           with (base/'evidence/acquisition.log').open('w') as log, contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
@@ -163,12 +167,13 @@ jobs:
           retention-days: 90
           if-no-files-found: error
       - name: Retain separate encrypted producer diagnostics
-        if: ${{ always() && vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT != '' }}
+        if: always()
         uses: ./.github/actions/retain-fullrun-evidence
         with:
           source: ${{ runner.temp }}/k1-aux/evidence
           name: k1-public-retention-producer-${{ github.run_id }}-${{ github.run_attempt }}
-          encryption-recipient: ${{ vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
+          encryption-key: ${{ secrets.DIAGNOSTICS_ENCRYPTION_KEY }}
+          encryption-recipient: ${{ vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT || secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
   verify:
     needs: publish
     runs-on: ubuntu-24.04
@@ -196,7 +201,9 @@ jobs:
           python - <<'PY'
           import json, os, re, stat, subprocess, sys, time, zipfile
           from pathlib import Path
-          sys.path.insert(0,'tools/modsync-ci'); import artstore, artstore_client, artstore_core as core, cache, k1_widescreen_inputs as inputs
+          sys.path.insert(0,'tools/modsync-ci'); import artstore, artstore_client, artstore_core as core, cache, k1_widescreen_inputs as inputs, seal
+          if len(os.environ.get('CACHE_ENCRYPTION_KEY', '').encode()) < seal.MIN_KEY_BYTES:
+              raise SystemExit('CACHE_ENCRYPTION_KEY (>=32 bytes) is required to encrypt/decrypt artstore packs.')
           base=Path(os.environ['RUNNER_TEMP'])/'k1-aux-verify'; base.mkdir(mode=0o700)
           evidence=base/'evidence'; evidence.mkdir(mode=0o700)
           assert os.environ['GITHUB_REPOSITORY']=='arrenkaetris/ModSync.rs' and os.environ['GITHUB_REF'].startswith('refs/heads/')
@@ -273,9 +280,10 @@ jobs:
               summary.write('Independently restored and verified all six pinned K1 public inputs. '+receipt['publication']+'\n')
           PY
       - name: Retain separate encrypted verification diagnostics
-        if: ${{ always() && vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT != '' }}
+        if: always()
         uses: ./.github/actions/retain-fullrun-evidence
         with:
           source: ${{ runner.temp }}/k1-aux-verify/evidence
           name: k1-public-retention-verifier-${{ github.run_id }}-${{ github.run_attempt }}
-          encryption-recipient: ${{ vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
+          encryption-key: ${{ secrets.DIAGNOSTICS_ENCRYPTION_KEY }}
+          encryption-recipient: ${{ vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT || secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}

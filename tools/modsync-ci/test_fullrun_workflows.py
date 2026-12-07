@@ -177,6 +177,13 @@ class WorkflowGraph(unittest.TestCase):
         self.assertEqual(len(restored), 1)
         self.assertIn("actions/cache/restore@", restored[0]["uses"])
 
+    def test_no_workflow_call_secret_is_marked_required(self):
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            document = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+            secrets = document.get("on", {}).get("workflow_call", {}).get("secrets", {})
+            for name, cfg in secrets.items():
+                self.assertEqual(cfg.get("required"), "false", (path.name, name, cfg))
+
     def test_retention_is_reusable_before_default_branch_registration_and_manual_only(self):
         main = yaml.load((ROOT / ".github/workflows/fullrun.yml").read_text(), Loader=yaml.BaseLoader)
         retention = main["jobs"]["retain_inputs"]
@@ -184,7 +191,7 @@ class WorkflowGraph(unittest.TestCase):
         self.assertEqual(retention["uses"], "./.github/workflows/retain-k1-public-inputs.yml")
         document = yaml.load((ROOT / retention["uses"][2:]).read_text(), Loader=yaml.BaseLoader)
         self.assertIn("workflow_call", document["on"])
-        self.assertEqual(document["on"]["workflow_call"]["secrets"]["CACHE_ENCRYPTION_KEY"]["required"], "true")
+        self.assertEqual(document["on"]["workflow_call"]["secrets"]["CACHE_ENCRYPTION_KEY"]["required"], "false")
         self.assertIn("'retention'", main["concurrency"]["group"])
         config = json.loads((ROOT / ".github/fullrun.json").read_text())
         with self.assertRaises(ValueError):
@@ -195,23 +202,31 @@ class WorkflowGraph(unittest.TestCase):
             fullrun_contract.aggregate("retain-inputs", {name: {"result": "success"} for name in ("plan", "toolkit")})
 
     def test_each_private_stage_checks_its_own_credentials_before_any_acquisition(self):
-        for filename, job, stage, keys in (
-                ("cache-game.yml", "game", "games", {"CACHE_ENCRYPTION_KEY"}),
-                ("cache-archives.yml", "archives", "archives", {"DIAGNOSTICS_ENCRYPTION_KEY"}),
-                ("fullrun-lane.yml", "install", "install", {"CACHE_ENCRYPTION_KEY", "DIAGNOSTICS_ENCRYPTION_KEY"}),
-                ("cache-seed.yml", "seed", "seed", {"DIAGNOSTICS_ENCRYPTION_KEY"})):
+        for filename, job, stage, expected_env in (
+                ("cache-game.yml", "game", "games", {"CACHE_ENCRYPTION_KEY": "${{ secrets.CACHE_ENCRYPTION_KEY }}"}),
+                ("cache-archives.yml", "archives", "archives", {
+                    "DIAGNOSTICS_ENCRYPTION_KEY": "${{ secrets.DIAGNOSTICS_ENCRYPTION_KEY }}",
+                    "DIAGNOSTICS_ENCRYPTION_RECIPIENT": "${{ vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT || secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}",
+                }),
+                ("fullrun-lane.yml", "install", "install", {
+                    "CACHE_ENCRYPTION_KEY": "${{ secrets.CACHE_ENCRYPTION_KEY }}",
+                    "DIAGNOSTICS_ENCRYPTION_KEY": "${{ secrets.DIAGNOSTICS_ENCRYPTION_KEY }}",
+                    "DIAGNOSTICS_ENCRYPTION_RECIPIENT": "${{ vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT || secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}",
+                }),
+                ("cache-seed.yml", "seed", "seed", {
+                    "DIAGNOSTICS_ENCRYPTION_KEY": "${{ secrets.DIAGNOSTICS_ENCRYPTION_KEY }}",
+                    "DIAGNOSTICS_ENCRYPTION_RECIPIENT": "${{ vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT || secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}",
+                })):
             with self.subTest(stage=stage):
                 document = yaml.load((ROOT / ".github/workflows" / filename).read_text(), Loader=yaml.BaseLoader)
                 checkout, gate = document["jobs"][job]["steps"][:2]
                 self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
                 self.assertEqual(gate["run"], "python tools/modsync-ci/fullrun_contract.py check-credentials --stage " + stage)
-                self.assertEqual(set(gate["env"]), keys)
-                for key in keys:
-                    self.assertEqual(gate["env"][key], "${{ secrets." + key + " }}")
+                self.assertEqual(gate["env"], expected_env)
     def test_synthetic_cli_and_gui_workflows_are_removed(self):
         for path in (ROOT / ".github/workflows").glob("synthetic-*.yml"):
             self.assertFalse(path.name.startswith(("synthetic-full-cli-", "synthetic-gui-")), path.name)
-    def test_seed_digest_can_be_a_variable_but_urls_and_keys_stay_private(self):
+    def test_seed_digest_can_be_a_variable_and_is_optional_while_urls_and_keys_stay_private(self):
         doc = yaml.load((ROOT / ".github/workflows/cache-game.yml").read_text(), Loader=yaml.BaseLoader)
         seed = next(step for step in doc["jobs"]["game"]["steps"] if step.get("id") == "seed")
         for game in ("k1", "k2"):
@@ -221,7 +236,7 @@ class WorkflowGraph(unittest.TestCase):
                 self.assertIn(f"matrix.game == '{game}'", expression)
                 self.assertIn(f"secrets.{variable}", expression)
                 self.assertEqual(f"vars.{variable}" in expression, item == "SHA256")
-        self.assertIn("A pinned SHA-256 is required", seed["run"])
+        self.assertIn("must be 64 hexadecimal characters when set", seed["run"])
     def test_archive_provider_credentials_are_only_scoped_to_refresh(self):
         doc = yaml.load((ROOT / ".github/workflows/cache-archives.yml").read_text(), Loader=yaml.BaseLoader)
         archive_job = doc["jobs"]["archives"]
@@ -237,12 +252,14 @@ class WorkflowGraph(unittest.TestCase):
                      if "RCLONE_CONFIG_MODCACHE_ENDPOINT" in step.get("env", {}))
             self.assertEqual(step["env"]["RCLONE_CONFIG_MODCACHE_ENDPOINT"],
                              "${{ secrets.MOD_CACHE_S3_ENDPOINT || vars.MOD_CACHE_S3_ENDPOINT }}")
-    def test_evidence_upload_requires_a_successful_new_seal(self):
+    def test_evidence_upload_requires_a_successful_new_seal_or_skips_when_unconfigured(self):
         action = yaml.load((ROOT / ".github/actions/retain-fullrun-evidence/action.yml").read_text(), Loader=yaml.BaseLoader)
         seal, upload = action["runs"]["steps"]
         self.assertEqual(seal["id"], "seal")
         self.assertIn("mktemp -d", seal["run"])
+        self.assertIn("retained=false", seal["run"])
         self.assertIn("steps.seal.outcome == 'success'", upload["if"])
+        self.assertIn("steps.seal.outputs.retained == 'true'", upload["if"])
         self.assertEqual(upload["with"]["path"], "${{ steps.seal.outputs.path }}")
     def test_no_test_target_compilation_was_added_to_fullrun_workflows(self):
         for path in (ROOT / ".github/workflows").glob("fullrun*.yml"):

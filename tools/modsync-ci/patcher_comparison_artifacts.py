@@ -19,6 +19,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import zipfile
 
@@ -42,8 +43,10 @@ require = comparison.require
 def expected_identity(environment):
     require(environment.get("GITHUB_REPOSITORY") == REPOSITORY, "Comparison requires its owning repository")
     require(environment.get("GITHUB_TOKEN"), "Built-in Actions token is required")
-    require(len(environment.get("CACHE_ENCRYPTION_KEY", "").encode()) >= seal.MIN_KEY_BYTES,
-            "Existing game-cache encryption key is required")
+    key = environment.get("CACHE_ENCRYPTION_KEY", "")
+    if key:
+        require(len(key.encode()) >= seal.MIN_KEY_BYTES,
+                "Configured game-cache encryption key is too short")
     value = evidence_receipt.identity()
     source = evidence_receipt.source_identity(environment)
     require(all(re.fullmatch(r"[0-9a-f]{40}", environment.get(field, "")) is not None
@@ -133,22 +136,30 @@ def selected_artifacts(api, repository, expected, source, game, modes=comparison
 def unpack_envelope(archive_path, destination):
     with zipfile.ZipFile(archive_path) as archive:
         members = archive.infolist()
-        require(len(members) == 2 and {member.filename for member in members}
-                == {"evidence.seal", "fullrun-provenance.json"}, "Unexpected comparison artifact ZIP members")
+        names = {member.filename for member in members}
+        if len(members) == 2 and names == {"evidence.seal", "fullrun-provenance.json"}:
+            kind = "sealed"
+        elif len(members) == 2 and names == {PACK_NAME, "fullrun-provenance.json"}:
+            kind = "unsealed"
+        else:
+            raise ValueError("Unexpected comparison artifact ZIP members")
         for member in members:
             mode = stat.S_IFMT(member.external_attr >> 16)
-            limit = MAX_ZIP if member.filename == "evidence.seal" else 1024 * 1024
+            limit = MAX_ZIP if member.filename in ("evidence.seal", PACK_NAME) else 1024 * 1024
             require(not member.is_dir() and mode in (0, stat.S_IFREG) and not member.flag_bits & 1
                     and 0 < member.file_size <= limit, "Unsafe comparison artifact ZIP member")
             with archive.open(member) as incoming, (destination / member.filename).open("xb") as outgoing:
                 shutil.copyfileobj(incoming, outgoing, 1024 * 1024)
+    return kind
 
 
-def validate_outer_provenance(outer, expected, ciphertext_sha256):
-    require(set(outer) == set(expected) | {"ciphertext_sha256", "encryption"}
-            and outer.get("encryption") == "legacy-v1"
-            and outer.get("ciphertext_sha256") == ciphertext_sha256,
-            "Comparison encryption/ciphertext provenance differs")
+def validate_outer_provenance(outer, expected, payload_sha256, *, encrypted=True):
+    digest_key = "ciphertext_sha256" if encrypted else "payload_sha256"
+    expected_encryption = "legacy-v1" if encrypted else "none"
+    require(set(outer) == set(expected) | {digest_key, "encryption"}
+            and outer.get("encryption") == expected_encryption
+            and outer.get(digest_key) == payload_sha256,
+            "Comparison encryption/payload provenance differs")
     require({key: outer[key] for key in expected} == expected,
             "Outer comparison execution identity differs")
 
@@ -353,8 +364,10 @@ def private_target(value):
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "pack":
         return pack_main()
+    if len(sys.argv) > 1 and sys.argv[1] == "stage":
+        return stage_main()
     parser = argparse.ArgumentParser(description=__doc__, epilog=
-        "Use %(prog)s pack --source EXPORT --output-dir TRANSPORT to prepare producer exports.")
+        "Use %(prog)s stage --source EXPORT --output-dir TRANSPORT to prepare producer exports.")
     parser.add_argument("--game", required=True, choices=("k1", "k2"))
     parser.add_argument("--work-dir", required=True)
     parser.add_argument("--output-dir", required=True)
@@ -382,27 +395,36 @@ def main():
             archive = cell / "artifact.zip"
             client.download_zip(artifact["id"], archive, expect_digest=artifact["digest"])
             require(archive.stat().st_size == artifact["size_in_bytes"], "Comparison artifact ZIP size differs")
-            unpack_envelope(archive, cell)
+            mode_kind = unpack_envelope(archive, cell)
             archive.unlink()
             outer = comparison.load(cell / "fullrun-provenance.json")
-            ciphertext_sha256 = comparison.file_hash(cell / "evidence.seal")
-            validate_outer_provenance(outer, expected, ciphertext_sha256)
-            decrypted = cell / "transport"
-            disk_space(cell, (cell / "evidence.seal").stat().st_size * 2)
-            decrypt_envelope(cell / "evidence.seal", decrypted, cell)
-            inner = comparison.load(decrypted / "fullrun-provenance.json")
-            validate_outer_provenance(outer, expected, ciphertext_sha256)
-            require(inner == expected, "Inner comparison execution identity differs")
-            require({path.name for path in decrypted.iterdir()} == {PACK_NAME, "fullrun-provenance.json"},
-                    "Unexpected encrypted comparison transport members")
-            (cell / "evidence.seal").unlink()
             exported = cell / "export"
-            unpack_export(decrypted / PACK_NAME, exported)
+            if mode_kind == "sealed":
+                require(len(os.environ.get("CACHE_ENCRYPTION_KEY", "").encode()) >= seal.MIN_KEY_BYTES,
+                        "Sealed comparison artifact requires CACHE_ENCRYPTION_KEY")
+                ciphertext_sha256 = comparison.file_hash(cell / "evidence.seal")
+                validate_outer_provenance(outer, expected, ciphertext_sha256, encrypted=True)
+                decrypted = cell / "transport"
+                disk_space(cell, (cell / "evidence.seal").stat().st_size * 2)
+                decrypt_envelope(cell / "evidence.seal", decrypted, cell)
+                inner = comparison.load(decrypted / "fullrun-provenance.json")
+                require(inner == expected, "Inner comparison execution identity differs")
+                require({path.name for path in decrypted.iterdir()} == {PACK_NAME, "fullrun-provenance.json"},
+                        "Unexpected encrypted comparison transport members")
+                (cell / "evidence.seal").unlink()
+                unpack_export(decrypted / PACK_NAME, exported)
+                (decrypted / PACK_NAME).unlink()
+                payload_sha256 = None
+            else:
+                ciphertext_sha256 = None
+                payload_sha256 = comparison.file_hash(cell / PACK_NAME)
+                validate_outer_provenance(outer, expected, payload_sha256, encrypted=False)
+                unpack_export(cell / PACK_NAME, exported)
+                (cell / PACK_NAME).unlink()
             receipts.append(str(validate_export(exported, args.game, backend, mode, source)))
-            (decrypted / PACK_NAME).unlink()
             retained.append({"backend": backend, "mode": mode, "artifact_id": artifact["id"],
                              "zip_digest": artifact["digest"], "zip_bytes": artifact["size_in_bytes"],
-                             "ciphertext_sha256": ciphertext_sha256})
+                             "ciphertext_sha256": ciphertext_sha256, "payload_sha256": payload_sha256})
         comparison.write(work / "artifact-receipts.json", {"identity": expected, "artifacts": retained})
         with (work / "comparison-events.jsonl").open("x", encoding="utf-8") as events:
             with contextlib.redirect_stdout(events):
@@ -425,6 +447,61 @@ def main():
             zipfile.BadZipFile, tarfile.TarError, EOFError, subprocess.SubprocessError) as error:
         # SDK exceptions can contain signed storage locations. Keep public failure output fixed.
         print(json.dumps({"event": "patcher_comparison_artifacts_failed", "error_type": type(error).__name__}),
+              file=sys.stderr)
+        return 1
+
+
+def stage_transport(source, output, environment=None):
+    environment = os.environ if environment is None else environment
+    require(source.is_dir() and not source.is_symlink(), "Unsafe comparison export directory")
+    key = environment.get("CACHE_ENCRYPTION_KEY", "")
+    if key:
+        require(len(key.encode()) >= seal.MIN_KEY_BYTES,
+                "Configured game-cache encryption key is too short")
+    ident = evidence_receipt.identity()
+    output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if key:
+        output.mkdir(mode=0o700, parents=True)
+        with tempfile.TemporaryDirectory(prefix="comparison-pack-", dir=output.parent) as scratch:
+            inner = Path(scratch) / "inner"
+            counts = pack_export(source, inner)
+            (inner / "fullrun-provenance.json").write_text(
+                json.dumps(ident, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+            previous = os.environ.get("CACHE_ENCRYPTION_KEY")
+            try:
+                os.environ["CACHE_ENCRYPTION_KEY"] = key
+                seal.seal(inner, output / "evidence.seal")
+            finally:
+                if previous is None:
+                    os.environ.pop("CACHE_ENCRYPTION_KEY", None)
+                else:
+                    os.environ["CACHE_ENCRYPTION_KEY"] = previous
+        outer = {**ident, "encryption": "legacy-v1",
+                 "ciphertext_sha256": comparison.file_hash(output / "evidence.seal")}
+    else:
+        counts = pack_export(source, output)
+        outer = {**ident, "encryption": "none",
+                 "payload_sha256": comparison.file_hash(output / PACK_NAME)}
+    (output / "fullrun-provenance.json").write_text(
+        json.dumps(outer, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    return {**counts, "encryption": outer["encryption"]}
+
+
+def stage_main():
+    parser = argparse.ArgumentParser(description="Stage sealed or unsealed comparison transport documents")
+    parser.add_argument("--source", required=True, type=Path)
+    parser.add_argument("--output-dir", required=True)
+    args = parser.parse_args(sys.argv[2:])
+    os.umask(0o077)
+    try:
+        output = private_target(args.output_dir)
+        source = args.source.resolve(strict=True)
+        require(not output.is_relative_to(source), "Transport must be outside its source export")
+        counts = stage_transport(source, output, os.environ)
+        print(json.dumps({"event": "patcher_comparison_staged", **counts}), flush=True)
+        return 0
+    except (ValueError, OSError, KeyError, TypeError, tarfile.TarError, subprocess.SubprocessError) as error:
+        print(json.dumps({"event": "patcher_comparison_stage_failed", "error_type": type(error).__name__}),
               file=sys.stderr)
         return 1
 

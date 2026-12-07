@@ -20,13 +20,13 @@ on:
         value: ${{ jobs.archives.outputs.archive_cache_key }}
     secrets:
       DIAGNOSTICS_ENCRYPTION_KEY: {required: false}
+      DIAGNOSTICS_ENCRYPTION_RECIPIENT: {required: false}
       ARTSTORE_READ_TOKEN: {required: false}
       CACHE_ENCRYPTION_KEY: {required: false}
+      MOD_CACHE_BUCKET: {required: false}
       MOD_CACHE_S3_READ_ACCESS_KEY_ID: {required: false}
       MOD_CACHE_S3_READ_SECRET_ACCESS_KEY: {required: false}
       MOD_CACHE_S3_ENDPOINT: {required: false}
-env:
-  DIAGNOSTICS_ENCRYPTION_RECIPIENT: ${{ vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
 permissions: {contents: read, actions: read}
 jobs:
   archives:
@@ -46,6 +46,7 @@ jobs:
         id: admission
         env:
           DIAGNOSTICS_ENCRYPTION_KEY: ${{ secrets.DIAGNOSTICS_ENCRYPTION_KEY }}
+          DIAGNOSTICS_ENCRYPTION_RECIPIENT: ${{ vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT || secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
         run: python tools/modsync-ci/fullrun_contract.py check-credentials --stage archives
       - name: Checkout admitted guides
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -59,6 +60,8 @@ jobs:
       - name: Reclaim unused hosted SDK space for selected archives
         run: sudo rm -rf -- /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - name: Install archive tools
+        env:
+          DIAGNOSTICS_ENCRYPTION_RECIPIENT: ${{ vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT || secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
         run: |
           for attempt in 1 2 3; do
             if sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends age 7zip 7zip-rar unrar megatools libarchive-tools; then
@@ -121,10 +124,10 @@ jobs:
           RCLONE_CONFIG_MODCACHE_PROVIDER: Cloudflare
           RCLONE_CONFIG_MODCACHE_REGION: auto
           RCLONE_CONFIG_MODCACHE_NO_CHECK_BUCKET: 'true'
-          RCLONE_CONFIG_MODCACHE_ACCESS_KEY_ID: ${{ vars.MOD_CACHE_BUCKET && secrets.MOD_CACHE_S3_READ_ACCESS_KEY_ID || '' }}
-          RCLONE_CONFIG_MODCACHE_SECRET_ACCESS_KEY: ${{ vars.MOD_CACHE_BUCKET && secrets.MOD_CACHE_S3_READ_SECRET_ACCESS_KEY || '' }}
+          RCLONE_CONFIG_MODCACHE_ACCESS_KEY_ID: ${{ (vars.MOD_CACHE_BUCKET || secrets.MOD_CACHE_BUCKET) && secrets.MOD_CACHE_S3_READ_ACCESS_KEY_ID || '' }}
+          RCLONE_CONFIG_MODCACHE_SECRET_ACCESS_KEY: ${{ (vars.MOD_CACHE_BUCKET || secrets.MOD_CACHE_BUCKET) && secrets.MOD_CACHE_S3_READ_SECRET_ACCESS_KEY || '' }}
           RCLONE_CONFIG_MODCACHE_ENDPOINT: ${{ secrets.MOD_CACHE_S3_ENDPOINT || vars.MOD_CACHE_S3_ENDPOINT }}
-          MOD_CACHE_BUCKET: ${{ vars.MOD_CACHE_BUCKET }}
+          MOD_CACHE_BUCKET: ${{ vars.MOD_CACHE_BUCKET || secrets.MOD_CACHE_BUCKET }}
         run: |
           if [[ -z "${MOD_CACHE_BUCKET:-}" ]]; then
             unset RCLONE_CONFIG_MODCACHE_ACCESS_KEY_ID RCLONE_CONFIG_MODCACHE_SECRET_ACCESS_KEY RCLONE_CONFIG_MODCACHE_ENDPOINT
@@ -217,4 +220,4 @@ jobs:
           source: ${{ runner.temp }}/archive-evidence
           name: cache-archives-${{ github.run_id }}-${{ github.run_attempt }}
           encryption-key: ${{ secrets.DIAGNOSTICS_ENCRYPTION_KEY }}
-          encryption-recipient: ${{ vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
+          encryption-recipient: ${{ vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT || secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
