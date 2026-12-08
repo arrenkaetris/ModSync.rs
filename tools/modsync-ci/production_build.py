@@ -149,7 +149,7 @@ def artifact_name(mode, head, run, attempt):
 
 def produce(args):
     ident = identity()
-    require(not os.environ.get("GITHUB_TOKEN") and not os.environ.get("CACHE_ENCRYPTION_KEY"),
+    require(not os.environ.get("GITHUB_TOKEN") and not os.environ.get("ARTIFACT_SEAL_KEY"),
             "Producer must not receive acquisition credentials")
     caller = fullrun_execution(ident)
     if caller is None:
@@ -229,7 +229,7 @@ def seal_bundle(args):
     outer = {key: record[key] for key in ("schema", "repository", "ref", "head_sha", "repository_id", "repository_owner_id",
              "run_id", "run_attempt", "workflow_ref", "workflow_sha", "job", "event", "recipe_sha256")}
     outer.update(mode=args.mode, inner_provenance_sha256=digest(manifest))
-    if os.environ.get("CACHE_ENCRYPTION_KEY"):
+    if os.environ.get("ARTIFACT_SEAL_KEY"):
         seal.seal(source, output / "production.seal")
         cipher = regular(output / "production.seal", MAX_ZIP)
         outer.update(ciphertext_sha256=digest(cipher), ciphertext_bytes=len(cipher), encryption="modsync-seal-v1")
@@ -408,8 +408,8 @@ def fetch_once(api, ident, expected, mode):
                         and outer.get("ciphertext_sha256") == ciphertext_sha256
                         and outer.get("ciphertext_bytes") == len(cipher),
                         "Outer build identity or ciphertext differs")
-                require(os.environ.get("CACHE_ENCRYPTION_KEY"),
-                        "CACHE_ENCRYPTION_KEY is required to decrypt a sealed production build")
+                require(os.environ.get("ARTIFACT_SEAL_KEY"),
+                        "ARTIFACT_SEAL_KEY is required to decrypt a sealed production build")
                 import seal
                 with tempfile.TemporaryDirectory(prefix="production-verified-") as scratch:
                     sealed = Path(scratch) / "production.seal"

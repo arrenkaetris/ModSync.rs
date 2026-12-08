@@ -23,7 +23,7 @@ runs:
       env:
         ARTIFACT_NAME: ${{ inputs.name }}
         SOURCE_DIR: ${{ inputs.source }}
-        CACHE_ENCRYPTION_KEY: ${{ !inputs.encryption-recipient && inputs.encryption-key || '' }}
+        ARTIFACT_SEAL_KEY: ${{ !inputs.encryption-recipient && inputs.encryption-key || '' }}
         DIAGNOSTICS_ENCRYPTION_RECIPIENT: ${{ inputs.encryption-recipient }}
       run: |
         python -c 'import os,pathlib; p=pathlib.Path(os.environ["SOURCE_DIR"]).resolve(); assert p.is_relative_to(pathlib.Path(os.environ["RUNNER_TEMP"]).resolve())'
@@ -36,7 +36,7 @@ runs:
             sudo apt-get install -y --no-install-recommends age
           fi
           options+=(--recipient "$DIAGNOSTICS_ENCRYPTION_RECIPIENT")
-        elif [[ -z "$CACHE_ENCRYPTION_KEY" ]]; then
+        elif [[ -z "$ARTIFACT_SEAL_KEY" ]]; then
           echo "::notice::Skipping encrypted evidence retention for ${ARTIFACT_NAME}: neither DIAGNOSTICS_ENCRYPTION_RECIPIENT nor DIAGNOSTICS_ENCRYPTION_KEY is configured."
           echo "retained=false" >> "$GITHUB_OUTPUT"
           exit 0

@@ -43,7 +43,7 @@ require = comparison.require
 def expected_identity(environment):
     require(environment.get("GITHUB_REPOSITORY") == REPOSITORY, "Comparison requires its owning repository")
     require(environment.get("GITHUB_TOKEN"), "Built-in Actions token is required")
-    key = environment.get("CACHE_ENCRYPTION_KEY", "")
+    key = environment.get("ARTIFACT_SEAL_KEY", "")
     if key:
         require(len(key.encode()) >= seal.MIN_KEY_BYTES,
                 "Configured game-cache encryption key is too short")
@@ -400,8 +400,8 @@ def main():
             outer = comparison.load(cell / "fullrun-provenance.json")
             exported = cell / "export"
             if mode_kind == "sealed":
-                require(len(os.environ.get("CACHE_ENCRYPTION_KEY", "").encode()) >= seal.MIN_KEY_BYTES,
-                        "Sealed comparison artifact requires CACHE_ENCRYPTION_KEY")
+                require(len(os.environ.get("ARTIFACT_SEAL_KEY", "").encode()) >= seal.MIN_KEY_BYTES,
+                        "Sealed comparison artifact requires ARTIFACT_SEAL_KEY")
                 ciphertext_sha256 = comparison.file_hash(cell / "evidence.seal")
                 validate_outer_provenance(outer, expected, ciphertext_sha256, encrypted=True)
                 decrypted = cell / "transport"
@@ -454,7 +454,7 @@ def main():
 def stage_transport(source, output, environment=None):
     environment = os.environ if environment is None else environment
     require(source.is_dir() and not source.is_symlink(), "Unsafe comparison export directory")
-    key = environment.get("CACHE_ENCRYPTION_KEY", "")
+    key = environment.get("ARTIFACT_SEAL_KEY", "")
     if key:
         require(len(key.encode()) >= seal.MIN_KEY_BYTES,
                 "Configured game-cache encryption key is too short")
@@ -467,15 +467,15 @@ def stage_transport(source, output, environment=None):
             counts = pack_export(source, inner)
             (inner / "fullrun-provenance.json").write_text(
                 json.dumps(ident, sort_keys=True, indent=2) + "\n", encoding="utf-8")
-            previous = os.environ.get("CACHE_ENCRYPTION_KEY")
+            previous = os.environ.get("ARTIFACT_SEAL_KEY")
             try:
-                os.environ["CACHE_ENCRYPTION_KEY"] = key
+                os.environ["ARTIFACT_SEAL_KEY"] = key
                 seal.seal(inner, output / "evidence.seal")
             finally:
                 if previous is None:
-                    os.environ.pop("CACHE_ENCRYPTION_KEY", None)
+                    os.environ.pop("ARTIFACT_SEAL_KEY", None)
                 else:
-                    os.environ["CACHE_ENCRYPTION_KEY"] = previous
+                    os.environ["ARTIFACT_SEAL_KEY"] = previous
         outer = {**ident, "encryption": "legacy-v1",
                  "ciphertext_sha256": comparison.file_hash(output / "evidence.seal")}
     else:

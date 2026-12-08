@@ -49,11 +49,10 @@ class Plans(unittest.TestCase):
     def test_owner_role_cannot_substitute_another_repository(self):
         c = config("engine"); c["engine_repository"] = "other/engine"
         with self.assertRaises(ValueError): ci.plan(c, c["repository"], OWN)
-    def test_owned_engine_push_admits_full_run_and_producer_writes(self):
+    def test_owned_engine_push_admits_full_run(self):
         c = config("engine")
-        p = ci.plan(c, c["repository"], OWN, operation="full", write_cache=True, event="push")
+        p = ci.plan(c, c["repository"], OWN, operation="full", event="push")
         self.assertEqual(p["operation"], "full")
-        self.assertTrue(p["cache_writer"])
         self.assertEqual((p["engine_sha"], p["guide_sha"]), (OWN, OTHER))
     def test_untrusted_events_and_guide_push_cannot_admit_private_operations(self):
         for role, event in (("engine", "pull_request"), ("engine", "pull_request_target"),
@@ -70,10 +69,10 @@ class Plans(unittest.TestCase):
         for kw in ({"game":"k3"}, {"mode":"manual"}, {"operation":"renew"}, {"write_cache":"false"}):
             with self.subTest(kw=kw), self.assertRaises(ValueError):
                 ci.plan(c, c["repository"], OWN, **kw)
-    def test_nonproducer_operations_ignore_the_producer_checkbox(self):
+    def test_non_installation_operations_remain_valid(self):
         c = config("engine")
-        for operation in ("check", "install", "seed", "p2p"):
-            self.assertFalse(ci.plan(c, c["repository"], OWN, operation=operation, write_cache=True)["cache_writer"])
+        self.assertEqual(ci.plan(c, c["repository"], OWN, operation="check")["claim"], "workflow-contract-only")
+        self.assertEqual(ci.plan(c, c["repository"], OWN, operation="install")["operation"], "install")
 
 def _dummy_age_recipient():
     alphabet = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
@@ -93,46 +92,41 @@ def _dummy_age_recipient():
 
 
 class StageCredentials(unittest.TestCase):
-    def test_optional_stages_succeed_without_secrets_and_install_needs_cache_key_only(self):
-        for stage in ("archives", "seed"):
-            with self.subTest(stage=stage), mock.patch.dict(os.environ, {}, clear=True):
-                res = ci.require_stage_credentials(stage)
-                self.assertEqual(res["status"], "credentials-present")
-                self.assertEqual(res["diagnostics_retention"], "disabled")
-        for stage in ("games", "install"):
-            with self.subTest(stage=stage), mock.patch.dict(os.environ, {}, clear=True):
-                with self.assertRaisesRegex(ValueError, "CACHE_ENCRYPTION_KEY"):
-                    ci.require_stage_credentials(stage)
-            present = {"CACHE_ENCRYPTION_KEY": "test-private-value" * 2}
-            with self.subTest(stage=stage), mock.patch.dict(os.environ, present, clear=True):
-                res = ci.require_stage_credentials(stage)
-                self.assertEqual(res["status"], "credentials-present")
-                self.assertEqual(res["diagnostics_retention"], "disabled")
+    def test_install_requires_artifact_seal_key(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(ValueError, "ARTIFACT_SEAL_KEY"):
+                ci.require_stage_credentials("install")
+        present = {"ARTIFACT_SEAL_KEY": "test-private-value" * 2}
+        with mock.patch.dict(os.environ, present, clear=True):
+            res = ci.require_stage_credentials("install")
+            self.assertEqual(res["status"], "credentials-present")
+            self.assertEqual(res["diagnostics_retention"], "disabled")
     def test_optional_diagnostics_credentials_are_validated_when_present(self):
         valid_recipient = _dummy_age_recipient()
-        with mock.patch.dict(os.environ, {"DIAGNOSTICS_ENCRYPTION_KEY": "short"}, clear=True):
+        base = {"ARTIFACT_SEAL_KEY": "test-private-value" * 2}
+        with mock.patch.dict(os.environ, {**base, "DIAGNOSTICS_ENCRYPTION_KEY": "short"}, clear=True):
             with self.assertRaisesRegex(ValueError, "DIAGNOSTICS_ENCRYPTION_KEY"):
-                ci.require_stage_credentials("archives")
-        with mock.patch.dict(os.environ, {"DIAGNOSTICS_ENCRYPTION_RECIPIENT": "age1invalid"}, clear=True):
+                ci.require_stage_credentials("install")
+        with mock.patch.dict(os.environ, {**base, "DIAGNOSTICS_ENCRYPTION_RECIPIENT": "age1invalid"}, clear=True):
             with self.assertRaises(ValueError):
-                ci.require_stage_credentials("archives")
-        with mock.patch.dict(os.environ, {"DIAGNOSTICS_ENCRYPTION_RECIPIENT": valid_recipient,
+                ci.require_stage_credentials("install")
+        with mock.patch.dict(os.environ, {**base, "DIAGNOSTICS_ENCRYPTION_RECIPIENT": valid_recipient,
                                           "DIAGNOSTICS_ENCRYPTION_KEY": "short"}, clear=True):
-            res = ci.require_stage_credentials("archives")
+            res = ci.require_stage_credentials("install")
             self.assertEqual(res["diagnostics_retention"], "recipient")
-    def test_cli_failure_names_missing_or_short_cache_key_without_exposing_values(self):
+    def test_cli_failure_names_missing_or_short_seal_key_without_exposing_values(self):
         import contextlib
         import io
         errors = io.StringIO()
-        with mock.patch.dict(os.environ, {"CACHE_ENCRYPTION_KEY": "test-private-value"}, clear=True), contextlib.redirect_stderr(errors):
+        with mock.patch.dict(os.environ, {"ARTIFACT_SEAL_KEY": "test-private-value"}, clear=True), contextlib.redirect_stderr(errors):
             self.assertEqual(ci.main(["check-credentials", "--stage", "install"]), 1)
-        self.assertIn("shorter than 32 bytes: CACHE_ENCRYPTION_KEY", errors.getvalue())
+        self.assertIn("shorter than 32 bytes: ARTIFACT_SEAL_KEY", errors.getvalue())
         self.assertIn("docs/ci-fullruns.md#minimum-setup", errors.getvalue())
         self.assertNotIn("test-private-value", errors.getvalue())
         errors = io.StringIO()
         with mock.patch.dict(os.environ, {}, clear=True), contextlib.redirect_stderr(errors):
-            self.assertEqual(ci.main(["check-credentials", "--stage", "games"]), 1)
-        self.assertIn("missing: CACHE_ENCRYPTION_KEY", errors.getvalue())
+            self.assertEqual(ci.main(["check-credentials", "--stage", "install"]), 1)
+        self.assertIn("missing: ARTIFACT_SEAL_KEY", errors.getvalue())
 
 class CompleteCoverage(unittest.TestCase):
     def test_complete_cli_and_gui_are_single_lane_evidence_only(self):
@@ -171,15 +165,17 @@ class Aggregate(unittest.TestCase):
     def test_requested_scope_is_explicit(self):
         self.assertEqual(ci.aggregate("check", {"plan":{"result":"success"}, "toolkit":{"result":"success"}})["operation"], "check")
         with self.assertRaises(ValueError): ci.aggregate("full", {"plan":{"result":"success"}, "toolkit":{"result":"success"}})
-    def test_full_requires_every_runtime_stage_but_never_implicit_seed(self):
-        results = {name: {"result": "success"} for name in ("plan", "toolkit", "games", "archives", "install", "p2p")}
-        results["seed"] = {"result": "skipped"}
+    def test_full_requires_every_runtime_stage(self):
+        results = {name: {"result": "success"} for name in ("plan", "toolkit", "install")}
         self.assertEqual(ci.aggregate("full", results)["status"], "passed")
-        for name in ("games", "archives", "install", "p2p"):
-            changed = copy.deepcopy(results)
-            changed[name]["result"] = "skipped"
-            with self.subTest(stage=name), self.assertRaises(ValueError):
-                ci.aggregate("full", changed)
+        changed = copy.deepcopy(results)
+        changed["install"]["result"] = "skipped"
+        with self.assertRaises(ValueError):
+            ci.aggregate("full", changed)
+        with self.assertRaises(ValueError):
+            ci.aggregate("full", results, require_production=True, require_comparison=True)
+        results.update(production={"result": "success"}, comparison={"result": "success"})
+        self.assertEqual(ci.aggregate("full", results, require_production=True, require_comparison=True)["cross_lane_parity"], "compared")
 
 if __name__ == "__main__":
     unittest.main()

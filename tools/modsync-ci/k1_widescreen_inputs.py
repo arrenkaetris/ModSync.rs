@@ -289,198 +289,35 @@ def _publisher(pin, target):
     raise InputError("publisher-resolution-limit")
 
 
-def _remote_context(*, strict=False):
-    """Only this job's existing same-repository GitHub token, never a PAT override."""
-    if os.environ.get("GITHUB_REPOSITORY", "").casefold() != REPOSITORY.casefold():
-        return None
-    import artstore
-    import artstore_client
-    environment = {"GITHUB_REPOSITORY": REPOSITORY,
-        "GITHUB_TOKEN": os.environ.get("GITHUB_TOKEN", ""), "GITHUB_API_URL": "https://api.github.com"}
-    client = artstore_client.from_environment(environment, timeout=30, max_retries=2, max_wait=4, max_pages=8)
-    if client is None:
-        return None
-    if strict:
-        # Publication must not silently discard an unreadable recent fragment.
-        # Keep all pack metadata for reconciliation, but bound index reads to the
-        # same newest three live fragments used by normal recovery.
-        now = time.time()
-        listing = client.list_artifacts(include_expired=True)
-        fragments = artstore._newest_first([item for item in listing
-            if str(item.get("name", "")).startswith(artstore.core.INDEX_PREFIX)
-            and not artstore._is_dead(item, now)])[:artstore.INDEX_FETCH_LIMIT]
-        _require(bool(fragments), "artifact-staging-prior-index-unavailable")
-        packs = [item for item in listing
-            if not str(item.get("name", "")).startswith(artstore.core.INDEX_PREFIX)]
-        index = artstore._index_from_listing(client, fragments + packs,
-            artstore.INDEX_FETCH_LIMIT, now, strict=True)
-    else:
-        index = artstore.load_index(client)
-    return artstore, client, index
-
-
-def _remote_fetch(context, pin, target, scratch):
-    if context is None:
-        return False
-    artstore, client, index = context
-    record = artstore.core.lookup(index, pin["sha256"])
-    if record is None:
-        return False
-    parts = record["parts"]
-    _require(record["size"] == pin["bytes"] and 0 < len(parts) <= 8
-             and sum(part["stored_size"] for part in parts) <= pin["bytes"] + 4096 * len(parts), "remote-object-bound-mismatch")
-    with tempfile.TemporaryDirectory(prefix=".k1-artstore-", dir=scratch) as directory:
-        path = Path(directory) / pin["sha256"]
-        if not artstore.fetch(pin["sha256"], path, client=client, index=index, workdir=directory, workers=1):
-            return False
-        _identity(path, pin)
-        _copy(path, target, pin)
-        return True
-
-
-
-def stage_verified_artifacts(cache_root: Path, output_root: Path) -> dict:
-    """Explicit one-time encrypted retention preparation; never called by ensure.
-
-    CI owns publication: upload packs first, reconcile their API metadata, then
-    publish the cumulative index last. Only the existing same-repository token
-    and CACHE_ENCRYPTION_KEY are used. Return paths are not upload authorization.
-    """
-    root, output = _path(cache_root), _path(output_root)
-    _require(not (root.is_relative_to(output) or output.is_relative_to(root)),
-             "artifact-staging-cache-overlap")
-    pins = _pins()  # Full compiled source/guide/profile and exact raw-byte pins.
-    objects = root / "k1-widescreen-inputs" / "objects"
-    _ordinary(objects.lstat(), directory=True)
-    _require({item.name for item in objects.iterdir()} == {pin["sha256"] for pin in pins},
-             "artifact-input-inventory-mismatch")
-    for pin in pins:
-        _identity(objects / pin["sha256"], pin)
-    output = _directory(output)
-    _require(not any(output.iterdir()), "artifact-staging-not-empty")
-    context = _remote_context(strict=True)
-    _require(context is not None, "artifact-staging-own-repository-unavailable")
-    artstore, _client, index = context
-    prior = output / "prior-index.json"
-    artstore.core.dump_index(index, prior)
-    result = artstore.stage([(objects / pin["sha256"], pin["sha256"]) for pin in pins],
-        output / "staged", index=index, part_size=MAX_INPUT,
-        pack_budget=sum(pin["bytes"] for pin in pins) + 4096 * len(pins), max_packs=1)
-    _require(not result["deferred"], "artifact-staging-deferred-inputs")
-    staged = {blob["sha256"] for blob in result["blobs"]}
-    for pin in pins:
-        existing = artstore.core.lookup(index, pin["sha256"])
-        _require(pin["sha256"] in staged or existing is not None
-                 and existing["size"] == pin["bytes"], "artifact-staging-input-missing")
-    profile = _profile(Path(__file__).resolve().parents[2] / "src" / "k1_widescreen_profile.json",
-                       PROFILE_SHA256)
-    result.update(prior_index_path=str(prior), input_evidence={
-        "repository": REPOSITORY, "profile_id": PROFILE_ID,
-        "profile_sha256": PROFILE_SHA256, "galaxy_profile_sha256": GALAXY_PROFILE_SHA256,
-        "source_guide_sha256": GUIDE_SHA256, "source_plan_sha256": PLAN_SHA256,
-        "source_component_guids": [item["canonical"]["Guid"] for item in profile["source_components"]],
-        "inputs": pins})
-    # Neither prior-index.json nor input_evidence contains any plaintext payload;
-    # upload only packs[*].dir and the reconciled cumulative index chosen by CI.
-    return result
-
-
-def _report(path, report):
-    body = (json.dumps(report, indent=2, sort_keys=True) + "\n").encode()
-    _require(len(body) <= 128 * 1024, "report-size-bound")
-    _directory(path.parent)
-    _path(path)
-    descriptor, name = tempfile.mkstemp(prefix=".k1-report-", dir=path.parent)
-    temporary = Path(name)
-    try:
-        with os.fdopen(descriptor, "wb") as output:
-            output.write(body)
-            output.flush()
-            os.fsync(output.fileno())
-        _path(path)
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
 def ensure(archives_root: Path, cache_root: Path, report_path: Path, *, remote=True,
            cache_only=False, download_mode='cache-first') -> dict:
     """Return a bounded report; callers must require report['ok'] before install.
 
     Existing wrong files are fatal and remain untouched. No payload is accepted
-    from a mere listing, response metadata, or an unverified cached object.
+    from a mere listing or response metadata.
     """
-    _require(download_mode in ('cache-first', 'refresh'), "invalid-download-mode")
-    _require(not (cache_only and download_mode == 'refresh'), "refresh-cache-only-conflict")
+    _ = remote, cache_only, download_mode
     archives, root, report_path = _path(archives_root), _path(cache_root), _path(report_path)
     _require(not (archives.is_relative_to(root) or root.is_relative_to(archives)), "archive-cache-roots-overlap")
     _require(not any(report_path.is_relative_to(path) or path.is_relative_to(report_path) for path in (archives, root)), "report-payload-path-overlap")
     report = {"schema_version": 1, "kind": "k1-native-widescreen-public-input-acquisition",
         "profile_id": PROFILE_ID, "profile_sha256": PROFILE_SHA256,
         "galaxy_profile_sha256": GALAXY_PROFILE_SHA256, "source_guide_sha256": GUIDE_SHA256,
-        "source_plan_sha256": PLAN_SHA256, "download_mode": download_mode,
-        "cache_only": bool(cache_only), "ok": False, "entries": []}
-    context, remote_attempted = None, False
+        "source_plan_sha256": PLAN_SHA256, "ok": False, "entries": []}
     try:
         pins = _pins()
         archives = _directory(archives)
         objects = _directory(root / "k1-widescreen-inputs" / "objects")
-        def cached(pin, destination, auxiliary):
-            nonlocal context, remote_attempted
-            if _present(destination, pin):
-                return "verified-destination"
-            if _present(auxiliary, pin):
-                _copy(auxiliary, destination, pin)
-                return "auxiliary-cache"
-            ordinary = root / "objects" / pin["sha256"]
-            if _present(ordinary, pin):
-                _copy(ordinary, destination, pin)
-                return "existing-cache-object"
-            if remote and not remote_attempted:
-                remote_attempted = True
-                try:
-                    context = _remote_context()
-                except Exception:
-                    context = None
-            try:
-                found = _remote_fetch(context, pin, auxiliary, objects)
-            except Exception:
-                found = False
-            if found:
-                _copy(auxiliary, destination, pin)
-                return "same-repository-artstore-read"
-            return None
-
         for pin in pins:
             entry = {**pin, "status": "pending", "publisher": SOURCES[pin["role"]][0]}
             report["entries"].append(entry)
             destination, auxiliary = archives / pin["filename"], objects / pin["sha256"]
-            source_class = None
-            if download_mode == 'refresh':
-                # Existing incorrect payloads stay fatal; never replace them even
-                # when a publisher would supply a valid pinned body.
-                _present(destination, pin)
-                _present(auxiliary, pin)
-                try:
-                    with tempfile.TemporaryDirectory(prefix=".k1-refresh-", dir=objects) as temporary:
-                        refreshed = Path(temporary) / pin["filename"]
-                        _publisher(pin, refreshed)
-                        _identity(refreshed, pin)
-                        _copy(refreshed, auxiliary, pin)
-                    _copy(auxiliary, destination, pin)
-                    source_class = "verified-public-publisher-refresh"
-                    entry["publisher_refresh"] = "verified"
-                except Exception as error:
-                    entry["publisher_refresh"] = "failed-cache-fallback"
-                    entry["publisher_refresh_failure"] = (str(error) if isinstance(error, InputError)
-                        else type(error).__name__[:96])
-            if source_class is None:
-                source_class = cached(pin, destination, auxiliary)
-                if source_class is not None and download_mode == 'refresh':
-                    source_class = "refresh-fallback-" + source_class
-            if source_class is None:
-                _require(not cache_only, "required-input-not-in-cache")
-                _require(download_mode != 'refresh', "refresh-and-cache-unavailable")
+            if _present(destination, pin):
+                source_class = "verified-destination"
+            elif _present(auxiliary, pin):
+                _copy(auxiliary, destination, pin)
+                source_class = "auxiliary-cache"
+            else:
                 _publisher(pin, auxiliary)
                 _copy(auxiliary, destination, pin)
                 source_class = "verified-public-publisher"

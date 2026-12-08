@@ -48,7 +48,12 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 eframe = { version = "0.32.3", optional = true, default-features = false, features = ["default_fonts", "glow", "x11", "wayland", "accesskit"] }
 rfd = { version = "0.15.4", optional = true }
 librqbit = { version = "9.0.1", features = ["disable-upload"] }
-tokio = { version = "1", features = ["rt-multi-thread", "signal", "net", "time", "io-util"] }
+emissary-core = { version = "0.4.0", default-features = false, features = ["std", "events"] }
+yosemite = { version = "0.7.0", default-features = false, features = ["tokio", "async-extra"] }
+tokio = { version = "1", features = ["rt-multi-thread", "signal", "net", "time", "io-util", "sync"] }
+tokio-util = { version = "0.7", default-features = false, features = ["compat"] }
+socket2 = "0.6"
+rand = "0.10"
 uuid = { version = "1", features = ["v4"] }
 mega = { version = "0.8.0", default-features = false, features = ["reqwest"] }
 aes = "0.8"

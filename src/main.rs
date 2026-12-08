@@ -448,6 +448,26 @@ enum Action {
         #[command(flatten)]
         proxy: TorrentProxyArgs,
     },
+    /// Validate and seed a directory of content-addressed catalog objects read-only until Ctrl+C.
+    TorrentSeedCatalog {
+        #[arg(long)]
+        objects_dir: PathBuf,
+        /// Optional catalog JSON file path (defaults to the embedded catalog).
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+        /// TCP/UDP BitTorrent and DHT listen port.
+        #[arg(long, default_value_t = 51413)]
+        listen_port: u16,
+        /// Upload cap in KiB/s (0 = unlimited).
+        #[arg(long, default_value_t = 0)]
+        upload_kibps: u32,
+        /// Maximum concurrent torrent verification workers on startup.
+        #[arg(long, default_value_t = 8)]
+        concurrent_init: usize,
+        /// Optional additional tracker announce URLs.
+        #[arg(long)]
+        tracker: Vec<String>,
+    },
     /// Verify a local archive against an authored magnet and optional TorrentInfo without networking.
     TorrentInspect {
         archive: PathBuf,
@@ -3176,6 +3196,21 @@ fn dispatch(command: Option<Action>, case_insensitive_pathing: bool) -> Result<(
             authored_magnet.as_deref(),
             torrent_info.as_deref(),
             &proxy.into(),
+        ),
+        Some(Action::TorrentSeedCatalog {
+            objects_dir,
+            catalog,
+            listen_port,
+            upload_kibps,
+            concurrent_init,
+            tracker,
+        }) => modsync::p2p::cli_seed_catalog(
+            &objects_dir,
+            catalog.as_deref(),
+            listen_port,
+            upload_kibps,
+            concurrent_init,
+            tracker,
         ),
         Some(Action::TorrentInspect {
             archive,

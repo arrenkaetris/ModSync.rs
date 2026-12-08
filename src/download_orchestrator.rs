@@ -40,9 +40,9 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 #[serde(rename_all = "camelCase")]
 pub enum PeerMode {
     Off,
-    /// Default (lead ruling R1). Effectively `Off` while the tunnel is down.
-    #[default]
     Race,
+    /// Default: try P2P first, fall back to direct file host.
+    #[default]
     Fallback,
 }
 
@@ -195,28 +195,19 @@ fn sources_for(
         Provider::Direct => origin(OriginRequirement::None),
         Provider::Nexus if key_present => origin(OriginRequirement::NexusPremium),
         Provider::Nexus => manual(ManualReason::FreeUserWait),
-        // The anonymous page/session flow runs in `origin_once`; a gate it finds is terminal.
         Provider::DeadlyStream => origin(OriginRequirement::None),
-        // Anonymous public single-file decryption runs in `origin_once`. A quota or access
-        // gate it finds is terminal (no Peer, no Manual after it); any other failure
-        // (folder, password, bad key, permanent origin error) falls to Peer, then to a
-        // final Manual so the link stays reachable by hand.
         Provider::Mega => origin(OriginRequirement::None),
-        // Not automated (Task 1c / open question 1).
         Provider::GameFront => manual(ManualReason::Unsupported),
     };
-    match primary {
-        Source::Origin { .. } if provider == Provider::Mega => std::iter::once(primary)
-            .chain(peer)
-            .chain(std::iter::once(manual(ManualReason::Unsupported)))
-            .collect(),
-        Source::Origin { .. } => std::iter::once(primary).chain(peer).collect(),
-        Source::Manual {
-            reason: ManualReason::Unsupported,
-            ..
-        } => peer.into_iter().chain(std::iter::once(primary)).collect(),
-        // Gated: no Peer fallback (lead ruling R2).
-        _ => vec![primary],
+    match (primary, peer) {
+        (origin_src @ Source::Origin { .. }, Some(peer)) if provider == Provider::Mega => {
+            vec![peer, origin_src, manual(ManualReason::Unsupported)]
+        }
+        (origin_src @ Source::Origin { .. }, None) if provider == Provider::Mega => {
+            vec![origin_src, manual(ManualReason::Unsupported)]
+        }
+        (p, Some(peer)) => vec![peer, p],
+        (p, None) => vec![p],
     }
 }
 
@@ -496,7 +487,7 @@ fn plan_url(
         }
     }
     let expected = metadata_str(metadata, "ContentHashSHA256").map(str::to_owned);
-    let peer = match (
+    let authored_peer = match (
         options.peer_mode,
         peer_metadata(url, metadata, keys.len(), &mut plan.warnings),
     ) {
@@ -507,17 +498,61 @@ fn plan_url(
         }),
         _ => None,
     };
-    let sources = sources_for(url, provider, peer, options.nexus_key_present);
-    let filenames: Vec<Option<String>> = if keys.is_empty() {
-        vec![None]
+    let mut planned_items: Vec<(Option<String>, Option<Source>)> = Vec::new();
+    if keys.is_empty() {
+        if authored_peer.is_none() && options.peer_mode != PeerMode::Off {
+            let catalog_entries = crate::p2p_catalog::lookup_url(url);
+            if !catalog_entries.is_empty() && (catalog_entries.len() == 1 || expected.is_none()) {
+                let mut catalog_names: Vec<String> = Vec::new();
+                for entry in &catalog_entries {
+                    if download::one_component(&entry.name).is_ok()
+                        && resolution_allows(options.resolution, &entry.name)
+                    {
+                        catalog_names.push(entry.name.clone());
+                    }
+                }
+                if !catalog_names.is_empty() {
+                    let selected = filename_selection.select(component, url, &catalog_names)?;
+                    for name in selected {
+                        if let Some(entry) = catalog_entries
+                            .iter()
+                            .find(|e| e.name.eq_ignore_ascii_case(&name))
+                        {
+                            planned_items.push((
+                                Some(name),
+                                Some(Source::Peer {
+                                    magnet: entry.magnet.clone(),
+                                    sha256: entry.sha256.clone(),
+                                    peers: options.user_peers.clone(),
+                                }),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if planned_items.is_empty() {
+            planned_items.push((None, authored_peer));
+        }
     } else {
-        filename_selection
-            .select(component, url, &names)?
-            .into_iter()
-            .map(Some)
-            .collect()
-    };
-    for filename in filenames {
+        for name in filename_selection.select(component, url, &names)? {
+            let peer = authored_peer.clone().or_else(|| {
+                (options.peer_mode != PeerMode::Off)
+                    .then(|| {
+                        crate::p2p_catalog::lookup_target(url, Some(&name), expected.as_deref())
+                    })
+                    .flatten()
+                    .map(|entry| Source::Peer {
+                        magnet: entry.magnet.clone(),
+                        sha256: entry.sha256.clone(),
+                        peers: options.user_peers.clone(),
+                    })
+            });
+            planned_items.push((Some(name), peer));
+        }
+    }
+    for (filename, peer) in planned_items {
+        let sources = sources_for(url, provider, peer, options.nexus_key_present);
         if let Some(name) = &filename
             && let Some(path) = find_existing(&options.source_dir, name)
             && existing_valid(&path, expected.as_deref(), &options.archive, cancelled)
@@ -535,7 +570,7 @@ fn plan_url(
             registry_url: url.to_owned(),
             filename,
             expected_sha256: expected.clone(),
-            sources: sources.clone(),
+            sources,
             shared_destination: None,
         });
     }
@@ -1897,6 +1932,11 @@ fn acquire_sources(
         let more = position < target.sources.len();
         match step {
             Step::Done(acquired, kind) => {
+                if !matches!(kind, SourceKind::Peer | SourceKind::Existing)
+                    && let Some(peer) = &context.settings.peer
+                {
+                    peer.enroll_concurrent_seed(target, &acquired.path, &acquired.sha256);
+                }
                 emit(
                     context,
                     index,

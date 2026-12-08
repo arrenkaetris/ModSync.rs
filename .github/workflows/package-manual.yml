@@ -89,7 +89,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config libssl-dev libwayland-dev libxkbcommon-dev libx11-dev libxi-dev libxrandr-dev libxcursor-dev libgl1-mesa-dev
-      - name: Prepare locked dependency cache
+      - name: Fetch locked dependencies
         shell: bash
         # Fetch for every platform, not only BUILD_TARGET: the offline build also
         # compiles build scripts for the runner itself, and a 32-bit Windows build

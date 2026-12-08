@@ -55,7 +55,7 @@ CONFIG = {
         },
     },
 }
-RESTORE_SOURCES = {"local", "stale-local", "artstore", "recovered", "website", "revalidated"}
+RESTORE_SOURCES = {"local", "stale-local", "recovered", "website", "revalidated", "peer", "origin"}
 SHA256 = re.compile(r"[0-9a-f]{64}")
 
 

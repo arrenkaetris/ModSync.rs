@@ -27,7 +27,7 @@ import sys
 import urllib.parse
 
 PIECE_LENGTH = 2 * 1024 * 1024
-MAX_INFO = 32 * 1024
+MAX_INFO = 256 * 1024
 SCHEMA = 1
 PREFIX = "{archives}/"
 SHA256 = re.compile(r"[0-9a-f]{64}")

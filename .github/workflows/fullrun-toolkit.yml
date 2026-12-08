@@ -47,5 +47,6 @@ jobs:
             -color -config-file .github/actionlint.yaml
             .github/workflows/fullrun.yml .github/workflows/fullrun-toolkit.yml
             .github/workflows/fullrun-pr-contracts.yml
-            .github/workflows/fullrun-lane.yml .github/workflows/fullrun-p2p.yml
-            .github/workflows/cache-game.yml .github/workflows/cache-archives.yml .github/workflows/cache-seed.yml
+            .github/workflows/fullrun-lane.yml
+            .github/workflows/fullrun-compare.yml
+            .github/workflows/production-build.yml

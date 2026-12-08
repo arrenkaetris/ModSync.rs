@@ -161,6 +161,10 @@ pub trait Acquire: Send + Sync {
         cancelled: &AtomicBool,
         on: &mut dyn FnMut(AcquisitionEvent),
     ) -> Result<Acquired>;
+
+    /// Enrolls a verified completed archive into concurrent peer seeding while
+    /// the remaining downloads in the session run.
+    fn enroll_concurrent_seed(&self, _target: &ArchiveTarget, _path: &Path, _sha256: &str) {}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

@@ -93,19 +93,19 @@ class ConfigTests(unittest.TestCase):
             "GAME_SEED_KEY_K1": KEY,
         })
         self.assertIsNone(seed)
-        self.assertIn("MOD_CACHE_RCLONE_CONF_B64", reason)
+        self.assertIn("GAME_SEED_RCLONE_CONF_B64", reason)
 
         seed, reason = game_seed.read_config("k1", {
             "GAME_SEED_URL_K1": "rclone://MODCACHE/../escape.bin",
             "GAME_SEED_KEY_K1": KEY,
-            "MOD_CACHE_RCLONE_CONF_B64": conf,
+            "GAME_SEED_RCLONE_CONF_B64": conf,
         })
         self.assertIsNone(seed)
 
         seed, reason = game_seed.read_config("k1", {
             "GAME_SEED_URL_K1": "rclone://MODCACHE/modsync-ci-seed/seed-k1-v2.bin",
             "GAME_SEED_KEY_K1": KEY,
-            "MOD_CACHE_RCLONE_CONF_B64": conf,
+            "GAME_SEED_RCLONE_CONF_B64": conf,
         })
         self.assertEqual(reason, "")
         self.assertEqual(seed.url, "rclone://MODCACHE/modsync-ci-seed/seed-k1-v2.bin")
@@ -180,7 +180,7 @@ class DownloadTests(unittest.TestCase):
             archive = Path(directory) / "seed.bin"
             runner = mock.Mock(return_value=SimpleNamespace(returncode=0))
             seed = game_seed.Seed("rclone://MODCACHE/modsync-ci-seed/seed-k1-v2.bin", "GAME_SEED_KEY_K1", "")
-            self.assertTrue(game_seed.download(seed, archive, runner=runner, environ={"MOD_CACHE_RCLONE_CONF_B64": conf}))
+            self.assertTrue(game_seed.download(seed, archive, runner=runner, environ={"GAME_SEED_RCLONE_CONF_B64": conf}))
             cmd = runner.call_args.args[0]
             self.assertEqual(cmd[:3], ["rclone", "copyto", "--config"])
             self.assertEqual(cmd[-2:], ["MODCACHE:modsync-ci-seed/seed-k1-v2.bin", str(archive)])
@@ -292,7 +292,7 @@ class CommandLineTests(unittest.TestCase):
         env = {
             "GAME_SEED_URL_K1": "rclone-parts://MODCACHE/modsync-ci-seed/seed-k1-v2",
             "GAME_SEED_KEY_K1": "secret",
-            "MOD_CACHE_RCLONE_CONF_B64": conf_b64,
+            "GAME_SEED_RCLONE_CONF_B64": conf_b64,
         }
         seed, err = game_seed.read_config("k1", env)
         self.assertEqual(err, "")

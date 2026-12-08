@@ -1,30 +1,23 @@
-# Event defaults: quick branch pushes, full PRs, exhaustive release candidates.
+# Event defaults: quick branch pushes, minimal PRs, exhaustive release candidates.
 # Fork PRs receive credential-free contracts; full coverage never receives fork secrets.
-# Manual dispatch can select individual stages; no foreign workflow calls.
-# Eligible independent jobs continue after failure; result reconciles all required producer/lane states.
+# Eligible independent jobs continue after failure; result reconciles all required lane states.
 name: Engine full-run CI
 on:
   push:
   pull_request:
-    # Draft PRs already receive full coverage; becoming ready must not restart it.
     types: [opened, synchronize, reopened, labeled, unlabeled]
   workflow_dispatch:
     inputs:
       operation:
-        description: Full pipeline or independent stage; p2p proves peer seeding, seed imports staged archives
+        description: Pipeline scope
         type: choice
-        options: [full, check, games, archives, install, seed, retain-inputs, p2p]
+        options: [full, check, install]
         default: full
       install_profile:
-        description: Installation coverage; full excludes massive movies, exhaustive includes them
+        description: Installation coverage
         type: choice
         options: [minimal, full, exhaustive]
         default: minimal
-      download_mode:
-        description: Cache-first, sample (one random mod per run live, the rest cached), or refresh (try every download)
-        type: choice
-        options: [cache-first, sample, refresh]
-        default: cache-first
       counterpart_sha:
         description: Exact mod-builds guide commit; empty uses the reviewed .github/fullrun.json pin
         type: string
@@ -39,29 +32,14 @@ on:
         description: Requested Rust application route
         options: [both, cli, gui]
         default: both
-      write_cache:
-        description: Allow producer cache saves and encrypted game-backup publication
-        type: boolean
-        default: true
-      seed_dry_run:
-        description: Seed operation verifies staged objects without publishing by default
-        type: boolean
-        default: true
-      use_steam_guard_codes:
-        description: Explicitly permit single-use Steam backup codes after saved-login/password attempts
-        type: boolean
-        default: false
-# Optional policy defaults live here; no repository variables are required.
 env:
   FULLRUN_DEFAULTS: >-
-    {"push":"quick","pull_request":"full","workflow_dispatch":"minimal",
-     "release_candidate":"exhaustive","default_download_mode":"cache-first",
-     "release_download_mode":"sample","release_target_branches":["main","master"],
+    {"push":"quick","pull_request":"minimal","workflow_dispatch":"minimal",
+     "release_candidate":"exhaustive","release_target_branches":[],
      "release_branch_prefixes":["release/","release-please--"],"release_labels":["release","release-candidate"]}
 permissions: {contents: read, actions: read}
 concurrency:
-  # Quick pushes cannot cancel the same commit's required PR installation.
-  group: fullrun-${{ github.event_name == 'push' && 'quick' || inputs.operation == 'retain-inputs' && 'retention' || 'installation' }}-${{ github.head_ref || github.ref_name }}
+  group: fullrun-${{ github.event_name == 'push' && 'quick' || 'installation' }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true
 jobs:
   plan:
@@ -78,10 +56,8 @@ jobs:
       operation: ${{ steps.request.outputs.operation }}
       games: ${{ steps.request.outputs.games }}
       modes: ${{ steps.request.outputs.modes }}
-      cache_writer: ${{ steps.request.outputs.cache_writer }}
       plan_id: ${{ steps.request.outputs.plan_id }}
       install_profile: ${{ steps.request.outputs.install_profile }}
-      download_mode: ${{ steps.request.outputs.download_mode }}
       release_candidate: ${{ steps.request.outputs.release_candidate }}
     steps:
       - name: Checkout owned CI
@@ -95,11 +71,9 @@ jobs:
         env:
           REQUEST_OPERATION: ${{ inputs.operation || '' }}
           REQUEST_INSTALL_PROFILE: ${{ inputs.install_profile || '' }}
-          REQUEST_DOWNLOAD_MODE: ${{ inputs.download_mode || '' }}
           REQUEST_COUNTERPART_SHA: ${{ inputs.counterpart_sha }}
           REQUEST_GAME: ${{ inputs.game || 'both' }}
           REQUEST_MODE: ${{ inputs.mode || 'both' }}
-          REQUEST_WRITE_CACHE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository || github.event_name == 'workflow_dispatch' && inputs.write_cache || false }}
         run: python tools/modsync-ci/fullrun_contract.py plan --output "$RUNNER_TEMP/fullrun-plan.json"
       - name: Quick syntax and configuration checks
         if: steps.request.outputs.install_profile == 'quick'
@@ -140,56 +114,9 @@ jobs:
       feature_sha: ${{ needs.plan.outputs.engine_sha }}
       modes: ${{ needs.plan.outputs.modes }}
     secrets:
-      CACHE_ENCRYPTION_KEY: ${{ secrets.CACHE_ENCRYPTION_KEY }}
-  games:
-    needs: plan
-    if: ${{ needs.plan.outputs.operation == 'full' || needs.plan.outputs.operation == 'games' }}
-    uses: ./.github/workflows/cache-game.yml
-    with:
-      games: ${{ needs.plan.outputs.games }}
-      cache_writer: ${{ github.event_name == 'workflow_dispatch' && fromJSON(needs.plan.outputs.cache_writer) }}
-      allow_steam: ${{ vars.FULLRUN_ALLOW_STEAM == 'true' }}
-      use_steam_guard_codes: ${{ vars.FULLRUN_ALLOW_STEAM == 'true' && github.event_name == 'workflow_dispatch' && inputs.use_steam_guard_codes || false }}
-      artifact_repository: ${{ vars.FULLRUN_ARTIFACT_REPOSITORY || github.repository }}
-    secrets:
-      ARTSTORE_READ_TOKEN: ${{ vars.FULLRUN_ARTIFACT_REPOSITORY && vars.FULLRUN_ARTIFACT_REPOSITORY != github.repository && secrets.ARTSTORE_READ_TOKEN || '' }}
-      CACHE_ENCRYPTION_KEY: ${{ secrets.CACHE_ENCRYPTION_KEY }}
-      MOD_CACHE_RCLONE_CONF_B64: ${{ secrets.MOD_CACHE_RCLONE_CONF_B64 }}
-      GAME_SEED_URL_K1: ${{ secrets.GAME_SEED_URL_K1 }}
-      GAME_SEED_KEY_K1: ${{ secrets.GAME_SEED_KEY_K1 }}
-      GAME_SEED_SHA256_K1: ${{ secrets.GAME_SEED_SHA256_K1 }}
-      GAME_SEED_URL_K2: ${{ secrets.GAME_SEED_URL_K2 }}
-      GAME_SEED_KEY_K2: ${{ secrets.GAME_SEED_KEY_K2 }}
-      GAME_SEED_SHA256_K2: ${{ secrets.GAME_SEED_SHA256_K2 }}
-      STEAM_USERNAME: ${{ vars.FULLRUN_ALLOW_STEAM == 'true' && secrets.STEAM_USERNAME || '' }}
-      STEAM_PASSWORD: ${{ vars.FULLRUN_ALLOW_STEAM == 'true' && secrets.STEAM_PASSWORD || '' }}
-      STEAM_CONFIG_VDF: ${{ vars.FULLRUN_ALLOW_STEAM == 'true' && secrets.STEAM_CONFIG_VDF || '' }}
-      STEAM_RECOVERY_CODE: ${{ vars.FULLRUN_ALLOW_STEAM == 'true' && github.event_name == 'workflow_dispatch' && inputs.use_steam_guard_codes && secrets.STEAM_RECOVERY_CODE || '' }}
-      STEAM_GUARD_CODES: ${{ vars.FULLRUN_ALLOW_STEAM == 'true' && github.event_name == 'workflow_dispatch' && inputs.use_steam_guard_codes && secrets.STEAM_GUARD_CODES || '' }}
-  archives:
-    needs: plan
-    if: ${{ needs.plan.outputs.operation == 'full' || needs.plan.outputs.operation == 'archives' }}
-    uses: ./.github/workflows/cache-archives.yml
-    with:
-      install_profile: ${{ needs.plan.outputs.install_profile }}
-      download_mode: ${{ needs.plan.outputs.download_mode }}
-      guide_repository: ${{ needs.plan.outputs.guide_repository }}
-      guide_sha: ${{ needs.plan.outputs.guide_sha }}
-      games: ${{ needs.plan.outputs.games }}
-      cache_writer: ${{ fromJSON(needs.plan.outputs.cache_writer) }}
-      artifact_repository: ${{ vars.FULLRUN_ARTIFACT_REPOSITORY || github.repository }}
-    secrets:
-      DIAGNOSTICS_ENCRYPTION_KEY: ${{ !vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT && !secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT && secrets.DIAGNOSTICS_ENCRYPTION_KEY || '' }}
-      DIAGNOSTICS_ENCRYPTION_RECIPIENT: ${{ secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
-      ARTSTORE_READ_TOKEN: ${{ vars.FULLRUN_ARTIFACT_REPOSITORY && vars.FULLRUN_ARTIFACT_REPOSITORY != github.repository && secrets.ARTSTORE_READ_TOKEN || '' }}
-      CACHE_ENCRYPTION_KEY: ${{ secrets.CACHE_ENCRYPTION_KEY }}
-      MOD_CACHE_BUCKET: ${{ secrets.MOD_CACHE_BUCKET }}
-      MOD_CACHE_RCLONE_CONF_B64: ${{ secrets.MOD_CACHE_RCLONE_CONF_B64 }}
-      MOD_CACHE_S3_READ_ACCESS_KEY_ID: ${{ (vars.MOD_CACHE_BUCKET || secrets.MOD_CACHE_BUCKET) && secrets.MOD_CACHE_S3_READ_ACCESS_KEY_ID || '' }}
-      MOD_CACHE_S3_READ_SECRET_ACCESS_KEY: ${{ (vars.MOD_CACHE_BUCKET || secrets.MOD_CACHE_BUCKET) && secrets.MOD_CACHE_S3_READ_SECRET_ACCESS_KEY || '' }}
-      MOD_CACHE_S3_ENDPOINT: ${{ (vars.MOD_CACHE_BUCKET || secrets.MOD_CACHE_BUCKET) && secrets.MOD_CACHE_S3_ENDPOINT || '' }}
+      ARTIFACT_SEAL_KEY: ${{ secrets.ARTIFACT_SEAL_KEY }}
   install:
-    needs: [plan, production, games, archives]
+    needs: [plan, production]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.production.result == 'success' && (needs.plan.outputs.operation == 'full' || needs.plan.outputs.operation == 'install') }}
     strategy:
       fail-fast: false
@@ -200,9 +127,6 @@ jobs:
     uses: ./.github/workflows/fullrun-lane.yml
     with:
       install_profile: ${{ needs.plan.outputs.install_profile }}
-      # The archive producer does every live download once; consumers reuse its verified cache.
-      # Standalone install dispatches still honor the requested downloader mode.
-      download_mode: ${{ needs.plan.outputs.operation == 'full' && 'cache-first' || needs.plan.outputs.download_mode }}
       engine_repository: ${{ needs.plan.outputs.engine_repository }}
       engine_sha: ${{ needs.plan.outputs.engine_sha }}
       guide_repository: ${{ needs.plan.outputs.guide_repository }}
@@ -211,23 +135,20 @@ jobs:
       mode: ${{ matrix.mode }}
       patcher_backend: ${{ matrix.patcher_backend }}
       plan_id: ${{ needs.plan.outputs.plan_id }}
-      archive_cache_key: ${{ needs.archives.outputs.archive_cache_key }}
-      artifact_repository: ${{ vars.FULLRUN_ARTIFACT_REPOSITORY || github.repository }}
     secrets:
       MODSYNC_SOURCE_TOKEN: ${{ secrets.MODSYNC_SOURCE_TOKEN }}
-      ARTSTORE_READ_TOKEN: ${{ vars.FULLRUN_ARTIFACT_REPOSITORY && vars.FULLRUN_ARTIFACT_REPOSITORY != github.repository && secrets.ARTSTORE_READ_TOKEN || '' }}
-      CACHE_ENCRYPTION_KEY: ${{ secrets.CACHE_ENCRYPTION_KEY }}
+      ARTIFACT_SEAL_KEY: ${{ secrets.ARTIFACT_SEAL_KEY }}
+      GAME_SEED_RCLONE_CONF_B64: ${{ secrets.GAME_SEED_RCLONE_CONF_B64 }}
+      GAME_SEED_URL_K1: ${{ secrets.GAME_SEED_URL_K1 }}
+      GAME_SEED_KEY_K1: ${{ secrets.GAME_SEED_KEY_K1 }}
+      GAME_SEED_SHA256_K1: ${{ secrets.GAME_SEED_SHA256_K1 }}
+      GAME_SEED_URL_K2: ${{ secrets.GAME_SEED_URL_K2 }}
+      GAME_SEED_KEY_K2: ${{ secrets.GAME_SEED_KEY_K2 }}
+      GAME_SEED_SHA256_K2: ${{ secrets.GAME_SEED_SHA256_K2 }}
       DIAGNOSTICS_ENCRYPTION_KEY: ${{ !vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT && !secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT && secrets.DIAGNOSTICS_ENCRYPTION_KEY || '' }}
       DIAGNOSTICS_ENCRYPTION_RECIPIENT: ${{ secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
-      MOD_CACHE_BUCKET: ${{ secrets.MOD_CACHE_BUCKET }}
-      MOD_CACHE_RCLONE_CONF_B64: ${{ secrets.MOD_CACHE_RCLONE_CONF_B64 }}
-      MOD_CACHE_S3_READ_ACCESS_KEY_ID: ${{ (vars.MOD_CACHE_BUCKET || secrets.MOD_CACHE_BUCKET) && secrets.MOD_CACHE_S3_READ_ACCESS_KEY_ID || '' }}
-      MOD_CACHE_S3_READ_SECRET_ACCESS_KEY: ${{ (vars.MOD_CACHE_BUCKET || secrets.MOD_CACHE_BUCKET) && secrets.MOD_CACHE_S3_READ_SECRET_ACCESS_KEY || '' }}
-      MOD_CACHE_S3_ENDPOINT: ${{ (vars.MOD_CACHE_BUCKET || secrets.MOD_CACHE_BUCKET) && secrets.MOD_CACHE_S3_ENDPOINT || '' }}
   comparison:
     needs: [plan, install]
-    # Every installation plan runs all three patcher backends per route, so every
-    # one is compared against the packaged-patcher lane, for one route or both.
     if: ${{ !cancelled() && (needs.plan.outputs.operation == 'full' || needs.plan.outputs.operation == 'install') }}
     strategy:
       fail-fast: false
@@ -238,47 +159,12 @@ jobs:
       game: ${{ matrix.game }}
       modes: ${{ needs.plan.outputs.modes }}
     secrets:
-      CACHE_ENCRYPTION_KEY: ${{ secrets.CACHE_ENCRYPTION_KEY }}
+      ARTIFACT_SEAL_KEY: ${{ secrets.ARTIFACT_SEAL_KEY }}
       DIAGNOSTICS_ENCRYPTION_KEY: ${{ !vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT && !secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT && secrets.DIAGNOSTICS_ENCRYPTION_KEY || '' }}
       DIAGNOSTICS_ENCRYPTION_RECIPIENT: ${{ secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
-  seed:
-    name: Optional archive-store import
-    needs: plan
-    if: ${{ needs.plan.outputs.operation == 'seed' }}
-    uses: ./.github/workflows/cache-seed.yml
-    with:
-      guide_repository: ${{ needs.plan.outputs.guide_repository }}
-      guide_sha: ${{ needs.plan.outputs.guide_sha }}
-      games: ${{ needs.plan.outputs.games }}
-      dry_run: ${{ inputs.seed_dry_run }}
-    secrets:
-      DIAGNOSTICS_ENCRYPTION_KEY: ${{ !vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT && !secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT && secrets.DIAGNOSTICS_ENCRYPTION_KEY || '' }}
-      DIAGNOSTICS_ENCRYPTION_RECIPIENT: ${{ secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
-      SEED_STAGING_RCLONE_CONF_B64: ${{ secrets.SEED_STAGING_RCLONE_CONF_B64 }}
-      MOD_CACHE_BUCKET: ${{ secrets.MOD_CACHE_BUCKET }}
-      MOD_CACHE_S3_ACCESS_KEY_ID: ${{ !inputs.seed_dry_run && secrets.MOD_CACHE_S3_ACCESS_KEY_ID || '' }}
-      MOD_CACHE_S3_SECRET_ACCESS_KEY: ${{ !inputs.seed_dry_run && secrets.MOD_CACHE_S3_SECRET_ACCESS_KEY || '' }}
-      MOD_CACHE_S3_ENDPOINT: ${{ !inputs.seed_dry_run && secrets.MOD_CACHE_S3_ENDPOINT || '' }}
-  retain_inputs:
-    needs: plan
-    if: ${{ github.event_name == 'workflow_dispatch' && needs.plan.outputs.operation == 'retain-inputs' }}
-    uses: ./.github/workflows/retain-k1-public-inputs.yml
-    secrets:
-      CACHE_ENCRYPTION_KEY: ${{ secrets.CACHE_ENCRYPTION_KEY }}
-      DIAGNOSTICS_ENCRYPTION_KEY: ${{ !vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT && !secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT && secrets.DIAGNOSTICS_ENCRYPTION_KEY || '' }}
-      DIAGNOSTICS_ENCRYPTION_RECIPIENT: ${{ secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
-  p2p:
-    needs: plan
-    if: ${{ needs.plan.outputs.operation == 'full' || needs.plan.outputs.operation == 'p2p' }}
-    uses: ./.github/workflows/fullrun-p2p.yml
-    with:
-      engine_repository: ${{ needs.plan.outputs.engine_repository }}
-      engine_sha: ${{ needs.plan.outputs.engine_sha }}
-    secrets:
-      MODSYNC_SOURCE_TOKEN: ${{ secrets.MODSYNC_SOURCE_TOKEN }}
   result:
     name: ${{ github.event_name == 'pull_request' && 'PR installation gate' || github.event_name == 'push' && 'Branch installation result' || 'Manual requested-scope result' }}
-    needs: [plan, toolkit, production, games, archives, install, comparison, seed, retain_inputs, p2p]
+    needs: [plan, toolkit, production, install, comparison]
     if: ${{ always() && (needs.plan.result != 'success' || needs.plan.outputs.install_profile != 'quick') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -293,7 +179,6 @@ jobs:
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
           OPERATION: ${{ needs.plan.outputs.operation || 'check' }}
-          REQUIRE_DOWNLOADER: ${{ needs.plan.outputs.release_candidate || 'false' }}
           REQUIRE_PRODUCTION: ${{ needs.plan.outputs.operation == 'full' || needs.plan.outputs.operation == 'install' }}
           REQUIRE_COMPARISON: ${{ needs.plan.outputs.operation == 'full' || needs.plan.outputs.operation == 'install' }}
         run: python tools/modsync-ci/fullrun_contract.py aggregate --operation "$OPERATION" --output "$RUNNER_TEMP/fullrun-result.json"

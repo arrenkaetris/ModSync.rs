@@ -228,8 +228,7 @@ impl App {
                                 ui.vertical_centered(|ui| {
                                     if self.author_tag_shown {
                                         ui.small(
-                                            egui::RichText::new("Written by arrenkaetris")
-                                                .weak(),
+                                            egui::RichText::new("Written by arrenkaetris").weak(),
                                         );
                                     }
                                     ui.small(

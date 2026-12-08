@@ -3,7 +3,6 @@ on:
   workflow_call:
     inputs:
       install_profile: {type: string, default: minimal}
-      download_mode: {type: string, default: cache-first}
       engine_repository: {type: string, required: true}
       engine_sha: {type: string, required: true}
       guide_repository: {type: string, required: true}
@@ -12,19 +11,18 @@ on:
       mode: {type: string, required: true}
       patcher_backend: {type: string, default: ody-patcher}
       plan_id: {type: string, required: true}
-      archive_cache_key: {type: string, default: ''}
-      artifact_repository: {type: string, default: ''}
     secrets:
       MODSYNC_SOURCE_TOKEN: {required: false}
-      ARTSTORE_READ_TOKEN: {required: false}
-      CACHE_ENCRYPTION_KEY: {required: false}
+      ARTIFACT_SEAL_KEY: {required: false}
+      GAME_SEED_RCLONE_CONF_B64: {required: false}
+      GAME_SEED_URL_K1: {required: false}
+      GAME_SEED_KEY_K1: {required: false}
+      GAME_SEED_SHA256_K1: {required: false}
+      GAME_SEED_URL_K2: {required: false}
+      GAME_SEED_KEY_K2: {required: false}
+      GAME_SEED_SHA256_K2: {required: false}
       DIAGNOSTICS_ENCRYPTION_KEY: {required: false}
       DIAGNOSTICS_ENCRYPTION_RECIPIENT: {required: false}
-      MOD_CACHE_BUCKET: {required: false}
-      MOD_CACHE_RCLONE_CONF_B64: {required: false}
-      MOD_CACHE_S3_READ_ACCESS_KEY_ID: {required: false}
-      MOD_CACHE_S3_READ_SECRET_ACCESS_KEY: {required: false}
-      MOD_CACHE_S3_ENDPOINT: {required: false}
 permissions: {contents: read, actions: read}
 jobs:
   install:
@@ -36,7 +34,6 @@ jobs:
       PATCHER_ENGINE: ${{ inputs.patcher_backend }}
       PLAN_ID: ${{ inputs.plan_id }}
       INSTALL_PROFILE: ${{ inputs.install_profile }}
-      DOWNLOAD_MODE: ${{ inputs.download_mode }}
       RUSTUP_TOOLCHAIN: 1.95.0
     steps:
       - name: Checkout owned CI
@@ -48,7 +45,7 @@ jobs:
       - name: Check install-stage credentials before materialization
         id: admission
         env:
-          CACHE_ENCRYPTION_KEY: ${{ secrets.CACHE_ENCRYPTION_KEY }}
+          ARTIFACT_SEAL_KEY: ${{ secrets.ARTIFACT_SEAL_KEY }}
           DIAGNOSTICS_ENCRYPTION_KEY: ${{ secrets.DIAGNOSTICS_ENCRYPTION_KEY }}
           DIAGNOSTICS_ENCRYPTION_RECIPIENT: ${{ vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT || secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
         run: python tools/modsync-ci/fullrun_contract.py check-credentials --stage install
@@ -65,7 +62,7 @@ jobs:
         env:
           ENGINE_SHA: ${{ inputs.engine_sha }}
           GUIDE_SHA: ${{ inputs.guide_sha }}
-          ARTSTORE_REPOSITORY: ${{ inputs.artifact_repository || github.repository }}
+          ARTSTORE_REPOSITORY: ${{ github.repository }}
         run: |
           python tools/modsync-ci/fullrun_stage.py identity --engine . --guides guide-input \
             --engine-sha "$ENGINE_SHA" --guide-sha "$GUIDE_SHA" --output "$RUNNER_TEMP/lane-evidence/identity.json"
@@ -80,7 +77,7 @@ jobs:
           DIAGNOSTICS_ENCRYPTION_RECIPIENT: ${{ vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT || secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
         run: |
           rustup toolchain install 1.95.0 --profile minimal
-          packages=(age 7zip 7zip-rar unrar megatools libarchive-tools pkg-config libssl-dev)
+          packages=(age zstd 7zip 7zip-rar unrar megatools libarchive-tools pkg-config libssl-dev)
           if [[ "$INSTALL_PROFILE" == exhaustive ]]; then packages+=(btrfs-progs); fi
           if [[ "$GAME" == k2 || "$PATCHER_ENGINE" != ody-patcher ]]; then
             sudo dpkg --add-architecture i386
@@ -107,6 +104,7 @@ jobs:
             python -m pip install pytesseract==0.3.13 Pillow==11.3.0
           fi
           python tools/modsync-ci/bootstrap_rclone.py --directory "$RUNNER_TEMP/rclone"
+          echo "$RUNNER_TEMP/rclone" >> "$GITHUB_PATH"
       - name: Install native GUI input libraries
         if: ${{ inputs.mode == 'gui' }}
         run: |
@@ -184,88 +182,41 @@ jobs:
           echo "root=$storage_root" >> "$GITHUB_OUTPUT"
           echo "image=$image" >> "$GITHUB_OUTPUT"
           df -h "$storage_root"
-      - name: Restore sealed game accelerator
-        id: game_cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: ${{ runner.temp }}/sealed/*.seal
-          key: game-${{ inputs.game }}-v1
-          restore-keys: steam-sealed-v3-excludingmovies-${{ inputs.game }}-Linux-
-      - name: Recover and verify the lane-local game baseline
+      - name: Restore base game installation
+        id: seed
         env:
-          GITHUB_TOKEN: ${{ github.token }}
-          ARTSTORE_READ_TOKEN: ${{ secrets.ARTSTORE_READ_TOKEN }}
-          CACHE_ENCRYPTION_KEY: ${{ secrets.CACHE_ENCRYPTION_KEY }}
-          LEGACY_REPOSITORY: ${{ inputs.artifact_repository }}
+          GAME_SEED_RCLONE_CONF_B64: ${{ secrets.GAME_SEED_RCLONE_CONF_B64 }}
+          GAME_SEED_URL_K1: ${{ inputs.game == 'k1' && secrets.GAME_SEED_URL_K1 || '' }}
+          GAME_SEED_KEY_K1: ${{ inputs.game == 'k1' && secrets.GAME_SEED_KEY_K1 || '' }}
+          GAME_SEED_SHA256_K1: ${{ inputs.game == 'k1' && (secrets.GAME_SEED_SHA256_K1 || vars.GAME_SEED_SHA256_K1) || '' }}
+          GAME_SEED_URL_K2: ${{ inputs.game == 'k2' && secrets.GAME_SEED_URL_K2 || '' }}
+          GAME_SEED_KEY_K2: ${{ inputs.game == 'k2' && secrets.GAME_SEED_KEY_K2 || '' }}
+          GAME_SEED_SHA256_K2: ${{ inputs.game == 'k2' && (secrets.GAME_SEED_SHA256_K2 || vars.GAME_SEED_SHA256_K2) || '' }}
         run: |
-          python tools/modsync-ci/fullrun_baseline.py --game "$GAME" \
-            --seal-dir "$RUNNER_TEMP/sealed" --game-dir "$FULLRUN_STORAGE_ROOT/game" \
-            --legacy-repository "$LEGACY_REPOSITORY" --consumer --required
+          python tools/modsync-ci/game_seed.py restore --game "$GAME" --game-dir "$FULLRUN_STORAGE_ROOT/game"
+          test -f "$FULLRUN_STORAGE_ROOT/game/chitin.key"
+          python tools/modsync-ci/game_cache.py inventory --game "$GAME" --game-dir "$FULLRUN_STORAGE_ROOT/game" \
+            --output "$RUNNER_TEMP/lane-evidence/game-inventory.json"
           python tools/modsync-ci/game_cache.py normalize-case --game "$GAME" --game-dir "$FULLRUN_STORAGE_ROOT/game" --label "$MODE"
-          rm -rf -- "$RUNNER_TEMP/sealed"
-      - name: Restore archive accelerator
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: ${{ runner.temp }}/mod-cache
-          key: ${{ inputs.archive_cache_key || 'mod-archives-' }}
-          restore-keys: mod-archives-
-      - name: Resolve exact K1 auxiliary cache identity
-        id: k1-public-key
-        if: inputs.game == 'k1'
-        run: |
-          python - <<'PYKEY'
-          import os,sys
-          from pathlib import Path
-          sys.path.insert(0,'tools/modsync-ci')
-          import fullrun_stage,k1_widescreen_inputs as inputs
-          applicable=(os.environ['GITHUB_REPOSITORY']=='arrenkaetris/ModSync.rs'
-              and fullrun_stage.native_k1_scope(Path('guide-input')))
-          with open(os.environ['GITHUB_OUTPUT'],'a') as output:
-              output.write('applicable='+str(applicable).lower()+'\n')
-              if applicable:
-                  identity='k1-widescreen-public-v1-'+inputs.PROFILE_SHA256+'-'+inputs.GALAXY_PROFILE_SHA256
-                  output.write('key='+identity+'\n')
-          PYKEY
-      - name: Restore exact K1 auxiliary cache independently of its producer
-        if: steps.k1-public-key.outputs.applicable == 'true'
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: ${{ runner.temp }}/mod-cache/k1-widescreen-inputs
-          key: ${{ steps.k1-public-key.outputs.key }}
       - name: Install the admitted full guide and require complete coverage
         id: installation
         env:
-          ARTSTORE_REPOSITORY: ${{ inputs.artifact_repository || github.repository }}
+          ARTSTORE_REPOSITORY: ${{ github.repository }}
           GITHUB_TOKEN: ${{ github.token }}
-          ARTSTORE_TOKEN: ${{ (!inputs.artifact_repository || inputs.artifact_repository == github.repository) && github.token || secrets.ARTSTORE_READ_TOKEN }}
-          CACHE_ENCRYPTION_KEY: ${{ secrets.CACHE_ENCRYPTION_KEY }}
-          RCLONE_CONFIG_MODCACHE_TYPE: s3
-          RCLONE_CONFIG_MODCACHE_PROVIDER: Cloudflare
-          RCLONE_CONFIG_MODCACHE_REGION: auto
-          RCLONE_CONFIG_MODCACHE_NO_CHECK_BUCKET: 'true'
-          RCLONE_CONFIG_MODCACHE_ACCESS_KEY_ID: ${{ (vars.MOD_CACHE_BUCKET || secrets.MOD_CACHE_BUCKET) && secrets.MOD_CACHE_S3_READ_ACCESS_KEY_ID || '' }}
-          RCLONE_CONFIG_MODCACHE_SECRET_ACCESS_KEY: ${{ (vars.MOD_CACHE_BUCKET || secrets.MOD_CACHE_BUCKET) && secrets.MOD_CACHE_S3_READ_SECRET_ACCESS_KEY || '' }}
-          RCLONE_CONFIG_MODCACHE_ENDPOINT: ${{ secrets.MOD_CACHE_S3_ENDPOINT || vars.MOD_CACHE_S3_ENDPOINT }}
-          MOD_CACHE_BUCKET: ${{ vars.MOD_CACHE_BUCKET || secrets.MOD_CACHE_BUCKET }}
-          MOD_CACHE_RCLONE_CONF_B64: ${{ secrets.MOD_CACHE_RCLONE_CONF_B64 }}
-          MOD_CACHE_REMOTE_PATH: ${{ vars.MOD_CACHE_REMOTE_PATH }}
+          ARTIFACT_SEAL_KEY: ${{ secrets.ARTIFACT_SEAL_KEY }}
         run: |
-          if [[ -n "${MOD_CACHE_RCLONE_CONF_B64:-}" || -z "${MOD_CACHE_BUCKET:-}" ]]; then
-            unset RCLONE_CONFIG_MODCACHE_TYPE RCLONE_CONFIG_MODCACHE_PROVIDER RCLONE_CONFIG_MODCACHE_REGION RCLONE_CONFIG_MODCACHE_NO_CHECK_BUCKET RCLONE_CONFIG_MODCACHE_ACCESS_KEY_ID RCLONE_CONFIG_MODCACHE_SECRET_ACCESS_KEY RCLONE_CONFIG_MODCACHE_ENDPOINT
-          fi
           backend_options=(--patcher-engine "$PATCHER_ENGINE")
           if [[ "$PATCHER_ENGINE" == holo-patcher ]]; then
             backend_options+=(--patcher "$RUNNER_TEMP/holopatcher-resources")
           fi
           python tools/modsync-ci/fullrun_stage.py install --engine . --guides guide-input \
             --game "$GAME" --mode "$MODE" --game-dir "$FULLRUN_STORAGE_ROOT/game" \
-            --cache "$RUNNER_TEMP/mod-cache" --work-dir "$FULLRUN_STORAGE_ROOT/lane-work" --output "$RUNNER_TEMP/lane-evidence" \
-            --prune-restored-object-cache --install-profile "$INSTALL_PROFILE" --download-mode "$DOWNLOAD_MODE" \
-            "${backend_options[@]}"
+            --work-dir "$FULLRUN_STORAGE_ROOT/lane-work" --output "$RUNNER_TEMP/lane-evidence" \
+            --install-profile "$INSTALL_PROFILE" "${backend_options[@]}"
       - name: Stage comparison manifests for the same-run comparison job
         if: steps.installation.outcome == 'success'
         env:
-          CACHE_ENCRYPTION_KEY: ${{ secrets.CACHE_ENCRYPTION_KEY }}
+          ARTIFACT_SEAL_KEY: ${{ secrets.ARTIFACT_SEAL_KEY }}
         run: |
           umask 077
           python tools/modsync-ci/patcher_comparison_artifacts.py stage \

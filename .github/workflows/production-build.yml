@@ -5,7 +5,7 @@ on:
       feature_sha: {type: string, required: true}
       modes: {type: string, default: '["cli","gui"]'}
     secrets:
-      CACHE_ENCRYPTION_KEY: {required: false}
+      ARTIFACT_SEAL_KEY: {required: false}
   workflow_dispatch:
     inputs:
       feature_sha:
@@ -69,7 +69,7 @@ jobs:
             python tools/modsync-ci/production_build.py produce --mode "$MODE" --output "$RUNNER_TEMP/production-publish"
       - name: Stage or seal application binary and provenance after credential-free build
         env:
-          CACHE_ENCRYPTION_KEY: ${{ secrets.CACHE_ENCRYPTION_KEY }}
+          ARTIFACT_SEAL_KEY: ${{ secrets.ARTIFACT_SEAL_KEY }}
           MODE: ${{ matrix.mode }}
         run: |
           umask 077

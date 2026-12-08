@@ -669,7 +669,7 @@ class GuiFinalTreeComparisonTests(unittest.TestCase):
             runner_temp.mkdir()
             with mock.patch.dict(os.environ, {"RUNNER_TEMP": str(runner_temp)}, clear=True), \
                  mock.patch.object(pca.evidence_receipt, "identity", return_value=ident):
-                # 1. Unsealed transport when CACHE_ENCRYPTION_KEY is absent.
+                # 1. Unsealed transport when ARTIFACT_SEAL_KEY is absent.
                 out_plain = root / "stage-plain"
                 res_plain = pca.stage_transport(export_dir, out_plain, {})
                 self.assertEqual(res_plain["encryption"], "none")
@@ -687,9 +687,9 @@ class GuiFinalTreeComparisonTests(unittest.TestCase):
                 pca.unpack_export(unpacked_plain / pca.PACK_NAME, restored_plain)
                 pca.export_documents(restored_plain)
 
-                # 2. Sealed transport when CACHE_ENCRYPTION_KEY is set.
+                # 2. Sealed transport when ARTIFACT_SEAL_KEY is set.
                 out_sealed = root / "stage-sealed"
-                res_sealed = pca.stage_transport(export_dir, out_sealed, {"CACHE_ENCRYPTION_KEY": "k" * 32})
+                res_sealed = pca.stage_transport(export_dir, out_sealed, {"ARTIFACT_SEAL_KEY": "k" * 32})
                 self.assertEqual(res_sealed["encryption"], "legacy-v1")
                 zip_sealed = root / "sealed.zip"
                 with zipfile.ZipFile(zip_sealed, "w") as zf:

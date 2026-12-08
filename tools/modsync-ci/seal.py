@@ -28,9 +28,9 @@ AGE_MAGIC = b"age-encryption.org/v1\n"
 
 
 def keys(salt):
-    secret = os.environ.get("CACHE_ENCRYPTION_KEY", "")
+    secret = os.environ.get("ARTIFACT_SEAL_KEY", "")
     if len(secret.encode()) < MIN_KEY_BYTES:
-        raise ValueError(f"CACHE_ENCRYPTION_KEY must contain at least {MIN_KEY_BYTES} bytes")
+        raise ValueError(f"ARTIFACT_SEAL_KEY must contain at least {MIN_KEY_BYTES} bytes")
     master = hashlib.pbkdf2_hmac("sha256", secret.encode(), salt, 200000)
     return (hmac.digest(master, b"encryption", "sha256").hex(),
             hmac.digest(master, b"authentication", "sha256"))
@@ -38,7 +38,7 @@ def keys(salt):
 
 def openssl(password, incoming, outgoing, decrypt=False):
     environment = dict(os.environ)
-    environment.pop("CACHE_ENCRYPTION_KEY", None)
+    environment.pop("ARTIFACT_SEAL_KEY", None)
     environment["MODSYNC_SEAL_PASSWORD"] = password
     command = ["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "200000",
                "-md", "sha256", "-pass", "env:MODSYNC_SEAL_PASSWORD"]
@@ -83,7 +83,7 @@ def age(incoming, outgoing, *, recipient=None, identity=None):
             raise ValueError("An offline age identity file is required")
         command.extend(["--decrypt", "--identity", str(identity)])
     environment = dict(os.environ)
-    environment.pop("CACHE_ENCRYPTION_KEY", None)
+    environment.pop("ARTIFACT_SEAL_KEY", None)
     environment.pop("DIAGNOSTICS_ENCRYPTION_KEY", None)
     return subprocess.Popen(command, stdin=incoming, stdout=outgoing,
                             stderr=subprocess.DEVNULL, env=environment)

@@ -183,7 +183,7 @@ class ProductionBuildOptionalEncryption(unittest.TestCase):
                 "GITHUB_REPOSITORY": pb.REPOSITORY,
                 "GITHUB_REF": "refs/heads/main",
                 "GITHUB_SHA": head,
-                "CACHE_ENCRYPTION_KEY": "k" * 32,
+                "ARTIFACT_SEAL_KEY": "k" * 32,
             }
             with mock.patch.object(pb, "recipe", side_effect=lambda m, root=None: orig_recipe(m, root=src)), \
                  mock.patch.dict(os.environ, env, clear=True):
@@ -200,9 +200,9 @@ class ProductionBuildOptionalEncryption(unittest.TestCase):
             ident = {"repository": pb.REPOSITORY, "ref": "refs/heads/main", "head_sha": head}
             env_no_key = {"GITHUB_REPOSITORY_ID": "101", "GITHUB_REPOSITORY_OWNER_ID": "202"}
             with mock.patch.dict(os.environ, env_no_key, clear=True):
-                with self.assertRaisesRegex(ValueError, "CACHE_ENCRYPTION_KEY"):
+                with self.assertRaisesRegex(ValueError, "ARTIFACT_SEAL_KEY"):
                     pb.fetch_once(api, ident, rec, "cli")
-            with mock.patch.dict(os.environ, {**env_no_key, "CACHE_ENCRYPTION_KEY": "k" * 32}, clear=True):
+            with mock.patch.dict(os.environ, {**env_no_key, "ARTIFACT_SEAL_KEY": "k" * 32}, clear=True):
                 fetched_bin, verified = pb.fetch_once(api, ident, rec, "cli")
             self.assertEqual(fetched_bin, binary)
             self.assertEqual(len(verified["ciphertext_sha256"]), 64)

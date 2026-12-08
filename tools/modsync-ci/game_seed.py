@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Restore a game from an encrypted seed archive when neither the Actions cache nor the backup artifact has it.
+"""Restore a game from an encrypted seed archive.
 
 The seed is a tar stream, compressed with zstd and encrypted with `openssl enc -aes-256-cbc -pbkdf2 -iter 200000`.
 It is hosted at a private URL and configured with repository secrets (GAME is the game id, uppercased):
   GAME_SEED_URL_<GAME>      https URL of the seed (required)
   GAME_SEED_KEY_<GAME>      passphrase for openssl (required)
   GAME_SEED_SHA256_<GAME>   SHA-256 of the downloaded file (optional; a mismatch fails the job)
+  GAME_SEED_RCLONE_CONF_B64 base64-encoded rclone config for rclone:// or rclone-parts:// URLs
 
-Command (a missing, unusable or failed seed is a ::warning:: and exit 0 so the caller falls through to SteamCMD;
+Command (a missing, unusable or failed seed is a ::warning:: and exit 0 unless checked by caller;
 only a SHA-256 mismatch exits 1):
   restore  download the seed, verify it, then stream openssl | zstd | tar into --game-dir; output restored=true
            only when chitin.key exists there afterwards
@@ -36,7 +37,7 @@ MIN_PATH_PARTS = 3
 MESSAGE_LIMIT = 300
 SHA256_LENGTH = 64
 HEX_DIGITS = frozenset("0123456789abcdef")
-RCLONE_CONF_ENV = "MOD_CACHE_RCLONE_CONF_B64"
+RCLONE_CONF_ENV = "GAME_SEED_RCLONE_CONF_B64"
 RCLONE_URL = re.compile(r"^(rclone|rclone-parts)://([A-Za-z0-9_-]+)/([^\s]+)$")
 MAX_CONF_BYTES = 64 * 1024
 
