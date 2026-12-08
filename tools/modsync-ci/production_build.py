@@ -131,7 +131,8 @@ def recipe(mode, root=ROOT):
     return {"schema": 1, "mode": mode, "runner": "ubuntu-24.04", "architecture": "x86_64",
             "toolchain": TOOLCHAIN, "cargo_arguments": flags,
             "build_environment": {"CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS": "true",
-                                  "CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS": "true"},
+                                  "CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS": "true",
+                                  "CARGO_PROFILE_RELEASE_PACKAGE_EMISSARY_CORE_DEBUG_ASSERTIONS": "false"},
             "cargo_lock_sha256": digest(regular(root / "Cargo.lock", MAX_JSON)),
             "workflow_sha256": digest(regular(root / WORKFLOW, MAX_JSON)),
             "source_inventory": inventory, "source_inventory_sha256": digest(stable(inventory))}

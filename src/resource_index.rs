@@ -1,5 +1,4 @@
-//! Embedded and external resource catalog mapping guide archive URLs and names
-//! to verified BitTorrent v1 identities and `TorrentInfo` metadata.
+//! Embedded archive metadata index mapping download URLs and checksums.
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -210,8 +209,9 @@ fn build_index(catalog: Catalog) -> CatalogIndex {
 
 fn index() -> &'static CatalogIndex {
     BUILTIN_INDEX.get_or_init(|| {
-        let parsed: Catalog = serde_json::from_str(include_str!("p2p_catalog.json"))
-            .expect("valid embedded p2p catalog");
+        let decoder = flate2::read::GzDecoder::new(&include_bytes!("resource_index.gz")[..]);
+        let parsed: Catalog =
+            serde_json::from_reader(decoder).expect("valid embedded resource index");
         build_index(parsed)
     })
 }

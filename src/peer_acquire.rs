@@ -115,8 +115,8 @@ impl PeerAcquire {
                 p2p::base64_decode(b64).context("TorrentInfo is not base64")?,
             )),
             None => {
-                let catalog_entry = crate::p2p_catalog::lookup_by_info_hash(info_hash)
-                    .or_else(|| crate::p2p_catalog::lookup_by_sha256(sha256));
+                let catalog_entry = crate::resource_index::lookup_by_info_hash(info_hash)
+                    .or_else(|| crate::resource_index::lookup_by_sha256(sha256));
                 Ok(catalog_entry.and_then(|e| p2p::base64_decode(&e.torrent_info).ok()))
             }
         }
@@ -172,8 +172,8 @@ impl Acquire for PeerAcquire {
             // filename when an encrypted opaque swarm entry is matched, else the checked
             // info dictionary's name or a sanitized magnet `dn`.
             None => {
-                let catalog_name = crate::p2p_catalog::lookup_by_info_hash(&precheck.info_hash)
-                    .or_else(|| crate::p2p_catalog::lookup_by_sha256(sha256))
+                let catalog_name = crate::resource_index::lookup_by_info_hash(&precheck.info_hash)
+                    .or_else(|| crate::resource_index::lookup_by_sha256(sha256))
                     .map(|entry| entry.name.clone())
                     .filter(|name| safe_component_name(name));
                 let name = match (catalog_name, &checked) {
@@ -325,7 +325,7 @@ impl Acquire for PeerAcquire {
         });
         let catalog_entry = matching_peer
             .is_none()
-            .then(|| crate::p2p_catalog::lookup_by_sha256(sha256))
+            .then(|| crate::resource_index::lookup_by_sha256(sha256))
             .flatten();
         let Some(magnet) = matching_peer.or_else(|| catalog_entry.map(|e| e.magnet.as_str()))
         else {

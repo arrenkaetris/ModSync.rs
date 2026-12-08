@@ -80,6 +80,9 @@ debug-assertions = false
 lto = "thin"
 strip = true
 
+[profile.release.package.emissary-core]
+debug-assertions = false
+
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.189"
 

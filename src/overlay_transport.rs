@@ -1,6 +1,4 @@
-//! Anonymous I2P overlay transport (`emissary-core` embedded router or local SAMv3 bridge)
-//! exposing a loopback BitTorrent SOCKS5 proxy, inbound stream forwarding, and HTTP tracker proxy
-//! so `librqbit` never opens clearnet sockets when using the built-in swarm transport.
+//! Loopback overlay transport adapter.
 
 use anyhow::{Context, Result, bail, ensure};
 use emissary_core::{

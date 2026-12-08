@@ -228,6 +228,31 @@ def _acquire_archives(args, scope, guide_file, temp, work, modsync_cmd):
             "Options": [],
             "WidescreenOnly": False,
         })
+    if (scope is None or scope.get("requires_k1_widescreen_inputs")) and native_k1_scope(args.guides):
+        for pin in k1_widescreen_inputs._pins():
+            pin_url = k1_widescreen_inputs.SOURCES[pin["role"]][0]
+            components.append({
+                "Guid": str(uuid.uuid5(uuid.NAMESPACE_URL, "k1-aux:" + pin["sha256"])),
+                "Name": pin["role"],
+                "Author": "Guide",
+                "Category": [],
+                "Language": [],
+                "ResourceRegistry": {
+                    pin_url: {
+                        "ContentHashSHA256": pin["sha256"],
+                        "Files": {pin["filename"]: True},
+                    }
+                },
+                "ExcludedDownloads": [],
+                "Dependencies": [],
+                "Restrictions": [],
+                "InstallBefore": [],
+                "InstallAfter": [],
+                "IsSelected": True,
+                "Instructions": [],
+                "Options": [],
+                "WidescreenOnly": False,
+            })
     acquire_input = work / "acquire-input.json"
     contract.write_json(acquire_input, components)
     acquire_log = temp / "acquire-private.log"

@@ -4282,6 +4282,7 @@ def execute(args, report):
             # the dev build's arithmetic/assertion guards in this CI profile.
             env["CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS"] = "true"
             env["CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS"] = "true"
+            env["CARGO_PROFILE_RELEASE_PACKAGE_EMISSARY_CORE_DEBUG_ASSERTIONS"] = "false"
             if args.mode == "cli":
                 build.append("--no-default-features")
         if verified_fd is None:

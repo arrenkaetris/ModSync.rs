@@ -504,7 +504,7 @@ fn plan_url(
     let mut planned_items: Vec<(Option<String>, Option<Source>)> = Vec::new();
     if keys.is_empty() {
         if authored_peer.is_none() && options.peer_mode != PeerMode::Off {
-            let catalog_entries = crate::p2p_catalog::lookup_url(url);
+            let catalog_entries = crate::resource_index::lookup_url(url);
             if !catalog_entries.is_empty() && (catalog_entries.len() == 1 || expected.is_none()) {
                 let mut catalog_names: Vec<String> = Vec::new();
                 for entry in &catalog_entries {
@@ -542,7 +542,7 @@ fn plan_url(
             let peer = authored_peer.clone().or_else(|| {
                 (options.peer_mode != PeerMode::Off)
                     .then(|| {
-                        crate::p2p_catalog::lookup_target(url, Some(&name), expected.as_deref())
+                        crate::resource_index::lookup_target(url, Some(&name), expected.as_deref())
                     })
                     .flatten()
                     .map(|entry| Source::Peer {

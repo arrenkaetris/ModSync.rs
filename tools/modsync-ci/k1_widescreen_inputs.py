@@ -289,6 +289,24 @@ def _publisher(pin, target):
     raise InputError("publisher-resolution-limit")
 
 
+def _report(path, report):
+    body = (json.dumps(report, indent=2, sort_keys=True) + "\n").encode()
+    _require(len(body) <= 128 * 1024, "report-size-bound")
+    _directory(path.parent)
+    _path(path)
+    descriptor, name = tempfile.mkstemp(prefix=".k1-report-", dir=path.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(body)
+            output.flush()
+            os.fsync(output.fileno())
+        _path(path)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def ensure(archives_root: Path, cache_root: Path, report_path: Path, *, remote=True,
            cache_only=False, download_mode='cache-first') -> dict:
     """Return a bounded report; callers must require report['ok'] before install.

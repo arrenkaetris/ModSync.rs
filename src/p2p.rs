@@ -312,7 +312,7 @@ async fn i2p_session_configured(
     peer_opts: Option<librqbit::PeerConnectionOptions>,
     disable_upload: bool,
     concurrent_init_limit: Option<usize>,
-    bridge: &crate::i2p::I2pLoopbackBridge,
+    bridge: &crate::overlay_transport::I2pLoopbackBridge,
 ) -> Result<std::sync::Arc<Session>> {
     let trackers: HashSet<reqwest::Url> = bridge
         .local_trackers()
@@ -1876,7 +1876,7 @@ fn fetch_authored_inner(
         .torrent_info
         .map(|info| check_torrent_info(info, &magnet.info_hash))
         .transpose()?;
-    let cipher = crate::p2p_catalog::lookup_by_info_hash(&magnet.info_hash)
+    let cipher = crate::resource_index::lookup_by_info_hash(&magnet.info_hash)
         .filter(|entry| entry.encrypted)
         .map(|entry| derive_p2p_cipher(&entry.sha256))
         .transpose()?;
@@ -2472,7 +2472,7 @@ fn share_authored_observed(
                 (ShareTransport::Direct { upload_bps, share_root, .. }, _) => {
                     if use_i2p_transport(&[]) {
                         let netdb_dir = share_root.parent().map(|p| p.join("i2p-netdb"));
-                        let bridge = crate::i2p::I2pLoopbackBridge::start(netdb_dir).await?;
+                        let bridge = crate::overlay_transport::I2pLoopbackBridge::start(netdb_dir).await?;
                         active_trackers = bridge.local_trackers().to_vec();
                         let sess = i2p_session_configured(
                             folder.clone(),
@@ -2499,7 +2499,7 @@ fn share_authored_observed(
                 (ShareTransport::Proxied(_), None) => anyhow::bail!("No proxy"),
             };
             let result = async {
-                let cipher_storage = match (&info, crate::p2p_catalog::lookup_by_info_hash(&magnet.info_hash)) {
+                let cipher_storage = match (&info, crate::resource_index::lookup_by_info_hash(&magnet.info_hash)) {
                     (Some(checked), Some(entry)) if entry.encrypted => {
                         derive_p2p_cipher(&entry.sha256).ok().map(|c| {
                             librqbit::storage::StorageFactoryExt::boxed(
@@ -3290,7 +3290,7 @@ impl librqbit::storage::TorrentStorage for ReadOnlyFileStorage {
 pub struct DirectPeerSession {
     root: tempfile::TempDir,
     runtime: tokio::runtime::Runtime,
-    _i2p: Option<crate::i2p::I2pLoopbackBridge>,
+    _i2p: Option<crate::overlay_transport::I2pLoopbackBridge>,
     i2p_trackers: Vec<String>,
     session: Arc<Session>,
     fd_pool: Arc<ReadOnlyFdPool>,
@@ -3310,7 +3310,7 @@ impl DirectPeerSession {
         let (i2p, i2p_trackers, session) = runtime.block_on(async {
             if use_i2p_transport(&policy.extra_peers) {
                 let netdb_dir = policy.share_root.parent().map(|p| p.join("i2p-netdb"));
-                let bridge = crate::i2p::I2pLoopbackBridge::start(netdb_dir).await?;
+                let bridge = crate::overlay_transport::I2pLoopbackBridge::start(netdb_dir).await?;
                 let trk = bridge.local_trackers().to_vec();
                 let sess = i2p_session_configured(
                     root.path().to_path_buf(),
@@ -3415,7 +3415,7 @@ impl DirectPeerSession {
             .torrent_info
             .map(|bytes| check_torrent_info(bytes, &magnet.info_hash))
             .transpose()?;
-        let cipher = crate::p2p_catalog::lookup_by_info_hash(&magnet.info_hash)
+        let cipher = crate::resource_index::lookup_by_info_hash(&magnet.info_hash)
             .filter(|entry| entry.encrypted)
             .map(|entry| derive_p2p_cipher(&entry.sha256))
             .transpose()?;
@@ -3484,7 +3484,7 @@ impl DirectPeerSession {
             type ProgressSnapshot = (u64, Option<u64>, Option<u32>);
             let mut last_activity = u64::MAX;
             let mut last_change = std::time::Instant::now();
-            let mut retried_stall = false;
+            let mut stall_retries = 0u8;
             let mut last_reported: Option<(ProgressSnapshot, std::time::Instant)> = None;
             let transfer_res: Result<()> = loop {
                 let stats = handle.stats();
@@ -3521,10 +3521,11 @@ impl DirectPeerSession {
                     last_activity = activity;
                     last_change = std::time::Instant::now();
                 } else if activity > 0
-                    && !retried_stall
-                    && last_change.elapsed() >= Duration::from_secs(90)
+                    && stall_retries < 2
+                    && last_change.elapsed() >= Duration::from_secs(150)
                 {
                     let _ = session.delete(handle.id().into(), false).await;
+                    tokio::time::sleep(Duration::from_secs(2)).await;
                     let retry_add = match &torrent_bytes {
                         Some(bytes) => AddTorrent::from_bytes(bytes.clone()),
                         None => AddTorrent::from_url(authored.magnet),
@@ -3540,7 +3541,7 @@ impl DirectPeerSession {
                             break Err(PeerUnavailable::Stalled.into());
                         }
                     };
-                    retried_stall = true;
+                    stall_retries += 1;
                     last_change = std::time::Instant::now();
                     continue;
                 } else if last_change.elapsed() >= stall_timeout {
@@ -3628,7 +3629,7 @@ impl DirectPeerSession {
                 }
             };
             let _ = &sha_owned;
-            let cipher = crate::p2p_catalog::lookup_by_info_hash(&magnet.info_hash)
+            let cipher = crate::resource_index::lookup_by_info_hash(&magnet.info_hash)
                 .filter(|entry| entry.encrypted)
                 .and_then(|entry| derive_p2p_cipher(&entry.sha256).ok());
             let Ok(meta) = std::fs::symlink_metadata(&path_owned) else {
@@ -3687,11 +3688,11 @@ pub fn cli_seed_catalog(
     );
     let cancelled = stop_signal_flag()?;
     let external_catalog = catalog_path
-        .map(crate::p2p_catalog::load_catalog_file)
+        .map(crate::resource_index::load_catalog_file)
         .transpose()?;
-    let entries: &[crate::p2p_catalog::CatalogEntry] = match &external_catalog {
+    let entries: &[crate::resource_index::CatalogEntry] = match &external_catalog {
         Some(cat) => &cat.entries,
-        None => crate::p2p_catalog::entries(),
+        None => crate::resource_index::entries(),
     };
 
     let mut items = Vec::new();
@@ -3783,7 +3784,7 @@ pub fn cli_seed_catalog(
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(async {
         let (_i2p_guard, session, all_trackers) = if use_i2p {
-            let bridge = crate::i2p::I2pLoopbackBridge::start(netdb_dir).await?;
+            let bridge = crate::overlay_transport::I2pLoopbackBridge::start(netdb_dir).await?;
             let trk = bridge.local_trackers().to_vec();
             let sess = i2p_session_configured(
                 session_root.path().to_path_buf(),
