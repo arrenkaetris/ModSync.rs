@@ -196,22 +196,14 @@ Destination = "&lt;&lt;gameDirectory&gt;&gt;/Override"</code></pre>
 </section>
 
 <section id="links">
-<h2>Step 5: Add download links, checksums and torrent info</h2>
+<h2>Step 5: Add download links and checksums</h2>
 <p>Each archive gets a <code>ResourceRegistry</code> entry, keyed by its download URL. Record the archive's SHA-256 so that downloads can be checked against it. To get the hash, run one of these on the archive you uploaded:</p>
 <pre class="code" data-lang="Terminal" tabindex="0"><code>Get-FileHash -Algorithm SHA256 example-texture-pack.zip     # Windows PowerShell
 sha256sum example-texture-pack.zip                         # macOS and Linux</code></pre>
 <p>Then add the entry inside the mod's block. This excerpt belongs to the Example Texture Pack component:</p>
 <pre class="code" data-lang="TOML" tabindex="0"><code>[thisMod.ResourceRegistry."https://example.org/files/example-texture-pack.zip"]
 ContentHashSHA256 = "&lt;64 hex characters from the hash command&gt;"</code></pre>
-<p>If you also share the exact archive by BitTorrent, run <code>torrent-seed</code> on that same file. It prints a magnet link, the SHA-256 and torrent info, then keeps seeding until you press Ctrl+C:</p>
-<pre class="code" data-lang="Terminal" tabindex="0"><code>modsync torrent-seed example-texture-pack.zip --tracker &lt;http-announce-url&gt;</code></pre>
-<p>Record the values in the same registry entry. <code>Magnet</code> and <code>ContentHashSHA256</code> are needed for peer downloads; <code>TorrentInfo</code> is optional, and lets ModSync check the torrent against the archive.</p>
-<pre class="code" data-lang="TOML" tabindex="0"><code>[thisMod.ResourceRegistry."https://example.org/files/example-texture-pack.zip"]
-ContentHashSHA256 = "&lt;64 hex characters&gt;"
-Magnet = "magnet:?xt=urn:btih:&lt;from torrent-seed&gt;"
-TorrentInfo = "&lt;base64 from torrent-seed&gt;"</code></pre>
-<p>By default, peer traffic goes through a SOCKS5 proxy, so peers see the proxy's address rather than yours, and the command fails if no working proxy is found. <code>--no-proxy</code> connects directly, which shows your IP address to peers.</p>
-<div class="note"><p><strong>Hash the exact file you share.</strong> If you repack the archive, its hash and magnet link change. Update the guide whenever the file changes.</p></div>
+<div class="note"><p><strong>Hash the exact file you publish.</strong> If you repack the archive, its hash changes. Update the guide whenever the file changes.</p></div>
 </section>
 
 <section id="test">
@@ -239,7 +231,7 @@ modsync convert --stdin --format yaml &lt; guide.json</code></pre>
 <section id="publish">
 <h2>Step 8: Publish</h2>
 <p>The instruction file belongs to the build you publish. Put it in the same folder as the build's mods and documentation, not inside ModSync's own program folder. Players load it in ModSync, either with <strong>Load guide</strong> in the desktop or with <code>--input</code> on the command line. They never need to edit it.</p>
-<p>Publish the file as it is. Leave out your test folders, and do not ask players to change any paths, because the placeholders make the same file work on every computer. Keep each archive's download link, SHA-256 and torrent values together in the file so that downloads can be checked.</p>
+<p>Publish the file as it is. Leave out your test folders, and do not ask players to change any paths, because the placeholders make the same file work on every computer. Keep each archive's download link and SHA-256 together in the file so that downloads can be checked.</p>
 </section>
 
 <section id="checklist">
@@ -252,7 +244,6 @@ modsync convert --stdin --format yaml &lt; guide.json</code></pre>
 <li><code>Destination</code> is left out for <code>Extract</code>, <code>Choose</code> and <code>Delete</code>.</li>
 <li>Every drafted component has been reviewed, and no draft is left blocked.</li>
 <li>Every archive has a download link and a <code>ContentHashSHA256</code> that matches the file you upload.</li>
-<li>Torrent values, if any, come from <code>torrent-seed</code> on that exact archive.</li>
 <li><code>modsync validate --json</code> runs clean against empty stand-in folders, and <code>modsync conflicts</code> shows no conflict you did not intend.</li>
 <li>The file is saved in the format you publish, and it validates after conversion.</li>
 </ul>

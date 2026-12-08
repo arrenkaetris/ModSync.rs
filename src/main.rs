@@ -411,64 +411,51 @@ enum Action {
         #[arg(long)]
         max_expanded_bytes: Option<u64>,
     },
-    /// Fetch one content-addressed archive from a BitTorrent swarm through a SOCKS5 proxy.
+    #[command(hide = true)]
     TorrentDownload {
         magnet: String,
         output: PathBuf,
-        /// Coordinate nested outputs with installation/maintenance of this root.
         #[arg(long)]
         source_dir: Option<PathBuf>,
-        /// Required content identity; the torrent is discarded on mismatch.
         #[arg(long)]
         sha256: String,
-        /// Known seeder address from torrent-seed; repeat for fallbacks. Dialed through the proxy.
         #[arg(long)]
         peer: Vec<std::net::SocketAddr>,
-        /// Optional expanded-byte budget for the integrity check.
         #[arg(long)]
         max_expanded_bytes: Option<u64>,
-        /// Authored info dictionary (base64), from the guide's TorrentInfo or torrent-seed's torrentInfo.
         #[arg(long)]
         torrent_info: Option<String>,
         #[command(flatten)]
         proxy: TorrentProxyArgs,
     },
-    /// Validate and seed one archive until Ctrl+C; prints its magnet and SHA-256.
+    #[command(hide = true)]
     TorrentSeed {
         archive: PathBuf,
-        /// Optional tracker announce URL; repeat to add fallbacks. Only http(s) trackers are used through the proxy.
         #[arg(long)]
         tracker: Vec<String>,
-        /// Share under this authored magnet instead of creating a new torrent.
         #[arg(long)]
         authored_magnet: Option<String>,
-        /// Authored info dictionary (base64) to serve as is; needs --authored-magnet.
         #[arg(long)]
         torrent_info: Option<String>,
         #[command(flatten)]
         proxy: TorrentProxyArgs,
     },
-    /// Validate and seed a directory of content-addressed catalog objects read-only until Ctrl+C.
+    #[command(hide = true)]
     TorrentSeedCatalog {
         #[arg(long)]
         objects_dir: PathBuf,
-        /// Optional catalog JSON file path (defaults to the embedded catalog).
         #[arg(long)]
         catalog: Option<PathBuf>,
-        /// TCP/UDP BitTorrent and DHT listen port.
         #[arg(long, default_value_t = 51413)]
         listen_port: u16,
-        /// Upload cap in KiB/s (0 = unlimited).
         #[arg(long, default_value_t = 0)]
         upload_kibps: u32,
-        /// Maximum concurrent torrent verification workers on startup.
         #[arg(long, default_value_t = 8)]
         concurrent_init: usize,
-        /// Optional additional tracker announce URLs.
         #[arg(long)]
         tracker: Vec<String>,
     },
-    /// Verify a local archive against an authored magnet and optional TorrentInfo without networking.
+    #[command(hide = true)]
     TorrentInspect {
         archive: PathBuf,
         magnet: String,
@@ -497,7 +484,7 @@ enum Action {
     /// Report the provider selected for an HTTP(S) URL without downloading it.
     DownloadProvider { url: String },
     /// Plan and run the selected-guide acquisition for every selected component with
-    /// resources: existing/Origin/Peer sources, optional recording and FOMOD follow-ups.
+    /// resources, optional recording and FOMOD follow-ups.
     FetchDownloads {
         #[arg(long)]
         input: PathBuf,
@@ -540,8 +527,7 @@ enum Action {
         /// Per-invocation CA for isolated loopback HTTPS archive probes.
         #[arg(long, hide = true)]
         extra_ca_file: Option<PathBuf>,
-        /// Overrides the stored peerMode; peerSharing=false always wins regardless.
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, hide = true)]
         peer_mode: Option<PeerModeArg>,
         /// Existing scratch folder outside the game and mod trees (defaults to system temp).
         #[arg(long)]

@@ -388,13 +388,11 @@ Destination = "&lt;&lt;kotorDirectory&gt;&gt;/Override/Sample"</code></pre>
 
 <section id="archives">
 <h2>Archive and download fields</h2>
-<p>Download information lives in <code>ResourceRegistry</code>, a map keyed by download URL. Each entry is an object with the fields below. Only the first three are needed for peer sharing, and the hash also lets ModSync check a download.</p>
+<p>Download information lives in <code>ResourceRegistry</code>, a map keyed by download URL. Each entry is an object with the fields below, and the SHA-256 hash lets ModSync verify every download.</p>
 <div class="table"><table>
 <thead><tr><th>Key</th><th>Type</th><th>Meaning</th></tr></thead>
 <tbody>
-<tr><td><code>ContentHashSHA256</code></td><td>64 hexadecimal digits</td><td>The expected SHA-256 of the archive. A download that does not match is not accepted. Peer sharing also requires it.</td></tr>
-<tr><td><code>Magnet</code></td><td>text starting <code>magnet:?xt=urn:btih:</code></td><td>A BitTorrent magnet link for the same archive. Used with <code>ContentHashSHA256</code> for peer downloads. Without the hash, peers are not used.</td></tr>
-<tr><td><code>TorrentInfo</code></td><td>base64 text</td><td>The torrent's metadata. ModSync checks it against the magnet link's hash. Optional when the magnet link carries a display name.</td></tr>
+<tr><td><code>ContentHashSHA256</code></td><td>64 hexadecimal digits</td><td>The expected SHA-256 of the archive. A download that does not match is not accepted.</td></tr>
 <tr><td><code>Files</code></td><td>map of filename to <code>true</code>, <code>false</code> or <code>null</code></td><td>Which files from a download page to use. <code>false</code> excludes a file. <code>true</code> or <code>null</code> allows it.</td></tr>
 <tr><td><code>FileSize</code></td><td>number</td><td>The file's size in bytes. Legacy entries use <code>0</code>.</td></tr>
 <tr><td><code>ContentKey</code>, <code>MetadataHash</code></td><td>text</td><td>Identity values for the entry. Legacy entries get a SHA-1 of the URL.</td></tr>
@@ -408,10 +406,9 @@ Name = "Sample textures"
 
 [thisMod.ResourceRegistry."https://example.com/sample-textures"]
 ContentHashSHA256 = "0000000000000000000000000000000000000000000000000000000000000000"
-Magnet = "magnet:?xt=urn:btih:0000000000000000000000000000000000000000&amp;dn=sample.zip"
 Files = { "sample.zip" = true }</code></pre>
 <p>The older <code>ModLink</code> and <code>ModLinkFilenames</code> component keys still load. They are merged into <code>ResourceRegistry</code>, and newer entries take precedence.</p>
-<div class="note warn"><p><strong>Placeholder values above are examples.</strong> A real hash must be the SHA-256 of the actual archive, and a real magnet link must carry the torrent's own hash.</p></div>
+<div class="note warn"><p><strong>Placeholder values above are examples.</strong> A real hash must be the SHA-256 of the actual archive.</p></div>
 </section>
 
 <section id="paths">
@@ -431,7 +428,6 @@ Files = { "sample.zip" = true }</code></pre>
 <li><strong>Wildcards.</strong> <code>*</code> (any run of characters) and <code>?</code> (one character) work in <code>Source</code> for the file actions. They are refused in <code>Destination</code>, in a <code>Rename</code> file name, and in a <code>Patcher</code> Source. Square brackets are not allowed in Destination paths.</li>
 <li><strong>Always refused.</strong> Absolute paths, drive letters (a colon in any part), <code>..</code> parts, the characters <code>&lt; &gt; | "</code>, parts ending in a space or a dot, and Windows device names: <code>CON</code>, <code>PRN</code>, <code>AUX</code>, <code>NUL</code>, <code>CONIN$</code>, <code>CONOUT$</code>, and <code>COM</code> or <code>LPT</code> followed by 0 to 9 (including the superscript digits 1, 2 and 3).</li>
 <li><strong>Links and special files.</strong> A path that passes through a symbolic link is refused, and so is a special file as a source. The game folder and the mod folder must not overlap, and neither can be a drive root.</li>
-<li><strong>Download staging.</strong> A path into a Peer download staging folder (named <code>.peer-...part</code>) inside the mod folder is refused.</li>
 </ul>
 </section>
 

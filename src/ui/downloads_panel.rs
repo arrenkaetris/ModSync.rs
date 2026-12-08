@@ -10,7 +10,7 @@ use modsync::{
     acquisition::{AcquisitionEvent, ManualReason, Phase, SkipReason, SourceKind},
     download_hosts::Provider,
     download_orchestrator::{
-        AcquisitionPlan, FomodFollowups, PeerMode, RecordSummary, RunReport, TargetStatus,
+        AcquisitionPlan, FomodFollowups, RecordSummary, RunReport, TargetStatus,
     },
 };
 use std::{
@@ -277,14 +277,9 @@ impl Panel {
                     ));
                 }
                 self.header.push(format!(
-                    "{} archive targets planned, {} skipped before transfer; peer mode {}",
+                    "{} archive targets planned, {} skipped before transfer",
                     plan.targets.len(),
                     plan.skipped.len(),
-                    match plan.peer_mode {
-                        PeerMode::Off => "Off",
-                        PeerMode::Race => "Race",
-                        PeerMode::Fallback => "Fallback",
-                    }
                 ));
                 let name = |guid: &str| names.get(guid).cloned().unwrap_or_else(|| guid.into());
                 self.rows = plan
@@ -572,9 +567,92 @@ impl Panel {
         }
     }
 
+    fn source_stats(&self) -> Option<String> {
+        let mut active_mirror = 0usize;
+        let mut active_host = 0usize;
+        let mut done_mirror = 0usize;
+        let mut done_host = 0usize;
+        let mut done_local = 0usize;
+        let mut bytes_mirror = 0u64;
+        let mut bytes_host = 0u64;
+        for row in &self.rows {
+            if let Some(outcome) = &row.outcome
+                && outcome.status == TargetStatus::Completed
+            {
+                match outcome.source {
+                    Some(SourceKind::Peer) => done_mirror += 1,
+                    Some(SourceKind::Origin(_)) => done_host += 1,
+                    Some(SourceKind::Existing) => done_local += 1,
+                    _ => {}
+                }
+            }
+            for src in &row.sources {
+                let bytes = src.bytes.unwrap_or(0);
+                match (src.kind, &src.phase) {
+                    (SourceKind::Peer, RowPhase::Transferring) => {
+                        active_mirror += 1;
+                        bytes_mirror = bytes_mirror.saturating_add(bytes);
+                    }
+                    (SourceKind::Origin(_), RowPhase::Transferring) => {
+                        active_host += 1;
+                        bytes_host = bytes_host.saturating_add(bytes);
+                    }
+                    (SourceKind::Peer, RowPhase::Completed) => {
+                        if row.outcome.is_none() {
+                            done_mirror += 1;
+                        }
+                        bytes_mirror = bytes_mirror.saturating_add(bytes);
+                    }
+                    (SourceKind::Origin(_), RowPhase::Completed) => {
+                        if row.outcome.is_none() {
+                            done_host += 1;
+                        }
+                        bytes_host = bytes_host.saturating_add(bytes);
+                    }
+                    (SourceKind::Existing, RowPhase::Completed) if row.outcome.is_none() => {
+                        done_local += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut parts = Vec::new();
+        if active_mirror > 0 || done_mirror > 0 {
+            let mut seg = format!("mirror network: {done_mirror} done");
+            if active_mirror > 0 {
+                seg.push_str(&format!(", {active_mirror} active"));
+            }
+            if bytes_mirror > 0 {
+                seg.push_str(&format!(" ({})", size(bytes_mirror)));
+            }
+            parts.push(seg);
+        }
+        if active_host > 0 || done_host > 0 {
+            let mut seg = format!("direct host: {done_host} done");
+            if active_host > 0 {
+                seg.push_str(&format!(", {active_host} active"));
+            }
+            if bytes_host > 0 {
+                seg.push_str(&format!(" ({})", size(bytes_host)));
+            }
+            parts.push(seg);
+        }
+        if done_local > 0 {
+            parts.push(format!("local: {done_local}"));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(format!("Sources — {}", parts.join(" | ")))
+        }
+    }
+
     pub fn show(&self, ui: &mut egui::Ui) -> Option<Action> {
         let mut action = None;
         ui.label(egui::RichText::new(self.status()).strong());
+        if let Some(stats) = self.source_stats() {
+            ui.label(stats);
+        }
         for line in &self.header {
             ui.label(line);
         }
@@ -657,7 +735,7 @@ impl SourceRow {
         };
         let peers = self
             .peers
-            .map(|p| format!(", {p} peers"))
+            .map(|p| format!(", {p} sources"))
             .unwrap_or_default();
         match &self.phase {
             RowPhase::Resolving => "resolving".into(),
@@ -805,18 +883,16 @@ impl TargetRow {
 
 fn source_text(kind: SourceKind) -> String {
     match kind {
-        SourceKind::Existing => "Existing file".into(),
-        SourceKind::Origin(provider) => format!(
-            "Origin ({})",
-            match provider {
-                Provider::Direct => "direct HTTPS",
-                Provider::Nexus => "Nexus Mods",
-                Provider::DeadlyStream => "DeadlyStream",
-                Provider::Mega => "MEGA",
-                Provider::GameFront => "GameFront",
-            }
-        ),
-        SourceKind::Peer => "Peer".into(),
+        SourceKind::Existing => "Local".into(),
+        SourceKind::Origin(provider) => match provider {
+            Provider::Direct => "Direct HTTPS",
+            Provider::Nexus => "Nexus Mods",
+            Provider::DeadlyStream => "DeadlyStream",
+            Provider::Mega => "MEGA",
+            Provider::GameFront => "GameFront",
+        }
+        .into(),
+        SourceKind::Peer => "Mirror network".into(),
         SourceKind::Manual => "Manual".into(),
     }
 }

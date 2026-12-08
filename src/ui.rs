@@ -1747,35 +1747,33 @@ impl App {
     }
 
     fn peer_settings_content(&mut self, ui: &mut egui::Ui) {
-        ui.label("Peer sharing defaults to Race: Origin and Peer compete. Peer transfers use public proxies only and fail closed if no proxy works.");
-        ui.label("When enabled, discovery can fetch public proxy and tracker lists. Sharing Off prevents peer discovery and transfers. Changes apply to the next run. Each run reads saved settings; refresh here after edits outside the app.");
         if let Some(error) = &self.peer_view.error {
             ui.colored_label(egui::Color32::RED, error);
         }
         if self.peer_view.receiver.is_some() {
-            ui.label("Reading or saving peer settings…");
-        }
-        if ui
-            .add_enabled(
-                self.receiver.is_none() && self.peer_view.receiver.is_none(),
-                egui::Button::new("Refresh peer settings"),
-            )
-            .clicked()
-        {
-            self.request_peer_settings(Vec::new());
+            ui.label("Updating network options…");
         }
         let Some(mut settings) = self.peer_view.settings.clone().filter(|_| {
             self.peer_view.directory.as_deref() == Some(self.profile_directory.as_str())
         }) else {
             return;
         };
-        ui.collapsing("Peer-sharing settings", |ui| {
+        let allow_resume = (self.receiver.is_none()
+            || matches!(self.job, Job::Download | Job::NxmDownload | Job::Fetch))
+            && self.sharing_continuation.is_none()
+            && self.peer_view.receiver.is_none()
+            && self.peer_view.queued.is_empty()
+            && !self.fomod_pending()
+            && self
+                .maintenance
+                .resume_allowed(&self.input_stamp, self.sharing.requires_manual_resume());
+        ui.collapsing("Network options", |ui| {
             let mut changes = Vec::new();
             ui.add_enabled_ui(
                 self.receiver.is_none() && self.peer_view.receiver.is_none(),
                 |ui| {
                     if ui
-                        .checkbox(&mut settings.sharing, "Sharing enabled")
+                        .checkbox(&mut settings.sharing, "Use mirror network")
                         .changed()
                     {
                         changes.push((
@@ -1788,8 +1786,8 @@ impl App {
                         ui.label("Mode:");
                         for (mode, label) in [
                             (modsync::p2p::PeerMode::Off, "Off"),
-                            (modsync::p2p::PeerMode::Race, "Race"),
-                            (modsync::p2p::PeerMode::Fallback, "Fallback"),
+                            (modsync::p2p::PeerMode::Fallback, "Auto"),
+                            (modsync::p2p::PeerMode::Race, "Concurrent"),
                         ] {
                             ui.radio_value(&mut settings.mode, mode, label);
                         }
@@ -1803,7 +1801,7 @@ impl App {
                         changes.push(("peerMode".to_owned(), serde_json::json!(mode)));
                     }
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("Completed-sharing upload cap (KiB/s):");
+                        ui.label("Upload cap (KiB/s):");
                         if ui
                             .add(
                                 egui::DragValue::new(&mut settings.upload_kibps)
@@ -1820,17 +1818,12 @@ impl App {
                     });
                 },
             );
-            ui.label(format!(
-                "Effective mode: {:?}. Upload cap: {} KiB/s (minimum 16).",
-                settings.effective_mode(),
-                settings.upload_kibps.max(16)
-            ));
             if ui
                 .add_enabled(
                     self.peer_view.receiver.is_none(),
                     egui::Checkbox::new(
                         &mut settings.keep_sharing,
-                        "Keep sharing verified completed archives",
+                        "Keep background transfers active",
                     ),
                 )
                 .changed()
@@ -1843,12 +1836,9 @@ impl App {
             if !changes.is_empty() {
                 self.request_peer_settings(changes);
             }
+            ui.separator();
+            self.sharing.show(ui, self.guide.as_ref(), allow_resume);
         });
-        ui.label(format!(
-            "Peer: {:?}; upload cap {} KiB/s.",
-            settings.effective_mode(),
-            settings.upload_kibps.max(16)
-        ));
     }
 
     fn downloads_content(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -4734,41 +4724,6 @@ impl eframe::App for App {
                 if ui.button("Keep open").clicked() { self.sharing.close_confirm = false; }
             });
         }
-        egui::TopBottomPanel::top("completed_sharing").show(ctx, |ui| {
-            let allow_resume = (self.receiver.is_none()
-                || matches!(self.job, Job::Download | Job::NxmDownload | Job::Fetch))
-                && self.sharing_continuation.is_none()
-                && self.peer_view.receiver.is_none()
-                && self.peer_view.queued.is_empty()
-                && !self.fomod_pending()
-                && self
-                    .maintenance
-                    .resume_allowed(&self.input_stamp, self.sharing.requires_manual_resume());
-            self.sharing.show(ui, self.guide.as_ref(), allow_resume);
-            if let Some(error) = &self.peer_view.error {
-                ui.colored_label(egui::Color32::RED, error);
-            }
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!self.sharing.closing, egui::Button::new("Sharing Off"))
-                    .clicked()
-                {
-                    self.request_peer_settings(vec![(
-                        "peerSharing".into(),
-                        serde_json::json!(false),
-                    )]);
-                }
-                if ui
-                    .add_enabled(!self.sharing.closing, egui::Button::new("KeepSharing Off"))
-                    .clicked()
-                {
-                    self.request_peer_settings(vec![(
-                        "peerKeepSharing".into(),
-                        serde_json::json!(false),
-                    )]);
-                }
-            });
-        });
         egui::TopBottomPanel::top("title").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("Managed deployments").clicked() {
@@ -5016,7 +4971,7 @@ impl eframe::App for App {
                     } else { ui.add_enabled_ui(!busy, |ui| self.surface(ui, ctx, self.page)); }
                     } else {
                         if self.downloads_visible() && ctx.screen_rect().width() < 900.0 {
-                            egui::CollapsingHeader::new("Downloads and peer settings")
+                            egui::CollapsingHeader::new("Downloads")
                                 .default_open(true)
                                 .show(ui, |ui| self.downloads_content(ui, ctx));
                             ui.separator();

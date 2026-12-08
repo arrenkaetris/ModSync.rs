@@ -65,7 +65,6 @@
 <tr><td><code>download</code></td><td>Downloads one archive over HTTPS and checks it.</td></tr>
 <tr><td><code>download-plan</code></td><td>Shows which filenames a component would take from a download page.</td></tr>
 <tr><td><code>fetch-downloads</code></td><td>Fetches the downloads for the selected components of a guide.</td></tr>
-<tr><td><code>torrent-seed</code>, <code>torrent-download</code></td><td>Share or fetch one exact archive by BitTorrent.</td></tr>
 <tr><td><code>profile</code></td><td>Creates, lists, captures, applies and activates saved profiles.</td></tr>
 <tr><td><code>builds</code></td><td>Lists, adds, removes and fetches mod builds, including the KOTOR Community builds.</td></tr>
 <tr><td><code>import-archive</code></td><td>Turns a loose mod archive into a one-mod guide you can install.</td></tr>
@@ -151,17 +150,6 @@ modsync fetch-downloads --input "$guide" --source-dir /path/to/mods --game-dir /
 modsync import-archive ~/Downloads/SomeMod.7z --source-dir /path/to/mods --output somemod.toml</code></pre>
 </section>
 
-<section id="torrent">
-<h2>BitTorrent sharing</h2>
-<p>A guide maintainer can share one exact archive:</p>
-<pre class="code" data-lang="Terminal" tabindex="0"><code>modsync torrent-seed &lt;archive&gt; --tracker &lt;http-announce-url&gt;</code></pre>
-<p>It prints JSON with the magnet link, the SHA-256 and <code>torrentInfo</code>, then seeds until <kbd>Ctrl</kbd>+<kbd>C</kbd>. The guide records all three (<code>Magnet</code>, <code>ContentHashSHA256</code>, <code>TorrentInfo</code>). A player fetches it with:</p>
-<pre class="code" data-lang="Terminal" tabindex="0"><code>modsync torrent-download '&lt;magnet-uri&gt;' &lt;output&gt; --sha256 &lt;digest&gt; --torrent-info &lt;base64&gt;</code></pre>
-<p>The torrent must hold one archive. It is downloaded to temporary storage, must match the SHA-256, is checked as an archive, and never overwrites an existing file.</p>
-<div class="note"><p><strong>Privacy.</strong> By default peer traffic goes through a SOCKS5 proxy, so peers see the proxy's address rather than yours, but the proxy operator can see your traffic. Choose one with <code>--peer-proxy socks5://IP:PORT</code>, or let ModSync try a public list. With no working proxy the command fails without connecting to peers. <code>--no-proxy</code> connects directly, and peers then see your IP address.</p></div>
-<p>To share under an identity the guide already records, use <code>--authored-magnet '&lt;magnet&gt;' --torrent-info &lt;base64&gt;</code>. Sharing stops after 24 hours or an upload ratio of 1.0 (<code>--share-hours</code>, <code>--share-ratio</code>), and uploads are capped at 100 KiB/s (<code>--upload-kibps</code>).</p>
-</section>
-
 <section id="profiles">
 <h2>Profiles</h2>
 <p>Profiles store the guide path, the folders and your selections, as JSON.</p>
@@ -178,7 +166,7 @@ modsync install --active-profile</code></pre>
 </section>
 <nav class="pager" aria-label="Previous and next page"><a class="prev" href="format-reference.html"><small>Previous</small>Format reference</a><a class="next" href="cli-reference.html"><small>Next</small>CLI reference</a></nav>
 </main>
-<nav class="docs-outline" aria-label="On this page"><h2>On this page</h2><a href="#build">Getting the command</a><a href="#commands">Commands at a glance</a><a href="#validate">Validate and install</a><a href="#patchers">Patchers and programs</a><a href="#recover">Restore and results</a><a href="#conflicts">File conflicts</a><a href="#convert">Converting guides</a><a href="#download">Downloads</a><a href="#torrent">BitTorrent sharing</a><a href="#profiles">Profiles</a></nav>
+<nav class="docs-outline" aria-label="On this page"><h2>On this page</h2><a href="#build">Getting the command</a><a href="#commands">Commands at a glance</a><a href="#validate">Validate and install</a><a href="#patchers">Patchers and programs</a><a href="#recover">Restore and results</a><a href="#conflicts">File conflicts</a><a href="#convert">Converting guides</a><a href="#download">Downloads</a><a href="#profiles">Profiles</a></nav>
 <footer class="docs-foot"><span>ModSync. Built for the KotOR modding community.</span><span><a data-repo="/issues" href="https://github.com/arrenkaetris/ModSync.rs/issues">Report a problem</a></span></footer>
 </div>
 </div>

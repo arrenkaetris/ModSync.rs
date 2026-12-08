@@ -3584,6 +3584,7 @@ pub fn collect_fomod_consumers(
                 consumers,
             }),
             Ok(None) => {}
+            Err(_) if !archive::is_archive_filename(&path) => {}
             Err(error) => result.inspection_errors.push(FomodInspectionError {
                 component_guid: consumers[0].component_guid.clone(),
                 archive: path,

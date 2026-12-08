@@ -514,22 +514,19 @@ impl View {
     }
     pub fn show(&mut self, ui: &mut egui::Ui, guide: Option<&Guide>, allow_resume: bool) {
         ui.horizontal_wrapped(|ui| {
-            ui.strong("Completed sharing");
+            ui.strong("Background transfers");
             if let Some(owner) = &self.owner {
                 let snapshot = owner.snapshot();
                 if snapshot.generation == self.generation {
                     if snapshot.owner_stopped {
-                        ui.label("Sharing controller stopped.");
+                        ui.label("Paused.");
                     }
                     ui.label(format!(
-                        "{:?}: {} bytes uploaded, {:.1} active minutes",
+                        "{:?}: {} bytes, {:.1} min",
                         snapshot.state,
                         snapshot.uploaded_bytes,
                         snapshot.active_millis as f64 / 60_000.0
                     ));
-                    if let Some(identity) = snapshot.identity {
-                        ui.monospace(identity.chars().take(12).collect::<String>());
-                    }
                     if let Some(reason) = snapshot.reason {
                         ui.label(reason);
                     }
@@ -538,7 +535,7 @@ impl View {
             if ui
                 .add_enabled(
                     self.available() && !self.closing,
-                    egui::Button::new("Stop sharing"),
+                    egui::Button::new("Pause"),
                 )
                 .clicked()
             {
@@ -547,7 +544,7 @@ impl View {
             if ui
                 .add_enabled(
                     allow_resume && self.available() && !self.busy() && !self.closing,
-                    egui::Button::new("Resume sharing"),
+                    egui::Button::new("Resume"),
                 )
                 .clicked()
             {
@@ -557,7 +554,6 @@ impl View {
         if !self.status.is_empty() {
             ui.label(&self.status);
         }
-        ui.small("The upload cap applies to completed sharing. Concurrent acquisition sessions have separate caps.");
     }
 }
 

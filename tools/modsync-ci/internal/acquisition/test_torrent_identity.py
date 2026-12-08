@@ -19,7 +19,8 @@ from contextlib import redirect_stdout
 import torrent_identity as identity
 
 HERE = Path(__file__).resolve().parent
-FIXTURES = HERE / "fixtures" / "ci"
+FIXTURES = HERE.parents[1] / "fixtures" / "ci"
+PIN_FIXTURES = HERE / "fixtures"
 MIB = 1024 * 1024
 
 
@@ -163,7 +164,7 @@ class Pins(unittest.TestCase):
             with self.subTest(game=game):
                 plan = json.loads((FIXTURES / ("%s-manual-plan.json" % game)).read_text(encoding="utf-8"))
                 archives = identity.plan_archives(plan)
-                pins = json.loads((FIXTURES / ("%s-p2p-identity.json" % game)).read_text(encoding="utf-8"))
+                pins = json.loads((PIN_FIXTURES / ("%s-p2p-identity.json" % game)).read_text(encoding="utf-8"))
                 identity.validate_pins(pins, archives)
                 # Every pinned version must be nameable as a torrent before any bytes are seen.
                 self.assertEqual([key for key in archives if not identity.safe_name(key[len(identity.PREFIX):])], [])

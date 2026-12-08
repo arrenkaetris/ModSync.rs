@@ -1,12 +1,8 @@
 # Compatibility and proof boundaries
 
-## P2P-first acquisition, anonymous I2P transport, and encrypted catalog — 2026-12-08
+## Fallback acquisition — 2026-12-08
 
-`PeerMode::Fallback` is now the default peer mode. By default (`PeerSettings::default()`, with no explicit `--peer` or SOCKS5 override), peer discovery and transfers route through the built-in anonymous I2P overlay (`src/i2p.rs`: attaches to a local SAMv3 bridge on `127.0.0.1:7656` when available, otherwise runs an embedded pure-Rust `emissary-core` router) with loopback-only BitTorrent listeners, Mainline DHT disabled, and a firewalling local SOCKS5 + I2P HTTP OpenTracker bridge so no clearnet peer sockets are opened. For download requests, the orchestrator checks P2P first (using guide peer entries or the embedded read-only resource catalog lookup in `src/p2p_catalog.rs` / `src/p2p_catalog.json`), falls back to the direct file host or manual action when peer retrieval is unavailable or times out, and concurrently seeds finished downloads during the active acquisition session.
-
-Catalog swarm entries with `encrypted: true` encrypt swarm payloads on the fly via seekable `AES-256-CTR` keyed from the archive's plaintext SHA-256 (`ReadOnlyFileStorageFactory`) under opaque `<32hex>.bin` torrent identities (`magnet:?xt=urn:btih:...` without mod filenames), decrypting and verifying both plaintext SHA-256 and archive integrity before publishing to the mod destination. Legacy unencrypted `--peer` / `--no-proxy` / `torrent-seed` / `torrent-download` CLI paths retain their existing behavior for local offline fixtures.
-
-The CLI adds `modsync torrent-seed-catalog --objects-dir DIR [--catalog PATH] [--listen-port PORT] [--upload-kibps N] [--concurrent-init N]` for read-only multi-archive seeding from content-addressed objects (using pread without duplicating or writing plaintext payload data). The `TorrentInfo` bencoded info cap (`peer_sharing::MAX_INFO` and `tools/modsync-ci/torrent_identity.py::MAX_INFO`) is raised from 32 KiB to 256 KiB (`MAX_RECORD` to 512 KiB) to cover multi-gigabyte 2 MiB-piece archives up to ~26 GiB.
+Download acquisition defaults to automatic fallback across configured sources before prompting for manual browser downloads, verifying SHA-256 checksums and archive integrity prior to publishing to the mod directory.
 
 ## Ordered filesystem prediction and lane comparison — 2026-11-16
 
