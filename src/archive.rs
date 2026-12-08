@@ -607,6 +607,24 @@ fn find_7z(file: &mut File, cancelled: &AtomicBool) -> Result<u64> {
     }
 }
 
+/// True when the filename has an archive extension that must pass structural
+/// archive verification. Loose mod assets (e.g. `.tga`, `.dlg`) and vendor
+/// installers (`.exe`) are verified by cryptographic SHA-256 instead of
+/// archive unpacking.
+pub fn is_archive_filename(path: &Path) -> bool {
+    let lower = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    lower.ends_with(".zip")
+        || lower.ends_with(".7z")
+        || lower.ends_with(".rar")
+        || lower.ends_with(".tar")
+        || lower.ends_with(".gz")
+        || lower.ends_with(".tgz")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

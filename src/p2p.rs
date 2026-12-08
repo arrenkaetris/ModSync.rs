@@ -501,7 +501,9 @@ fn publish_with_cipher(
         format!("{:x}", hash.finalize()).eq_ignore_ascii_case(expected_sha256),
         "SHA-256 mismatch; torrent discarded"
     );
-    crate::archive::verify(temp.path(), destination, options, cancelled)?;
+    if crate::archive::is_archive_filename(destination) {
+        crate::archive::verify(temp.path(), destination, options, cancelled)?;
+    }
     temp.as_file().sync_all()?;
     temp.persist_noclobber(destination)
         .map_err(|error| error.error)?;
@@ -3441,6 +3443,8 @@ impl DirectPeerSession {
         let extra_peers = &policy.extra_peers;
         let stall_timeout = policy.stall_timeout;
 
+        let mut torrent_bytes: Option<Vec<u8>> =
+            info.as_ref().map(|checked| checked.torrent.clone());
         self.runtime.block_on(async {
             let add_opts = || librqbit::AddTorrentOptions {
                 overwrite: true,
@@ -3450,8 +3454,8 @@ impl DirectPeerSession {
                 ..Default::default()
             };
             let add_fut = async {
-                let add = match &info {
-                    Some(checked) => AddTorrent::from_bytes(checked.torrent.clone()),
+                let bytes = match &torrent_bytes {
+                    Some(bytes) => bytes.clone(),
                     None => {
                         let checked = resolve_checked_info(
                             session,
@@ -3461,12 +3465,15 @@ impl DirectPeerSession {
                             parent,
                         )
                         .await?;
-                        AddTorrent::from_bytes(checked.torrent)
+                        checked.torrent
                     }
                 };
-                session.add_torrent(add, Some(add_opts())).await
+                torrent_bytes = Some(bytes.clone());
+                session
+                    .add_torrent(AddTorrent::from_bytes(bytes), Some(add_opts()))
+                    .await
             };
-            let handle = tokio::select! {
+            let mut handle = tokio::select! {
                 added = add_fut => added?.into_handle().context("Torrent did not start")?,
                 _ = wait_for_cancel(cancelled) => anyhow::bail!("Download cancelled"),
                 _ = tokio::time::sleep(stall_timeout) => {
@@ -3474,20 +3481,34 @@ impl DirectPeerSession {
                 }
             };
 
+            type ProgressSnapshot = (u64, Option<u64>, Option<u32>);
             let mut last_activity = u64::MAX;
             let mut last_change = std::time::Instant::now();
+            let mut retried_stall = false;
+            let mut last_reported: Option<(ProgressSnapshot, std::time::Instant)> = None;
             let transfer_res: Result<()> = loop {
                 let stats = handle.stats();
                 if let Some(error) = &stats.error {
                     break Err(anyhow::anyhow!("Torrent failed: {error}"));
                 }
                 let total = (stats.total_bytes > 0).then_some(stats.total_bytes);
-                on(PeerProgress::Transferring {
-                    bytes: stats.progress_bytes,
-                    total,
-                    peers: stats.live.as_ref().map(|l| l.snapshot.peer_stats.live),
-                    proxy: reported_addr,
-                });
+                let peers = stats.live.as_ref().map(|l| l.snapshot.peer_stats.live);
+                let snapshot = (stats.progress_bytes, total, peers);
+                let should_emit = match &last_reported {
+                    Some((prev, prev_at)) => {
+                        *prev != snapshot || prev_at.elapsed() >= Duration::from_secs(5)
+                    }
+                    None => true,
+                };
+                if should_emit {
+                    on(PeerProgress::Transferring {
+                        bytes: stats.progress_bytes,
+                        total,
+                        peers,
+                        proxy: reported_addr,
+                    });
+                    last_reported = Some((snapshot, std::time::Instant::now()));
+                }
                 if stats.finished {
                     break Ok(());
                 }
@@ -3499,6 +3520,29 @@ impl DirectPeerSession {
                 if activity != last_activity {
                     last_activity = activity;
                     last_change = std::time::Instant::now();
+                } else if activity > 0
+                    && !retried_stall
+                    && last_change.elapsed() >= Duration::from_secs(90)
+                {
+                    let _ = session.delete(handle.id().into(), false).await;
+                    let retry_add = match &torrent_bytes {
+                        Some(bytes) => AddTorrent::from_bytes(bytes.clone()),
+                        None => AddTorrent::from_url(authored.magnet),
+                    };
+                    handle = tokio::select! {
+                        added = session.add_torrent(retry_add, Some(add_opts())) => {
+                            added?.into_handle().context("Torrent did not start")?
+                        }
+                        _ = wait_for_cancel(cancelled) => {
+                            break Err(anyhow::anyhow!("Download cancelled"));
+                        }
+                        _ = tokio::time::sleep(stall_timeout) => {
+                            break Err(PeerUnavailable::Stalled.into());
+                        }
+                    };
+                    retried_stall = true;
+                    last_change = std::time::Instant::now();
+                    continue;
                 } else if last_change.elapsed() >= stall_timeout {
                     break Err(PeerUnavailable::Stalled.into());
                 }

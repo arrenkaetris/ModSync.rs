@@ -173,6 +173,9 @@ fn existing_valid(
     {
         return false;
     }
+    if expected.is_some() && !archive::is_archive_filename(path) {
+        return true;
+    }
     archive::verify(path, path, options, cancelled).is_ok()
 }
 
@@ -2097,12 +2100,16 @@ fn adopt_present(
         }
         _ => {}
     }
-    archive::verify(path, path, &context.settings.archive, context.cancelled).map_err(|error| {
-        format!(
-            "The present file {} failed verification: {error:#}",
-            path.display()
-        )
-    })?;
+    if archive::is_archive_filename(path) || target.expected_sha256.is_none() {
+        archive::verify(path, path, &context.settings.archive, context.cancelled).map_err(
+            |error| {
+                format!(
+                    "The present file {} failed verification: {error:#}",
+                    path.display()
+                )
+            },
+        )?;
+    }
     Ok(Acquired {
         path: path.clone(),
         sha256: actual,
@@ -3000,8 +3007,21 @@ fn deadlystream_files(
     )
 }
 
+fn normalize_ds_filename(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if matches!(c, '\'' | ',' | ';' | ':' | '!' | '?') {
+                '_'
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect()
+}
+
 /// The archive of a DeadlyStream page that `target` wants: the one named by its filename
-/// (ASCII case-insensitive), or, unnamed, the page's only one. Never a guess between several.
+/// (ASCII case-insensitive, falling back to unique punctuation-normalized match), or,
+/// unnamed, the page's only one. Never a guess between several.
 fn deadlystream_file(
     context: &RunContext<'_>,
     target: &ArchiveTarget,
@@ -3013,7 +3033,17 @@ fn deadlystream_file(
         Some(name) => {
             let position = files
                 .iter()
-                .position(|file| file.name.eq_ignore_ascii_case(name));
+                .position(|file| file.name.eq_ignore_ascii_case(name))
+                .or_else(|| {
+                    let wanted = normalize_ds_filename(name);
+                    let mut matches = files
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, file)| normalize_ds_filename(&file.name) == wanted)
+                        .map(|(i, _)| i);
+                    let first = matches.next()?;
+                    matches.next().is_none().then_some(first)
+                });
             match position {
                 Some(position) => Ok(files.swap_remove(position)),
                 None => bail!(

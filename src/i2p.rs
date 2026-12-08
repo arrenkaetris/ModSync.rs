@@ -1488,6 +1488,16 @@ async fn query_i2p_tracker(
     }
 
     dict.insert(b"peers".to_vec(), Bencode::Bytes(compact));
+    if let Some(Bencode::Int(interval)) = dict.get_mut(b"interval".as_slice())
+        && *interval > 60
+    {
+        *interval = 60;
+    }
+    if let Some(Bencode::Int(min_interval)) = dict.get_mut(b"min interval".as_slice())
+        && *min_interval > 30
+    {
+        *min_interval = 30;
+    }
     let mut out = Vec::new();
     Bencode::Dict(dict).encode(&mut out);
     Ok(out)

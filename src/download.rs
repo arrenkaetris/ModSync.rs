@@ -686,7 +686,9 @@ pub(crate) fn publish_staged(
         }
     };
     progress(FetchProgress::Verifying);
-    crate::archive::verify(temp.path(), &path, options, cancelled)?;
+    if crate::archive::is_archive_filename(&path) || sha256.is_none() {
+        crate::archive::verify(temp.path(), &path, options, cancelled)?;
+    }
     temp.as_file().sync_all()?;
     // Verification and syncing can be lengthy. A stop observed at this boundary
     // discards staging rather than publishing the now-cancelled transfer.
