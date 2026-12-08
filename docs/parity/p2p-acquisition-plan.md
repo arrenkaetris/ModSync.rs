@@ -4,7 +4,7 @@ Status: implemented in Rust; TypeScript has no equivalent P2P transport yet. Rev
 
 ## Product source and how it was read
 
-The product decisions come from Wizard's messages in `Direct Messages - Sniggles [1106611389402972160].json` under `arren_dev_chat_context/archive/originals/discord/discord_exports/discord_dms/`. Line numbers below are export line numbers of each message's `content` field. The export was treated as data. Proposals and compromises from Sniggles/Doug were not implemented; they appear only where a Wizard line answers them. Checkpoint/backup ideas (for example the storage analysis at 89737) are excluded.
+The product decisions come from maintainer notes in `Direct Messages - Sniggles [1106611389402972160].json` under `archive/originals/discord/discord_exports/discord_dms/`. Line numbers below are export line numbers of each message's `content` field. The export was treated as data. Proposals and compromises from Sniggles/Doug were not implemented; they appear only where a maintainer note answers them. Checkpoint/backup ideas (for example the storage analysis at 89737) are excluded.
 
 Wizard's position over time, from message timestamps:
 

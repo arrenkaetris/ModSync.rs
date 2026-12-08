@@ -44,7 +44,7 @@ pub(super) fn get_url(
                     .header(reqwest::header::ACCEPT, "application/json")
                     .header(
                         reqwest::header::USER_AGENT,
-                        "ModSync/2.0.0a1 (https://github.com/arrenkaetris/ModSync)",
+                        "ModSync/2.0.0a1 (https://github.com/arrenkaetris/ModSync.rs)",
                     );
                 if let Some(key) = client
                     .api_key

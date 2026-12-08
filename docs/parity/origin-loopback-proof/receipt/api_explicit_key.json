@@ -176,7 +176,7 @@
         "application-name": "ModSync",
         "application-version": "2.0.0a1",
         "accept": "application/json",
-        "user-agent": "ModSync/2.0.0a1 (https://github.com/arrenkaetris/ModSync)",
+        "user-agent": "ModSync/2.0.0a1 (https://github.com/arrenkaetris/ModSync.rs)",
         "apikey": "fixture-explicit-key",
         "host": "127.0.0.1:38553"
       }
@@ -196,7 +196,7 @@
         "application-name": "ModSync",
         "application-version": "2.0.0a1",
         "accept": "application/json",
-        "user-agent": "ModSync/2.0.0a1 (https://github.com/arrenkaetris/ModSync)",
+        "user-agent": "ModSync/2.0.0a1 (https://github.com/arrenkaetris/ModSync.rs)",
         "apikey": "fixture-explicit-key",
         "host": "127.0.0.1:38553"
       }
@@ -216,7 +216,7 @@
         "application-name": "ModSync",
         "application-version": "2.0.0a1",
         "accept": "application/json",
-        "user-agent": "ModSync/2.0.0a1 (https://github.com/arrenkaetris/ModSync)",
+        "user-agent": "ModSync/2.0.0a1 (https://github.com/arrenkaetris/ModSync.rs)",
         "apikey": "fixture-explicit-key",
         "host": "127.0.0.1:38553"
       }

@@ -1,7 +1,7 @@
 # Site typefaces
 
 The site uses the Kolto Labs homepage type pairing at
-https://koltolabs.arrenkaetris.workers.dev/: Departure Mono for display and utility
+https://kolto-labs.org/: Departure Mono for display and utility
 text, IBM Plex Sans for reading, and IBM Plex Mono for code. WOFF2 files are
 served locally so the site also works without a Google Fonts connection.
 
