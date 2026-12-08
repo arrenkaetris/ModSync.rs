@@ -4,7 +4,7 @@
 // To move the site to another repository, change this one value. The pages also carry the
 // same slug as a no-JavaScript fallback in their href attributes; this script rewrites
 // every link marked with data-repo and every element marked with data-repo-url at load.
-const REPO = 'kolto-labs/ModSync.rs';
+const REPO = 'arrenkaetris/ModSync.rs';
 const REPO_URL = 'https://github.com/' + REPO;
 
 for (const link of document.querySelectorAll('a[data-repo]')) {
@@ -14,29 +14,10 @@ for (const node of document.querySelectorAll('[data-repo-url]')) {
   node.textContent = REPO_URL + (node.dataset.repoUrl || '');
 }
 
-// Appearance: the lab palette is the default; remember an explicit reading-mode choice.
+// Appearance: dark by default; remember an explicit reading-mode choice.
 const root = document.documentElement;
 const toggles = document.querySelectorAll('[data-theme-toggle]');
-const styleToggles = document.querySelectorAll('[data-site-style-toggle]');
 const current = () => root.dataset.theme || 'dark';
-function syncThemeStyle() {
-  const classic = root.dataset.siteStyle === 'classic';
-  for (const button of styleToggles) {
-    const label = classic
-      ? 'Theme: Classic. Switch to Kolto Labs theme'
-      : 'Theme: Kolto Labs. Switch to Classic theme';
-    button.setAttribute('aria-pressed', String(classic));
-    button.setAttribute('aria-label', label);
-    button.title = label;
-  }
-  const logo = classic ? 'assets/modsync-classic.svg' : 'assets/modsync.svg';
-  for (const image of document.querySelectorAll('[data-project-logo]')) image.src = logo;
-  document.querySelector('link[rel="icon"]').href = logo;
-  const light = current() === 'light';
-  document.querySelector('meta[name="theme-color"]').content = classic
-    ? (light ? '#f5f0e6' : '#14110d')
-    : (light ? '#edf5f8' : '#03131c');
-}
 function syncToggles() {
   const dark = current() === 'dark';
   for (const button of toggles) {
@@ -44,6 +25,7 @@ function syncToggles() {
     button.setAttribute('aria-label', dark ? 'Switch to light mode' : 'Switch to dark mode');
     button.title = dark ? 'Light mode' : 'Dark mode';
   }
+  document.querySelector('meta[name="theme-color"]').content = dark ? '#14110d' : '#f5f0e6';
 }
 for (const button of toggles) {
   button.addEventListener('click', () => {
@@ -53,22 +35,9 @@ for (const button of toggles) {
       localStorage.setItem('modsync-site-theme', next);
     } catch (e) {}
     syncToggles();
-    syncThemeStyle();
-  });
-}
-// Switching visual identity preserves the light/dark choice.
-for (const button of styleToggles) {
-  button.addEventListener('click', () => {
-    const next = root.dataset.siteStyle === 'classic' ? 'kolto' : 'classic';
-    root.dataset.siteStyle = next;
-    try {
-      localStorage.setItem('modsync-site-style', next);
-    } catch (e) {}
-    syncThemeStyle();
   });
 }
 syncToggles();
-syncThemeStyle();
 requestAnimationFrame(() => root.classList.add('theme-anim'));
 
 // Docs: on a phone the sidebar is a header, and the menu button opens the page list.
