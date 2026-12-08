@@ -196,7 +196,7 @@ jobs:
           python tools/modsync-ci/game_seed.py restore --game "$GAME" --game-dir "$FULLRUN_STORAGE_ROOT/game"
           test -f "$FULLRUN_STORAGE_ROOT/game/chitin.key"
           python tools/modsync-ci/game_cache.py inventory --game "$GAME" --game-dir "$FULLRUN_STORAGE_ROOT/game" \
-            --output "$RUNNER_TEMP/lane-evidence/game-inventory.json"
+            --label "$MODE" --require-modules
           python tools/modsync-ci/game_cache.py normalize-case --game "$GAME" --game-dir "$FULLRUN_STORAGE_ROOT/game" --label "$MODE"
       - name: Install the admitted full guide and require complete coverage
         id: installation
