@@ -164,7 +164,8 @@ class ProductionBuildOptionalEncryption(unittest.TestCase):
             private = root / "private"
             private.mkdir()
             report = {}
-            with mock.patch.object(subprocess, "check_output", return_value=head), \
+            with mock.patch.dict(os.environ, env, clear=True), \
+                 mock.patch.object(subprocess, "check_output", return_value=head), \
                  mock.patch.object(pb, "ROOT", src):
                 dest = ports.consume_verified_build(fd, src, "cli", private, report)
             self.assertEqual(dest.read_bytes(), binary)
