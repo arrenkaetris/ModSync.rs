@@ -137,6 +137,40 @@ jobs:
           echo "root=$storage_root" >> "$GITHUB_OUTPUT"
           echo "image=$image" >> "$GITHUB_OUTPUT"
           df -h "$storage_root"
+      - name: Enable network tunnel
+        shell: bash
+        run: |
+          set +e
+          if ! command -v warp-cli >/dev/null 2>&1; then
+            curl -fsSL --max-time 20 https://pkg.cloudflareclient.com/pubkey.gpg \
+              | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+            echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ noble main" \
+              | sudo tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update -qq
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends cloudflare-warp
+          fi
+          if command -v warp-cli >/dev/null 2>&1; then
+            sudo systemctl start warp-svc || true
+            sleep 2
+            warp-cli --accept-tos registration new >/dev/null 2>&1 || true
+            warp-cli --accept-tos mode warp >/dev/null 2>&1 || true
+            warp-cli --accept-tos connect >/dev/null 2>&1 || true
+            connected=0
+            for _ in $(seq 1 10); do
+              if curl -fsS --max-time 5 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -q '^warp=on$'; then
+                connected=1
+                break
+              fi
+              sleep 2
+            done
+            if [[ "$connected" -eq 1 ]] && curl -fsS --max-time 10 https://api.github.com/zen >/dev/null 2>&1; then
+              echo "warp=on"
+            else
+              warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
+              echo "warp=off"
+            fi
+          fi
+          exit 0
       - name: Restore base game installation
         id: seed
         env:
@@ -168,6 +202,13 @@ jobs:
             --game "$GAME" --mode "$MODE" --game-dir "$FULLRUN_STORAGE_ROOT/game" \
             --work-dir "$FULLRUN_STORAGE_ROOT/lane-work" --output "$RUNNER_TEMP/lane-evidence" \
             --install-profile "$INSTALL_PROFILE" "${backend_options[@]}"
+      - name: Disable network tunnel
+        if: always()
+        shell: bash
+        run: |
+          if command -v warp-cli >/dev/null 2>&1; then
+            warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
+          fi
       - name: Stage comparison manifests for the same-run comparison job
         if: steps.installation.outcome == 'success'
         env:
