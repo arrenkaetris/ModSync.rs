@@ -619,7 +619,7 @@ fn ensure_sam_port(netdb_dir: Option<PathBuf>) -> Result<u16> {
             .name("modsync-i2p-router".to_owned())
             .spawn(move || {
                 let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
+                    .worker_threads(4)
                     .enable_all()
                     .build()
                 else {
@@ -639,14 +639,14 @@ fn ensure_sam_port(netdb_dir: Option<PathBuf>) -> Result<u16> {
 
                     let config = Config {
                         bandwidth: Some(BandwidthConfig {
-                            bandwidth: 32 * 1024 * 1024,
+                            bandwidth: 64 * 1024 * 1024,
                             share_ratio: 0.0,
                         }),
                         exploratory: Some(ExploratoryConfig {
                             inbound_len: Some(1),
-                            inbound_count: Some(6),
+                            inbound_count: Some(8),
                             outbound_len: Some(1),
-                            outbound_count: Some(6),
+                            outbound_count: Some(8),
                         }),
                         ntcp2: Some(Ntcp2Config {
                             ipv4: true,
@@ -1015,7 +1015,7 @@ fn parse_tracker_urls() -> Vec<RemoteTracker> {
             Some(RemoteTracker {
                 host,
                 path,
-                semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+                semaphore: Arc::new(tokio::sync::Semaphore::new(16)),
             })
         })
         .collect()
@@ -1050,7 +1050,7 @@ impl I2pLoopbackBridge {
             .context("I2P startup task panicked")??;
 
         let hops = env_usize("MODSYNC_I2P_HOPS", 1, 1, 3);
-        let tunnels = env_usize("MODSYNC_I2P_TUNNELS", 16, 2, 16);
+        let tunnels = env_usize("MODSYNC_I2P_TUNNELS", 16, 2, 32);
         let (own_dest_b64, priv_key) = sam_generate_destination(sam_port).await?;
         let opts = SessionOptions {
             samv3_tcp_port: sam_port,

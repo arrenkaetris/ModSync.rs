@@ -231,7 +231,7 @@ def _acquire_archives(args, scope, guide_file, temp, work, modsync_cmd):
     acquire_input = work / "acquire-input.json"
     contract.write_json(acquire_input, components)
     acquire_log = temp / "acquire-private.log"
-    checked([*modsync_cmd, "fetch-downloads", "--input", str(acquire_input),
+    checked([*modsync_cmd, "fetch-downloads", "--workers", "16", "--input", str(acquire_input),
              "--source-dir", str(archives_dir), "--settings-dir", str(settings_dir),
              "--progress-json", "--fomod-skip", "--non-interactive"],
             acquire_log, env=installer_environment())

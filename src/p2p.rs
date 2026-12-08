@@ -3315,7 +3315,7 @@ impl DirectPeerSession {
                     policy.capped_upload(),
                     Some(i2p_download_peer_options()),
                     !policy.upload_while_downloading,
-                    Some(4),
+                    Some(16),
                     &bridge,
                 )
                 .await?;
@@ -3328,7 +3328,7 @@ impl DirectPeerSession {
                     Some(sharing_peer_options()),
                     !policy.upload_while_downloading,
                     &policy.all_trackers,
-                    Some(4),
+                    Some(16),
                 )
                 .await?;
                 Ok((None, Vec::new(), sess))
