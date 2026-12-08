@@ -20,7 +20,7 @@ Wizard's position over time, from message timestamps:
 | 2025-10-14 | 86988 | The app's downloader works in the background, so spoiler-avoiding download pages don't apply |
 | 2025-10-27 | 97025 | "So how does p2p violate this again?" (the reupload rule) |
 | 2026-04-14 | C# `97b00c48`, `93c74e57` | Wizard removes his earlier hidden MonoTorrent "distributed cache" from C# master |
-| 2026-04-21/22 | 114891, 114916, 116381 | Community licensing: credit OpenKotOR and the creator, share-alike. Goal: stop needing per-author permission for ModSync |
+| 2026-04-21/22 | 114891, 114916, 116381 | Community licensing: credit the creator, share-alike. Goal: stop needing per-author permission for ModSync |
 
 ## Wizard decisions this plan implements
 
@@ -295,7 +295,7 @@ Cloudflare Application Terms of Service, last updated 2024-10-18, https://www.cl
 
 ## Licensing and redistribution stance
 
-This is recorded as product policy, not legal advice. Wizard's stance (90498, 90648, 97025) is that peer exchange of the host's own bytes among users who are each downloading that mod is not a reupload. His latest stated direction (114891, 114916, 116381, April 2026) is community-maintained permissions, with credit to OpenKotOR and the creator and share-alike terms. The mechanism enforces that stance by construction:
+This is recorded as product policy, not legal advice. Wizard's stance (90498, 90648, 97025) is that peer exchange of the host's own bytes among users who are each downloading that mod is not a reupload. His latest stated direction (114891, 114916, 116381, April 2026) is community-maintained permissions, with credit to the creator and share-alike terms. The mechanism enforces that stance by construction:
 
 - Only resources whose maintainer authored `ContentHashSHA256` and `Magnet` are ever shared.
 - ModSync never creates or announces a torrent for anything else.

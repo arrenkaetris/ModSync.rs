@@ -416,7 +416,6 @@ impl App {
                 });
                 ui.menu_button("Help", |ui| {
                     ui.hyperlink_to("Create GitHub Issue", "https://github.com/arrenkaetris/ModSync.rs/issues/new");
-                    ui.hyperlink_to("Sponsor on GitHub", "https://www.patreon.com/koltolabs");
                     ui.separator();
                     link_menu(ui, "DeadlyStream", &[("Discord", "https://discord.gg/nDkHXfc36s"), ("Website", "https://deadlystream.com")]);
                     link_menu(ui, "KOTOR Community Portal", &[("Discord", "https://discord.com/invite/kotor"), ("Website", "https://kotor.neocities.org")]);
@@ -425,22 +424,6 @@ impl App {
                 ui.menu_button("About", |ui| {
                     if ui.button("About ModSync.rs").clicked() { self.shell.about = true; }
                     link_menu(ui, "The ModSync Project", &[("DeadlyStream", "https://deadlystream.com/files/file/2317-kotormodsync/"), ("GitHub", "https://github.com/arrenkaetris/ModSync.rs")]);
-                    holopatcher_links(ui);
-                });
-                ui.menu_button("More", |ui| {
-                    ui.menu_button("Other Projects", |ui| {
-                        ui.menu_button("PyKotor Library", |ui| {
-                            // A parent menu cannot also open a link in egui; retain its destination as a named child.
-                            ui.hyperlink_to("PyKotor Library", "https://github.com/NickHugi/PyKotor");
-                            holopatcher_links(ui);
-                            link_menu(ui, "Holocron Toolset", &[("GitHub", "https://github.com/NickHugi/PyKotor/blob/master/Tools/HolocronToolset"), ("DeadlyStream", "https://deadlystream.com/files/file/1982-holocron-toolset"), ("Discord", "https://discord.gg/hfAqtkVEzQ")]);
-                            ui.hyperlink_to("Auto-Translate / Font Creator", "https://deadlystream.com/files/file/2375-kotor-autotranslate-tool");
-                            ui.hyperlink_to("KotorDiff", "https://deadlystream.com/files/file/2364-kotordiff");
-                        });
-                        link_menu(ui, "LIP Composer / reone toolkit", &[("DeadlyStream", "https://deadlystream.com/files/file/1862-reone-toolkit"), ("GitHub", "https://github.com/seedhartha/reone/wiki/Tooling")]);
-                        link_menu(ui, "Open-Source Odyssey/Aurora Engines", &[("KotOR.js", "https://github.com/KobaltBlu/KotOR.js"), ("NorthernLights", "https://github.com/lachjames/NorthernLights"), ("reone", "https://github.com/seedhartha/reone")]);
-                    });
-                    ui.hyperlink_to("Modding Tools", "https://deadlystream.github.io/ds-kotor-modding-wiki/en/#!pages/tools_overview.md");
                 });
                 if ui.add_enabled(available,egui::Button::new("Home")).clicked(){self.utility=true;self.page=0;}
                 if ui.add_enabled(available&&self.guide.is_some(),egui::Button::new("Raw document")).clicked(){self.shell.raw_open=true;}
@@ -626,17 +609,4 @@ fn link_menu(ui: &mut egui::Ui, label: &str, links: &[(&str, &str)]) {
             ui.hyperlink_to(*label, *url);
         }
     });
-}
-fn holopatcher_links(ui: &mut egui::Ui) {
-    link_menu(
-        ui,
-        "HoloPatcher",
-        &[
-            (
-                "DeadlyStream",
-                "https://deadlystream.com/files/file/2243-holopatcher",
-            ),
-            ("GitHub", "https://github.com/NickHugi/PyKotor"),
-        ],
-    );
 }
