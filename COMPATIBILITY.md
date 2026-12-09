@@ -6,6 +6,8 @@ Metadata discovery uses only the selected transport's trackers. Nexus file/versi
 pins and guide-date selection fail closed; unknown upload dates do not qualify.
 DeadlyStream preserves changelog selection and checks revision IDs through nested
 discovery; historical downloads omit unverified current-release version/date.
+Revision provenance includes original links, every redirect hop, and nested selection
+pages, including dynamically discovered `/files/download/<id>` paths.
 Concurrent sharing records reference one torrent per infohash. Upload bytes accrue
 to its owning record; ownership transfers when that record releases its reference,
 and only the final release deletes the torrent.
