@@ -15,11 +15,14 @@ import repo_identity
 ROOT = Path(__file__).resolve().parents[2]
 
 class WorkflowGraph(unittest.TestCase):
+    def test_workflows_consolidated_to_four_files(self):
+        files = {path.name for path in (ROOT / ".github/workflows").iterdir() if path.is_file()}
+        self.assertLessEqual(len(files), 4)
+        self.assertEqual(files, {"fullrun.yml", "production-build.yml", "pages.yml", "release.yml"})
+
     def test_every_local_workflow_action_and_python_entrypoint_exists(self):
         for path in (ROOT / ".github/workflows").glob("*.yml"):
             document = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
-            if not path.name.startswith(("fullrun", "cache-")):
-                continue
             for job in document.get("jobs", {}).values():
                 uses = job.get("uses", "")
                 if uses:
@@ -37,7 +40,8 @@ class WorkflowGraph(unittest.TestCase):
         main = yaml.load((ROOT / ".github/workflows/fullrun.yml").read_text(), Loader=yaml.BaseLoader)
         comparison = main["jobs"]["comparison"]
         self.assertNotIn("modes", comparison["if"])
-        self.assertEqual(comparison["with"]["modes"], "${{ needs.plan.outputs.modes }}")
+        compare_step = next(s for s in comparison["steps"] if "MODES" in s.get("env", {}))
+        self.assertEqual(compare_step["env"]["MODES"], "${{ join(fromJSON(needs.plan.outputs.modes), ',') }}")
         required = main["jobs"]["result"]["steps"][1]["env"]["REQUIRE_COMPARISON"]
         self.assertNotIn("modes", required)
         self.assertIn("install", required)
@@ -47,12 +51,16 @@ class WorkflowGraph(unittest.TestCase):
         self.assertEqual(main["jobs"]["install"]["strategy"]["fail-fast"], "false")
         self.assertEqual(main["jobs"]["install"]["strategy"]["matrix"]["patcher_backend"],
                          ["ody-patcher", "holo-patcher", "mod-packaged"])
+        self.assertEqual(main["jobs"]["comparison"]["strategy"]["fail-fast"], "false")
         gate = main["jobs"]["result"]
         self.assertIn("always()", gate["if"])
-        self.assertEqual(set(gate["needs"]), {"plan", "toolkit", "production", "install", "comparison"})
+        self.assertEqual(set(gate["needs"]), {"plan", "toolkit", "lint", "production", "install", "comparison"})
         collector = next(step for step in gate["steps"] if "NEEDS_JSON" in step.get("env", {}))
         self.assertIn("REQUIRE_COMPARISON", collector["env"])
         self.assertIn("REQUIRE_PRODUCTION", collector["env"])
+        self.assertIn("REQUIRE_LINT", collector["env"])
+        self.assertIn("!= 'quick'", main["jobs"]["lint"]["if"])
+        self.assertIn("!= 'quick'", collector["env"]["REQUIRE_LINT"])
         producer = main["jobs"]["production"]
         self.assertEqual(producer["uses"], "./.github/workflows/production-build.yml")
         self.assertEqual(producer["with"]["modes"], "${{ needs.plan.outputs.modes }}")
@@ -86,17 +94,23 @@ class WorkflowGraph(unittest.TestCase):
         main = yaml.load((ROOT / ".github/workflows/fullrun.yml").read_text(), Loader=yaml.BaseLoader)
         step = next(s for s in main["jobs"]["plan"]["steps"] if s.get("id") == "request")
         defaults = json.loads(main["env"]["FULLRUN_DEFAULTS"])
-        for event, requested, base, expected, profile in (
-                ("push", "", "feature", "check", "quick"),
-                ("pull_request", "", "feature", "full", "minimal"),
-                ("pull_request", "", "main", "full", "minimal"),
-                ("pull_request", "", "release/v1", "full", "minimal"),
-                ("workflow_dispatch", "full", "feature", "full", "minimal"),
-                ("workflow_dispatch", "install", "feature", "install", "minimal"),
-                ("workflow_dispatch", "check", "feature", "check", "minimal")):
+        self.assertEqual(defaults["pull_request"], "full")
+        self.assertEqual(defaults["workflow_dispatch"], "full")
+        self.assertEqual(main["on"]["workflow_dispatch"]["inputs"]["install_profile"]["default"], "full")
+        self.assertIn("!= 'quick'", main["jobs"]["lint"]["if"])
+        for event, head_repo, requested, base, expected, profile in (
+                ("push", None, "", "feature", "check", "quick"),
+                ("pull_request", None, "", "feature", "full", "full"),
+                ("pull_request", None, "", "main", "full", "full"),
+                ("pull_request", None, "", "release/v1", "full", "full"),
+                ("pull_request", "fork/ModSync.rs", "", "feature", "check", "quick"),
+                ("workflow_dispatch", None, "full", "feature", "full", "full"),
+                ("workflow_dispatch", None, "install", "feature", "install", "full"),
+                ("workflow_dispatch", None, "check", "feature", "check", "full")):
             repository = repo_identity.resolve_engine_repository()
+            pr_repo = repository if head_repo is None else head_repo
             context = {"github.event_name": event, "github.repository": repository,
-                       "github.event.pull_request.head.repo.full_name": repository,
+                       "github.event.pull_request.head.repo.full_name": pr_repo,
                        "inputs.operation": requested,
                        "inputs.install_profile": "",
                        "inputs.counterpart_sha": "", "inputs.game": "", "inputs.mode": ""}
@@ -107,10 +121,10 @@ class WorkflowGraph(unittest.TestCase):
                 value = re.sub(r"\bfalse\b", "False", value).replace("&&", " and ").replace("||", " or ")
                 result = eval(value, {"__builtins__": {}})
                 env[key] = str(result).lower() if type(result) is bool else result
-            with self.subTest(event=event, operation=requested, base=base), tempfile.TemporaryDirectory() as root:
+            with self.subTest(event=event, head_repo=pr_repo, operation=requested, base=base), tempfile.TemporaryDirectory() as root:
                 payload = Path(root) / "event.json"
                 payload.write_text(json.dumps({"pull_request": {"head": {"sha": "b" * 40,
-                    "ref": "feature", "repo": {"full_name": repository}}, "base": {"ref": base}}}
+                    "ref": "feature", "repo": {"full_name": pr_repo}}, "base": {"ref": base}}}
                     if event == "pull_request" else {}))
                 env.update(GITHUB_REPOSITORY=repository, GITHUB_SHA="a" * 40,
                            GITHUB_EVENT_NAME=event, GITHUB_EVENT_PATH=str(payload),
@@ -142,6 +156,7 @@ class WorkflowGraph(unittest.TestCase):
         self.assertEqual(main["concurrency"]["cancel-in-progress"], "true")
         self.assertIn("github.head_ref || github.ref_name", main["concurrency"]["group"])
         self.assertIn("!= 'quick'", main["jobs"]["toolkit"]["if"])
+        self.assertIn("!= 'quick'", main["jobs"]["lint"]["if"])
         self.assertIn("!= 'quick'", main["jobs"]["result"]["if"])
         # Narrow non-CI push triggers: site deploy from main and version-tag releases.
         allowed_push = {
@@ -184,7 +199,7 @@ class WorkflowGraph(unittest.TestCase):
                 self.assertEqual(cfg.get("required"), "false", (path.name, name, cfg))
 
     def test_install_stage_checks_its_credentials_before_materialization(self):
-        document = yaml.load((ROOT / ".github/workflows/fullrun-lane.yml").read_text(), Loader=yaml.BaseLoader)
+        document = yaml.load((ROOT / ".github/workflows/fullrun.yml").read_text(), Loader=yaml.BaseLoader)
         checkout, gate = document["jobs"]["install"]["steps"][:2]
         self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
         self.assertEqual(gate["run"], "python tools/modsync-ci/fullrun_contract.py check-credentials --stage install")
@@ -197,17 +212,28 @@ class WorkflowGraph(unittest.TestCase):
         for path in (ROOT / ".github/workflows").glob("synthetic-*.yml"):
             self.assertFalse(path.name.startswith(("synthetic-full-cli-", "synthetic-gui-")), path.name)
     def test_game_seed_restores_directly_in_install_lane(self):
-        doc = yaml.load((ROOT / ".github/workflows/fullrun-lane.yml").read_text(), Loader=yaml.BaseLoader)
+        doc = yaml.load((ROOT / ".github/workflows/fullrun.yml").read_text(), Loader=yaml.BaseLoader)
         seed = next(step for step in doc["jobs"]["install"]["steps"] if step.get("id") == "seed")
         self.assertEqual(seed["env"]["GAME_SEED_RCLONE_CONF_B64"], "${{ secrets.GAME_SEED_RCLONE_CONF_B64 }}")
         for game in ("k1", "k2"):
             for item in ("URL", "KEY", "SHA256"):
                 variable = f"GAME_SEED_{item}_{game.upper()}"
                 expression = seed["env"][variable]
-                self.assertIn(f"inputs.game == '{game}'", expression)
+                self.assertIn(f"matrix.game == '{game}'", expression)
                 self.assertIn(f"secrets.{variable}", expression)
                 self.assertEqual(f"vars.{variable}" in expression, item == "SHA256")
         self.assertIn("game_seed.py restore", seed["run"])
+    def test_production_build_is_dynamic_and_release_supports_publish_toggle(self):
+        prod = yaml.load((ROOT / ".github/workflows/production-build.yml").read_text(), Loader=yaml.BaseLoader)
+        prod_if = prod["jobs"]["production"]["if"]
+        self.assertNotIn("bodencrouch", prod_if)
+        self.assertIn("github.repository", prod_if)
+        release = yaml.load((ROOT / ".github/workflows/release.yml").read_text(), Loader=yaml.BaseLoader)
+        publish_input = release["on"]["workflow_dispatch"]["inputs"]["publish"]
+        self.assertEqual(publish_input["default"], "true")
+        self.assertIn("matrix", release["jobs"]["package"]["strategy"])
+        self.assertIn("needs.prepare.outputs.publish == 'true'", release["jobs"]["github-release"]["if"])
+        self.assertIn("needs.prepare.outputs.publish == 'true'", release["jobs"]["nexus"]["if"])
     def test_evidence_upload_requires_a_successful_new_seal_or_skips_when_unconfigured(self):
         action = yaml.load((ROOT / ".github/actions/retain-fullrun-evidence/action.yml").read_text(), Loader=yaml.BaseLoader)
         seal, upload = action["runs"]["steps"]

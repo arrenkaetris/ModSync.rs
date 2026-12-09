@@ -99,7 +99,7 @@ def plan(config, execution_repository, own_sha, counterpart_sha="", operation="c
 
 
 DEFAULT_WORKFLOW_POLICY = {
-    "push": "quick", "pull_request": "minimal", "workflow_dispatch": "minimal",
+    "push": "quick", "pull_request": "full", "workflow_dispatch": "full",
     "release_candidate": "exhaustive", "release_target_branches": [],
     "release_branch_prefixes": ["release/", "release-please--"],
     "release_labels": ["release", "release-candidate"],
@@ -239,12 +239,14 @@ def require_complete(report, mode, expected_guide_sha256=None, install_profile=N
             "cross_lane_parity": "unverified"}
 
 
-def aggregate(operation, results, require_comparison=False, require_production=False):
+def aggregate(operation, results, require_comparison=False, require_production=False, require_lint=False):
     required = {"check": ("plan", "toolkit"),
                 "full": ("plan", "toolkit", "install"),
                 "install": ("plan", "toolkit", "install")}
     if operation not in required or not isinstance(results, dict):
         raise ValueError("unknown requested coverage")
+    if require_lint:
+        required[operation] += ("lint",)
     if require_comparison:
         required[operation] += ("comparison",)
     if require_production:
@@ -364,7 +366,8 @@ def main(argv=None):
         else:
             value = aggregate(args.operation, json.loads(os.environ.get("NEEDS_JSON", "{}")),
                               require_comparison=os.environ.get("REQUIRE_COMPARISON", "false") == "true",
-                              require_production=os.environ.get("REQUIRE_PRODUCTION", "false") == "true")
+                              require_production=os.environ.get("REQUIRE_PRODUCTION", "false") == "true",
+                              require_lint=os.environ.get("REQUIRE_LINT", "false") == "true")
         if args.command != "check-credentials":
             write_json(args.output, value)
         print(json.dumps(value, sort_keys=True))

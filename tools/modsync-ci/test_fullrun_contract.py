@@ -212,6 +212,15 @@ class Aggregate(unittest.TestCase):
             ci.aggregate("full", results, require_production=True, require_comparison=True)
         results.update(production={"result": "success"}, comparison={"result": "success"})
         self.assertEqual(ci.aggregate("full", results, require_production=True, require_comparison=True)["cross_lane_parity"], "compared")
+        with self.assertRaises(ValueError):
+            ci.aggregate("full", results, require_production=True, require_comparison=True, require_lint=True)
+        results["lint"] = {"result": "success"}
+        self.assertEqual(ci.aggregate("full", results, require_production=True, require_comparison=True, require_lint=True)["status"], "passed")
+
+    def test_default_workflow_policy_uses_full_for_pr_and_dispatch(self):
+        self.assertEqual(ci.workflow_policy("push")["install_profile"], "quick")
+        self.assertEqual(ci.workflow_policy("pull_request")["install_profile"], "full")
+        self.assertEqual(ci.workflow_policy("workflow_dispatch")["install_profile"], "full")
 
 if __name__ == "__main__":
     unittest.main()

@@ -137,7 +137,7 @@ def recipe(mode, root=ROOT):
     for name in sorted(files):
         body = regular(root / name, 128 * 1024 * 1024)
         inventory.append({"path": name, "bytes": len(body), "sha256": digest(body)})
-    flags = ["build", "--locked", "--release", "--lib", "--bin", "modsync", "-j2"]
+    flags = ["build", "--locked", "--release", "--lib", "--bin", "modsync"]
     if mode == "cli":
         flags.append("--no-default-features")
     return {"schema": 1, "mode": mode, "runner": "ubuntu-24.04", "architecture": "x86_64",
