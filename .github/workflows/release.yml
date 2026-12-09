@@ -156,13 +156,28 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev libwayland-dev libxkbcommon-dev libx11-dev libxi-dev libxrandr-dev libxcursor-dev libgl1-mesa-dev
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libxi-dev libxrandr-dev libxcursor-dev libgl1-mesa-dev
       - name: Fetch locked dependencies
         shell: bash
         # Fetch for every platform, not only BUILD_TARGET: the offline build also
         # compiles build scripts for the runner itself, and a 32-bit Windows build
         # on a 64-bit runner needs the x86_64 crates too.
         run: cargo +1.95.0 fetch --locked
+      - name: Ensure NASM for aws-lc-sys (i686 / Windows MSVC)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+          }
+          foreach ($candidate in @("C:\Program Files\NASM", "C:\Program Files (x86)\NASM")) {
+            if (Test-Path "$candidate\nasm.exe") {
+              Add-Content -Path $env:GITHUB_PATH -Value $candidate -Encoding utf8
+              $env:PATH = "$candidate;$env:PATH"
+              break
+            }
+          }
+          nasm -v
       - name: Produce build receipt and assemble package
         shell: python
         run: |
@@ -185,7 +200,12 @@ jobs:
               if target_os == 'windows':
                   if icon is None:
                       raise ValueError('Windows lane blocked: reviewed ICO resource is missing')
-                  tools = sorted(glob.glob(os.environ['ProgramFiles(x86)'] + '/Windows Kits/10/bin/*/x64/rc.exe'))
+                  arch_dirs = ['arm64', 'x64'] if os.environ.get('RUNNER_ARCH', '').upper() == 'ARM64' else ['x64', 'arm64']
+                  tools = []
+                  for arch_dir in arch_dirs:
+                      tools = sorted(glob.glob(os.environ['ProgramFiles(x86)'] + f'/Windows Kits/10/bin/*/{arch_dir}/rc.exe'))
+                      if tools:
+                          break
                   if not tools:
                       raise ValueError('Windows resource compiler is missing')
                   resource = out / 'resources.obj'

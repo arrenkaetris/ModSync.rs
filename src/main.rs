@@ -430,13 +430,76 @@ enum Action {
     },
     #[command(hide = true)]
     TorrentSeed {
-        archive: PathBuf,
+        archive: Option<PathBuf>,
+        #[arg(long, hide = true)]
+        url: Option<String>,
+        #[arg(long, hide = true)]
+        source_dir: Option<PathBuf>,
+        #[arg(long, hide = true)]
+        filename: Option<String>,
+        #[arg(long, hide = true)]
+        sha256: Option<String>,
+        #[arg(long, hide = true)]
+        settings_dir: Option<PathBuf>,
+        #[arg(long, hide = true)]
+        nexus_mods_api_key: Option<String>,
+        #[arg(long, hide = true)]
+        nexus_api_base: Option<String>,
+        #[arg(long, hide = true)]
+        deadlystream_base: Option<String>,
+        #[arg(long, hide = true)]
+        mega_api_base: Option<String>,
+        #[arg(long, hide = true)]
+        extra_ca_file: Option<PathBuf>,
+        #[arg(long, hide = true)]
+        max_expanded_bytes: Option<u64>,
+        #[arg(long, hide = true)]
+        scratch_dir: Option<PathBuf>,
+        #[arg(long, hide = true)]
+        plain: bool,
         #[arg(long)]
         tracker: Vec<String>,
         #[arg(long)]
         authored_magnet: Option<String>,
         #[arg(long)]
         torrent_info: Option<String>,
+        #[command(flatten)]
+        proxy: TorrentProxyArgs,
+    },
+    #[command(hide = true)]
+    TorrentDerive {
+        #[arg(long, hide = true)]
+        archive: Option<PathBuf>,
+        #[arg(long = "url", hide = true)]
+        url: Vec<String>,
+        #[arg(long, hide = true)]
+        source_dir: Option<PathBuf>,
+        #[arg(long, hide = true)]
+        filename: Option<String>,
+        #[arg(long, hide = true)]
+        sha256: Option<String>,
+        #[arg(long, hide = true)]
+        settings_dir: Option<PathBuf>,
+        #[arg(long, hide = true)]
+        nexus_mods_api_key: Option<String>,
+        #[arg(long, hide = true)]
+        nexus_api_base: Option<String>,
+        #[arg(long, hide = true)]
+        deadlystream_base: Option<String>,
+        #[arg(long, hide = true)]
+        mega_api_base: Option<String>,
+        #[arg(long, hide = true)]
+        extra_ca_file: Option<PathBuf>,
+        #[arg(long, hide = true)]
+        max_expanded_bytes: Option<u64>,
+        #[arg(long, hide = true)]
+        scratch_dir: Option<PathBuf>,
+        #[arg(long, hide = true)]
+        json_array: bool,
+        #[arg(long, hide = true)]
+        seed: bool,
+        #[arg(long, hide = true)]
+        tracker: Vec<String>,
         #[command(flatten)]
         proxy: TorrentProxyArgs,
     },
@@ -2864,6 +2927,13 @@ fn dispatch(command: Option<Action>, case_insensitive_pathing: bool) -> Result<(
                 scratch_dir: scratch_dir.clone(),
                 max_expanded_bytes,
             };
+            if effective_mode != p2p::PeerMode::Off {
+                if let Some(dir) = settings_dir.as_deref() {
+                    let _ = modsync::resource_index::load_dynamic_dir(dir);
+                } else if let Ok(default_dir) = modsync::profiles::settings_directory(None) {
+                    let _ = modsync::resource_index::load_dynamic_dir(&default_dir);
+                }
+            }
             let plan_options = orchestrator::PlanOptions {
                 source_dir: source_dir.clone(),
                 resolution: None,
@@ -3172,17 +3242,169 @@ fn dispatch(command: Option<Action>, case_insensitive_pathing: bool) -> Result<(
         }
         Some(Action::TorrentSeed {
             archive,
+            url,
+            source_dir,
+            filename,
+            sha256,
+            settings_dir,
+            nexus_mods_api_key,
+            nexus_api_base,
+            deadlystream_base,
+            mega_api_base,
+            extra_ca_file,
+            max_expanded_bytes,
+            scratch_dir,
+            plain,
             tracker,
             authored_magnet,
             torrent_info,
             proxy,
-        }) => modsync::p2p::cli_seed(
-            &archive,
+        }) => {
+            ensure!(
+                !(archive.is_some() && url.is_some()),
+                "Supply either an archive path or --url, not both"
+            );
+            ensure!(
+                archive.is_some() || url.is_some(),
+                "Supply an archive path or --url"
+            );
+            if let Some(archive_path) = archive {
+                modsync::p2p::cli_seed(
+                    &archive_path,
+                    tracker,
+                    authored_magnet.as_deref(),
+                    torrent_info.as_deref(),
+                    plain,
+                    &proxy.into(),
+                )
+            } else {
+                ensure!(!plain, "--plain cannot be used with --url");
+                ensure!(
+                    authored_magnet.is_none() && torrent_info.is_none(),
+                    "--authored-magnet and --torrent-info cannot be used with --url"
+                );
+                let cancelled = modsync::p2p::stop_signal_flag()?;
+                let loopback_ca = extra_ca_file
+                    .as_deref()
+                    .map(modsync::download::LoopbackCa::from_pem_file)
+                    .transpose()?;
+                let request = modsync::download_orchestrator::LinkIdentityRequest {
+                    url: url.unwrap(),
+                    filename,
+                    expected_sha256: sha256,
+                    work_dir: source_dir,
+                    settings_dir,
+                    archive: modsync::archive::Options {
+                        scratch_dir,
+                        max_expanded_bytes,
+                    },
+                    nexus_api_key: nexus_mods_api_key,
+                    nexus_api_base,
+                    deadlystream_base,
+                    mega_api_base,
+                };
+                let batch = modsync::download_orchestrator::derive_from_download_link_with_paths(
+                    &request,
+                    loopback_ca.as_ref(),
+                    &cancelled,
+                )?;
+                modsync::p2p::cli_seed_derived_batch(&batch.items, tracker, &proxy.into())
+            }
+        }
+        Some(Action::TorrentDerive {
+            archive,
+            url,
+            source_dir,
+            filename,
+            sha256,
+            settings_dir,
+            nexus_mods_api_key,
+            nexus_api_base,
+            deadlystream_base,
+            mega_api_base,
+            extra_ca_file,
+            max_expanded_bytes,
+            scratch_dir,
+            json_array,
+            seed,
             tracker,
-            authored_magnet.as_deref(),
-            torrent_info.as_deref(),
-            &proxy.into(),
-        ),
+            proxy,
+        }) => {
+            ensure!(
+                archive.is_some() || !url.is_empty(),
+                "Supply --archive or --url"
+            );
+            let archive_options = modsync::archive::Options {
+                scratch_dir,
+                max_expanded_bytes,
+            };
+            if let Some(archive_path) = archive {
+                let cancelled = modsync::p2p::stop_signal_flag()?;
+                let entry = modsync::p2p::derive_encrypted_torrent_cancelled(
+                    &archive_path,
+                    &url,
+                    &archive_options,
+                    &cancelled,
+                )?;
+                if let Some(expected) = sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    ensure!(
+                        entry.sha256.eq_ignore_ascii_case(expected),
+                        "Archive SHA-256 {} does not match expected {}",
+                        entry.sha256,
+                        expected
+                    );
+                }
+                let entry =
+                    modsync::resource_index::register_entry(entry, settings_dir.as_deref())?;
+                if seed {
+                    modsync::p2p::cli_seed_derived(&archive_path, &entry, tracker, &proxy.into())
+                } else if json_array {
+                    println!("{}", serde_json::to_string_pretty(&vec![entry])?);
+                    Ok(())
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&entry)?);
+                    Ok(())
+                }
+            } else {
+                ensure!(
+                    url.len() == 1,
+                    "Supply a single --url when --archive is omitted"
+                );
+                let cancelled = modsync::p2p::stop_signal_flag()?;
+                let loopback_ca = extra_ca_file
+                    .as_deref()
+                    .map(modsync::download::LoopbackCa::from_pem_file)
+                    .transpose()?;
+                let request = modsync::download_orchestrator::LinkIdentityRequest {
+                    url: url.into_iter().next().unwrap(),
+                    filename,
+                    expected_sha256: sha256,
+                    work_dir: source_dir,
+                    settings_dir,
+                    archive: archive_options,
+                    nexus_api_key: nexus_mods_api_key,
+                    nexus_api_base,
+                    deadlystream_base,
+                    mega_api_base,
+                };
+                let batch = modsync::download_orchestrator::derive_from_download_link_with_paths(
+                    &request,
+                    loopback_ca.as_ref(),
+                    &cancelled,
+                )?;
+                if seed {
+                    modsync::p2p::cli_seed_derived_batch(&batch.items, tracker, &proxy.into())
+                } else {
+                    let entries: Vec<_> = batch.items.into_iter().map(|(e, _)| e).collect();
+                    if json_array || entries.len() > 1 {
+                        println!("{}", serde_json::to_string_pretty(&entries)?);
+                    } else {
+                        println!("{}", serde_json::to_string_pretty(&entries[0])?);
+                    }
+                    Ok(())
+                }
+            }
+        }
         Some(Action::TorrentSeedCatalog {
             objects_dir,
             catalog,

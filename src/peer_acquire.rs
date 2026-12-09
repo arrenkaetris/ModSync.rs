@@ -74,6 +74,9 @@ impl PeerAcquire {
                 torrent_info.insert((component.guid.clone(), url.clone()), entry);
             }
         }
+        if let Some(dir) = &cache_dir {
+            let _ = crate::resource_index::load_dynamic_dir(dir);
+        }
         Self {
             settings,
             archive,
@@ -323,25 +326,54 @@ impl Acquire for PeerAcquire {
             } if peer_sha.eq_ignore_ascii_case(sha256) => Some(magnet.as_str()),
             _ => None,
         });
-        let catalog_entry = matching_peer
-            .is_none()
-            .then(|| crate::resource_index::lookup_by_sha256(sha256))
-            .flatten();
-        let Some(magnet) = matching_peer.or_else(|| catalog_entry.map(|e| e.magnet.as_str()))
-        else {
+        if let Some(magnet) = matching_peer {
+            let Ok(precheck) = p2p::sanitize_magnet(magnet, &[]) else {
+                return;
+            };
+            let Ok(info_bytes) = self.resolve_torrent_info(target, &precheck.info_hash, sha256)
+            else {
+                return;
+            };
+            direct.enroll_seed(
+                path,
+                AuthoredTorrent {
+                    magnet,
+                    torrent_info: info_bytes.as_deref(),
+                },
+                sha256,
+                &policy.all_trackers,
+            );
             return;
+        }
+        let source_urls = crate::download_orchestrator::target_source_urls(target);
+        let entry = match crate::resource_index::lookup_by_sha256(sha256) {
+            Some(existing) if existing.encrypted => {
+                let mut merged = existing;
+                merged.urls.extend(source_urls);
+                crate::resource_index::register_entry(merged.clone(), self.cache_dir.as_deref())
+                    .unwrap_or(merged)
+            }
+            _ => {
+                let Ok(derived) = p2p::derive_encrypted_torrent_cancelled(
+                    path,
+                    &source_urls,
+                    &self.archive,
+                    &AtomicBool::new(false),
+                ) else {
+                    return;
+                };
+                crate::resource_index::register_entry(derived.clone(), self.cache_dir.as_deref())
+                    .unwrap_or(derived)
+            }
         };
-        let Ok(precheck) = p2p::sanitize_magnet(magnet, &[]) else {
-            return;
-        };
-        let Ok(info_bytes) = self.resolve_torrent_info(target, &precheck.info_hash, sha256) else {
+        let Ok(info_bytes) = p2p::base64_decode(&entry.torrent_info) else {
             return;
         };
         direct.enroll_seed(
             path,
             AuthoredTorrent {
-                magnet,
-                torrent_info: info_bytes.as_deref(),
+                magnet: &entry.magnet,
+                torrent_info: Some(&info_bytes),
             },
             sha256,
             &policy.all_trackers,
