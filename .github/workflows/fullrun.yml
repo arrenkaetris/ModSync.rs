@@ -178,25 +178,21 @@ jobs:
     secrets:
       ARTIFACT_SEAL_KEY: ${{ secrets.ARTIFACT_SEAL_KEY }}
 
-  install:
-    name: install-${{ matrix.game }}-${{ matrix.mode }}-${{ matrix.patcher_backend }}
+  acquire:
+    name: acquire-${{ matrix.game }}
     needs: [plan, production]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.production.result == 'success' && (needs.plan.outputs.operation == 'full' || needs.plan.outputs.operation == 'install') }}
     strategy:
       fail-fast: false
       matrix:
         game: ${{ fromJSON(needs.plan.outputs.games) }}
-        mode: ${{ fromJSON(needs.plan.outputs.modes) }}
-        patcher_backend: [ody-patcher, holo-patcher, mod-packaged]
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       GAME: ${{ matrix.game }}
-      MODE: ${{ matrix.mode }}
-      PATCHER_ENGINE: ${{ matrix.patcher_backend }}
+      MODES: ${{ join(fromJSON(needs.plan.outputs.modes), ',') }}
       PLAN_ID: ${{ needs.plan.outputs.plan_id }}
       INSTALL_PROFILE: ${{ needs.plan.outputs.install_profile }}
-      RUSTUP_TOOLCHAIN: 1.95.0
     steps:
       - name: Checkout owned CI
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -227,28 +223,21 @@ jobs:
           ARTSTORE_REPOSITORY: ${{ github.repository }}
         run: |
           python tools/modsync-ci/fullrun_stage.py identity --engine . --guides guide-input \
-            --engine-sha "$ENGINE_SHA" --guide-sha "$GUIDE_SHA" --output "$RUNNER_TEMP/lane-evidence/identity.json"
+            --engine-sha "$ENGINE_SHA" --guide-sha "$GUIDE_SHA" --output "$RUNNER_TEMP/acquire-evidence/identity.json"
       - name: Reserve space on the disposable hosted runner
         run: |
-          sudo rm -rf -- /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo rm -rf -- /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/powershell
           df -h "$RUNNER_TEMP"
           echo "FULLRUN_STORAGE_ROOT=$RUNNER_TEMP" >> "$GITHUB_ENV"
-      - name: Prepare native production runtime
+      - name: Prepare minimal acquisition runtime
         shell: bash
         env:
           DIAGNOSTICS_ENCRYPTION_RECIPIENT: ${{ vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT || secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
         run: |
-          packages=(age zstd 7zip 7zip-rar unrar megatools libarchive-tools pkg-config libssl-dev)
+          packages=(age zstd 7zip 7zip-rar unrar megatools libarchive-tools pkg-config libssl-dev openssl)
           if [[ "$INSTALL_PROFILE" == exhaustive ]]; then packages+=(btrfs-progs); fi
-          if [[ "$GAME" == k2 || "$PATCHER_ENGINE" != ody-patcher ]]; then
-            sudo dpkg --add-architecture i386
-            packages+=(wine wine64 wine32:i386 xvfb xauth)
-          fi
-          if [[ "$PATCHER_ENGINE" == mod-packaged ]]; then
-            packages+=(xdotool tesseract-ocr scrot gcc-mingw-w64-i686)
-          fi
-          if [[ "$MODE" == gui ]]; then
-            packages+=(xvfb xauth python3-tk tesseract-ocr libxkbcommon-x11-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev libwayland-dev scrot)
+          if [[ ",$MODES," != *,cli,* ]]; then
+            packages+=(libxkbcommon-x11-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev libwayland-dev)
           fi
           warp_repo=0
           if curl -fsSL --max-time 20 https://pkg.cloudflareclient.com/pubkey.gpg \
@@ -282,26 +271,11 @@ jobs:
               exit 1
             fi
           fi
+          sudo apt-get clean
           if [[ -n "$DIAGNOSTICS_ENCRYPTION_RECIPIENT" ]]; then
             age --encrypt --recipient "$DIAGNOSTICS_ENCRYPTION_RECIPIENT" </dev/null >/dev/null
           fi
-          python -m pip install pykotor==2.3.12 gdown==5.2.0
-          if [[ "$PATCHER_ENGINE" == holo-patcher ]]; then
-            python -m pip install loggerplus==0.1.3 ply==3.11 charset-normalizer==3.5.2 defusedxml==0.7.1
-            python tools/modsync-ci/bootstrap_holopatcher.py --directory "$RUNNER_TEMP/holopatcher-resources" \
-              --logs "$RUNNER_TEMP/lane-evidence/holopatcher-bootstrap"
-          fi
-          if [[ "$PATCHER_ENGINE" == mod-packaged ]]; then
-            python -m pip install pytesseract==0.3.13 Pillow==11.3.0
-          fi
-          python tools/modsync-ci/bootstrap_rclone.py --directory "$RUNNER_TEMP/rclone"
-          echo "$RUNNER_TEMP/rclone" >> "$GITHUB_PATH"
-      - name: Install native GUI input libraries
-        if: ${{ matrix.mode == 'gui' }}
-        run: |
-          python -m pip install PyAutoGUI==0.9.54 pytesseract==0.3.13 Pillow==11.3.0
-          python -c 'import tkinter'
-      - name: Prepare private copy-on-write storage for exhaustive installs
+      - name: Prepare private copy-on-write storage for exhaustive profile
         id: storage
         if: needs.plan.outputs.install_profile == 'exhaustive'
         shell: bash
@@ -353,6 +327,186 @@ jobs:
             fi
           fi
           exit 0
+      - name: Acquire and seal game archives
+        id: acquisition
+        env:
+          ARTSTORE_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
+          ARTIFACT_SEAL_KEY: ${{ secrets.ARTIFACT_SEAL_KEY }}
+        run: |
+          acquire_mode=gui
+          if [[ ",$MODES," == *,cli,* ]]; then
+            acquire_mode=cli
+          fi
+          python tools/modsync-ci/fullrun_stage.py acquire --engine . --guides guide-input \
+            --game "$GAME" --mode "$acquire_mode" \
+            --work-dir "$FULLRUN_STORAGE_ROOT/acquire-work" \
+            --output "$RUNNER_TEMP/acquire-evidence" \
+            --bundle-out "$FULLRUN_STORAGE_ROOT/acquired-bundle.seal" \
+            --install-profile "$INSTALL_PROFILE"
+      - name: Disable network tunnel
+        if: always()
+        shell: bash
+        run: |
+          if command -v warp-cli >/dev/null 2>&1; then
+            warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
+          fi
+      - name: Upload acquired input bundle
+        if: steps.acquisition.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: acquired-inputs-${{ matrix.game }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.FULLRUN_STORAGE_ROOT }}/acquired-bundle.seal
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Retain encrypted acquire evidence
+        if: ${{ (success() || failure()) && steps.admission.outcome == 'success' }}
+        uses: ./.github/actions/retain-fullrun-evidence
+        with:
+          source: ${{ runner.temp }}/acquire-evidence
+          name: fullrun-acquire-${{ matrix.game }}-${{ github.run_id }}-${{ github.run_attempt }}
+          encryption-key: ${{ !vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT && !secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT && secrets.DIAGNOSTICS_ENCRYPTION_KEY || '' }}
+          encryption-recipient: ${{ vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT || secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
+      - name: Release disposable exhaustive storage
+        if: ${{ always() && steps.storage.outcome == 'success' }}
+        env:
+          STORAGE_ROOT: ${{ steps.storage.outputs.root }}
+          STORAGE_IMAGE: ${{ steps.storage.outputs.image }}
+        run: |
+          echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "FULLRUN_STORAGE_ROOT=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          sudo umount -- "$STORAGE_ROOT"
+          rm -- "$STORAGE_IMAGE"
+          rmdir -- "$STORAGE_ROOT"
+
+  install:
+    name: install-${{ matrix.game }}-${{ matrix.mode }}-${{ matrix.patcher_backend }}
+    needs: [plan, production, acquire]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.production.result == 'success' && needs.acquire.result == 'success' && (needs.plan.outputs.operation == 'full' || needs.plan.outputs.operation == 'install') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        game: ${{ fromJSON(needs.plan.outputs.games) }}
+        mode: ${{ fromJSON(needs.plan.outputs.modes) }}
+        patcher_backend: [ody-patcher, holo-patcher, mod-packaged]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      GAME: ${{ matrix.game }}
+      MODE: ${{ matrix.mode }}
+      PATCHER_ENGINE: ${{ matrix.patcher_backend }}
+      PLAN_ID: ${{ needs.plan.outputs.plan_id }}
+      INSTALL_PROFILE: ${{ needs.plan.outputs.install_profile }}
+      RUSTUP_TOOLCHAIN: 1.95.0
+    steps:
+      - name: Checkout owned CI
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Check install-stage credentials before materialization
+        id: admission
+        env:
+          ARTIFACT_SEAL_KEY: ${{ secrets.ARTIFACT_SEAL_KEY }}
+          DIAGNOSTICS_ENCRYPTION_KEY: ${{ secrets.DIAGNOSTICS_ENCRYPTION_KEY }}
+          DIAGNOSTICS_ENCRYPTION_RECIPIENT: ${{ vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT || secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
+        run: python tools/modsync-ci/fullrun_contract.py check-credentials --stage install
+      - name: Checkout admitted guides
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: ${{ needs.plan.outputs.guide_repository }}
+          ref: ${{ needs.plan.outputs.guide_sha }}
+          path: guide-input
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with: {python-version: '3.12'}
+      - name: Verify actual engine and guide identities
+        env:
+          ENGINE_SHA: ${{ needs.plan.outputs.engine_sha }}
+          GUIDE_SHA: ${{ needs.plan.outputs.guide_sha }}
+          ARTSTORE_REPOSITORY: ${{ github.repository }}
+        run: |
+          python tools/modsync-ci/fullrun_stage.py identity --engine . --guides guide-input \
+            --engine-sha "$ENGINE_SHA" --guide-sha "$GUIDE_SHA" --output "$RUNNER_TEMP/lane-evidence/identity.json"
+      - name: Reserve space on the disposable hosted runner
+        run: |
+          sudo rm -rf -- /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/powershell
+          df -h "$RUNNER_TEMP"
+          echo "FULLRUN_STORAGE_ROOT=$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Prepare native production runtime
+        shell: bash
+        env:
+          DIAGNOSTICS_ENCRYPTION_RECIPIENT: ${{ vars.DIAGNOSTICS_ENCRYPTION_RECIPIENT || secrets.DIAGNOSTICS_ENCRYPTION_RECIPIENT }}
+        run: |
+          packages=(age zstd 7zip 7zip-rar unrar megatools libarchive-tools pkg-config libssl-dev)
+          if [[ "$INSTALL_PROFILE" == exhaustive ]]; then packages+=(btrfs-progs); fi
+          if [[ "$GAME" == k2 || "$PATCHER_ENGINE" != ody-patcher ]]; then
+            sudo dpkg --add-architecture i386
+            packages+=(wine wine64 wine32:i386 xvfb xauth)
+          fi
+          if [[ "$PATCHER_ENGINE" == mod-packaged ]]; then
+            packages+=(xdotool tesseract-ocr scrot gcc-mingw-w64-i686)
+          fi
+          if [[ "$MODE" == gui ]]; then
+            packages+=(xvfb xauth python3-tk tesseract-ocr libxkbcommon-x11-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev libwayland-dev scrot)
+          fi
+          sudo sed -i 's|http://[a-z0-9.-]*ec2\.archive\.ubuntu\.com|http://archive.ubuntu.com|g' /etc/apt/apt-mirrors.txt /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null || true
+          apt_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          sudo apt-get "${apt_opts[@]}" update -qq
+          sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends "${packages[@]}"
+          sudo apt-get clean
+          if [[ -n "$DIAGNOSTICS_ENCRYPTION_RECIPIENT" ]]; then
+            age --encrypt --recipient "$DIAGNOSTICS_ENCRYPTION_RECIPIENT" </dev/null >/dev/null
+          fi
+          python -m pip install pykotor==2.3.12 gdown==5.2.0
+          if [[ "$PATCHER_ENGINE" == holo-patcher ]]; then
+            python -m pip install loggerplus==0.1.3 ply==3.11 charset-normalizer==3.5.2 defusedxml==0.7.1
+            python tools/modsync-ci/bootstrap_holopatcher.py --directory "$RUNNER_TEMP/holopatcher-resources" \
+              --logs "$RUNNER_TEMP/lane-evidence/holopatcher-bootstrap"
+          fi
+          if [[ "$PATCHER_ENGINE" == mod-packaged ]]; then
+            python -m pip install pytesseract==0.3.13 Pillow==11.3.0
+          fi
+          python tools/modsync-ci/bootstrap_rclone.py --directory "$RUNNER_TEMP/rclone"
+          echo "$RUNNER_TEMP/rclone" >> "$GITHUB_PATH"
+      - name: Install native GUI input libraries
+        if: ${{ matrix.mode == 'gui' }}
+        run: |
+          python -m pip install PyAutoGUI==0.9.54 pytesseract==0.3.13 Pillow==11.3.0
+          python -c 'import tkinter'
+      - name: Prepare private copy-on-write storage for exhaustive installs
+        id: storage
+        if: needs.plan.outputs.install_profile == 'exhaustive'
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          available=$(df -B1 --output=avail "$RUNNER_TEMP" | tail -n 1)
+          capacity=$((available - 6 * 1024 * 1024 * 1024))
+          if (( capacity < 40 * 1024 * 1024 * 1024 )); then
+            echo '::error::Exhaustive installation needs at least 40 GiB after reserving 6 GiB for the host.'
+            exit 1
+          fi
+          image=$(mktemp "$RUNNER_TEMP/fullrun-storage.XXXXXX.img")
+          storage_root=$(mktemp -d "$RUNNER_TEMP/fullrun-storage.XXXXXX")
+          truncate --size "$capacity" "$image"
+          mkfs.btrfs -q -f "$image"
+          sudo mount -o loop,compress=zstd:1 "$image" "$storage_root"
+          sudo chown "$(id -u):$(id -g)" "$storage_root"
+          chmod 700 "$storage_root"
+          mkdir "$storage_root/scratch"
+          echo "FULLRUN_STORAGE_ROOT=$storage_root" >> "$GITHUB_ENV"
+          echo "TMPDIR=$storage_root/scratch" >> "$GITHUB_ENV"
+          echo "root=$storage_root" >> "$GITHUB_OUTPUT"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          df -h "$storage_root"
+      - name: Download acquired input bundle
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: acquired-inputs-${{ matrix.game }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.FULLRUN_STORAGE_ROOT }}/acquired-input
       - name: Restore base game installation
         id: seed
         env:
@@ -383,14 +537,9 @@ jobs:
           python tools/modsync-ci/fullrun_stage.py install --engine . --guides guide-input \
             --game "$GAME" --mode "$MODE" --game-dir "$FULLRUN_STORAGE_ROOT/game" \
             --work-dir "$FULLRUN_STORAGE_ROOT/lane-work" --output "$RUNNER_TEMP/lane-evidence" \
+            --acquired-bundle "$FULLRUN_STORAGE_ROOT/acquired-input/acquired-bundle.seal" \
+            --consume-acquired-bundle \
             --install-profile "$INSTALL_PROFILE" "${backend_options[@]}"
-      - name: Disable network tunnel
-        if: always()
-        shell: bash
-        run: |
-          if command -v warp-cli >/dev/null 2>&1; then
-            warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
-          fi
       - name: Stage comparison manifests for the same-run comparison job
         if: steps.installation.outcome == 'success'
         env:
@@ -471,7 +620,7 @@ jobs:
 
   result:
     name: ${{ github.event_name == 'pull_request' && 'PR installation gate' || github.event_name == 'push' && 'Branch installation result' || 'Manual requested-scope result' }}
-    needs: [plan, toolkit, lint, production, install, comparison]
+    needs: [plan, toolkit, lint, production, acquire, install, comparison]
     if: ${{ always() && (needs.plan.result != 'success' || needs.plan.outputs.install_profile != 'quick' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -487,6 +636,7 @@ jobs:
           NEEDS_JSON: ${{ toJSON(needs) }}
           OPERATION: ${{ needs.plan.outputs.operation || 'check' }}
           REQUIRE_PRODUCTION: ${{ needs.plan.outputs.operation == 'full' || needs.plan.outputs.operation == 'install' }}
+          REQUIRE_ACQUIRE: ${{ needs.plan.outputs.operation == 'full' || needs.plan.outputs.operation == 'install' }}
           REQUIRE_COMPARISON: ${{ needs.plan.outputs.operation == 'full' || needs.plan.outputs.operation == 'install' }}
           REQUIRE_LINT: ${{ needs.plan.outputs.install_profile != 'quick' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) }}
         run: python tools/modsync-ci/fullrun_contract.py aggregate --operation "$OPERATION" --output "$RUNNER_TEMP/fullrun-result.json"

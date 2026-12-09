@@ -54,10 +54,11 @@ class WorkflowGraph(unittest.TestCase):
         self.assertEqual(main["jobs"]["comparison"]["strategy"]["fail-fast"], "false")
         gate = main["jobs"]["result"]
         self.assertIn("always()", gate["if"])
-        self.assertEqual(set(gate["needs"]), {"plan", "toolkit", "lint", "production", "install", "comparison"})
+        self.assertEqual(set(gate["needs"]), {"plan", "toolkit", "lint", "production", "acquire", "install", "comparison"})
         collector = next(step for step in gate["steps"] if "NEEDS_JSON" in step.get("env", {}))
         self.assertIn("REQUIRE_COMPARISON", collector["env"])
         self.assertIn("REQUIRE_PRODUCTION", collector["env"])
+        self.assertIn("REQUIRE_ACQUIRE", collector["env"])
         self.assertIn("REQUIRE_LINT", collector["env"])
         self.assertIn("!= 'quick'", main["jobs"]["lint"]["if"])
         self.assertIn("!= 'quick'", collector["env"]["REQUIRE_LINT"])
@@ -66,21 +67,59 @@ class WorkflowGraph(unittest.TestCase):
         self.assertEqual(producer["with"]["modes"], "${{ needs.plan.outputs.modes }}")
         self.assertIn("!= 'quick'", producer["if"])
         self.assertIn("production", main["jobs"]["install"]["needs"])
+        self.assertIn("acquire", main["jobs"]["install"]["needs"])
     def test_install_admits_skipped_producers_but_not_cancelled_or_invalid_plans(self):
         main = yaml.load((ROOT / ".github/workflows/fullrun.yml").read_text(), Loader=yaml.BaseLoader)
         expression = main["jobs"]["install"]["if"][3:-2].strip()
-        for operation, plan, production, cancelled, expected in (("install","success","success",False,True),
-                                                    ("full","success","success",False,True),
-                                                    ("install","failure","success",False,False),
-                                                    ("install","success","failure",False,False),
-                                                    ("install","success","skipped",False,False),
-                                                    ("install","success","success",True,False)):
+        for operation, plan, production, acquire, cancelled, expected in (
+                ("install", "success", "success", "success", False, True),
+                ("full", "success", "success", "success", False, True),
+                ("check", "success", "success", "success", False, False),
+                ("install", "failure", "success", "success", False, False),
+                ("install", "success", "failure", "success", False, False),
+                ("install", "success", "skipped", "success", False, False),
+                ("install", "success", "success", "failure", False, False),
+                ("install", "success", "success", "skipped", False, False),
+                ("install", "success", "success", "success", True, False)):
             value = expression.replace("needs.plan.outputs.operation", repr(operation)).replace("needs.plan.result", repr(plan))
-            value = value.replace("needs.production.result", repr(production))
+            value = value.replace("needs.production.result", repr(production)).replace("needs.acquire.result", repr(acquire))
             for name, result in (("success",False),("failure",False),("cancelled",cancelled)):
                 value = value.replace(name+"()", repr(result))
             value = value.replace("&&", " and ").replace("||", " or ").replace("!", " not ")
             self.assertEqual(eval(value, {"__builtins__": {}}), expected)
+    def test_acquire_runs_once_per_game_before_install_with_headroom(self):
+        main = yaml.load((ROOT / ".github/workflows/fullrun.yml").read_text(), Loader=yaml.BaseLoader)
+        acquire = main["jobs"]["acquire"]
+        self.assertEqual(acquire["needs"], ["plan", "production"])
+        self.assertEqual(acquire["strategy"]["fail-fast"], "false")
+        self.assertEqual(acquire["strategy"]["matrix"], {"game": "${{ fromJSON(needs.plan.outputs.games) }}"})
+        self.assertGreaterEqual(int(acquire["timeout-minutes"]), 120)
+        acquire_expr = acquire["if"][3:-2].strip()
+        for operation, plan, production, cancelled, expected in (
+                ("install", "success", "success", False, True),
+                ("full", "success", "success", False, True),
+                ("check", "success", "success", False, False),
+                ("full", "failure", "success", False, False),
+                ("full", "success", "skipped", False, False),
+                ("full", "success", "success", True, False)):
+            value = acquire_expr.replace("needs.plan.outputs.operation", repr(operation)).replace("needs.plan.result", repr(plan))
+            value = value.replace("needs.production.result", repr(production))
+            for name, result in (("success", False), ("failure", False), ("cancelled", cancelled)):
+                value = value.replace(name + "()", repr(result))
+            value = value.replace("&&", " and ").replace("||", " or ").replace("!", " not ")
+            self.assertEqual(eval(value, {"__builtins__": {}}), expected)
+        acquire_step = next(s for s in acquire["steps"] if s.get("id") == "acquisition")
+        self.assertIn("fullrun_stage.py acquire", acquire_step["run"])
+        self.assertIn("--bundle-out", acquire_step["run"])
+        upload_step = next(s for s in acquire["steps"] if s.get("uses", "").startswith("actions/upload-artifact@"))
+        self.assertEqual(upload_step["with"]["name"], "acquired-inputs-${{ matrix.game }}-${{ github.run_id }}-${{ github.run_attempt }}")
+
+        install = main["jobs"]["install"]
+        self.assertGreaterEqual(int(install["timeout-minutes"]), 180)
+        download_step = next(s for s in install["steps"] if s.get("uses", "").startswith("actions/download-artifact@"))
+        self.assertEqual(download_step["with"]["name"], "acquired-inputs-${{ matrix.game }}-${{ github.run_id }}-${{ github.run_attempt }}")
+        install_step = next(s for s in install["steps"] if s.get("id") == "installation")
+        self.assertIn("--acquired-bundle", install_step["run"])
     def test_pins_are_valid_and_variants_bind_their_own_subject(self):
         config = json.loads((ROOT / ".github/fullrun.json").read_text())
         self.assertRegex(config["counterpart_sha"], r"^[0-9a-f]{40}$")

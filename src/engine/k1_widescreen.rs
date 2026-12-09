@@ -55,22 +55,28 @@ impl Engine {
                     ini.as_deref(),
                     &self.settings.cancelled,
                 )?;
-                // Recheck actual None under the owned root lock immediately before
-                // publication. Existing Some(empty), aliases, links and folders fail.
+                // Recheck INI presence/contents under the owned root lock
+                // immediately before transactional publication.
                 if self.install {
                     let exe = self.actual(&self.settings.roots.game.join("swkotor.exe"));
                     ensure!(
                         self.k1_read_file(&exe)? == baseline,
                         "K1 baseline changed before transactional replacement"
                     );
-                    let ini = self.actual(&self.settings.roots.game.join("swkotor.ini"));
-                    self.settings.roots.check(&ini)?;
-                    ensure!(
-                        matches!(fs::symlink_metadata(&ini), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
-                        "K1 authenticated absent INI appeared before transactional create"
-                    );
+                    let ini_path = self.actual(&self.settings.roots.game.join("swkotor.ini"));
+                    self.settings.roots.check(&ini_path)?;
+                    match &ini {
+                        None => ensure!(
+                            matches!(fs::symlink_metadata(&ini_path), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                            "K1 authenticated absent INI appeared before transactional create"
+                        ),
+                        Some(expected_ini) => ensure!(
+                            self.k1_read_file(&ini_path)? == *expected_ini,
+                            "K1 existing INI changed before transactional replacement"
+                        ),
+                    }
                 }
-                self.k1_publish(candidate, emit)?;
+                self.k1_publish(candidate, ini.is_some(), emit)?;
             }
             Role::Fourgb => {
                 let before = self
@@ -84,7 +90,7 @@ impl Engine {
                         "K1 HRMenus executable changed before 4GB publication"
                     );
                 }
-                self.k1_publish(candidate, emit)?;
+                self.k1_publish(candidate, false, emit)?;
             }
             Role::Galaxy => {
                 // `k1_galaxy_base` runs the linked built-in odypatcher in a
@@ -115,7 +121,11 @@ impl Engine {
                 let outcome = self.k1_galaxy_base(staged.path(), emit)?;
                 // The whole base must have succeeded before these overlay bytes
                 // are available to this consumer. Overlay alone cannot finish GUID.
-                self.k1_publish(materials.galaxy_overlay(&self.settings.cancelled)?, emit)?;
+                self.k1_publish(
+                    materials.galaxy_overlay(&self.settings.cancelled)?,
+                    false,
+                    emit,
+                )?;
                 emit(Event {
                     component: component.name.clone(),
                     step: 0,
@@ -174,6 +184,7 @@ impl Engine {
     fn k1_publish(
         &mut self,
         candidate: crate::k1_widescreen::CandidateOutput,
+        allow_ini_overwrite: bool,
         emit: &mut impl FnMut(Event),
     ) -> Result<()> {
         let mut pending = Vec::new();
@@ -194,10 +205,11 @@ impl Engine {
             )?;
             file.write_all(&bytes)?;
             file.flush()?;
+            let overwrite = relative != "swkotor.ini" || allow_ini_overwrite;
             pending.push((
                 path,
                 Content::Scratch(Arc::new(file), None, None),
-                relative != "swkotor.ini",
+                overwrite,
             ));
         }
         for (path, content, overwrite) in pending {

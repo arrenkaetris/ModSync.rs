@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -189,17 +190,12 @@ def _resolve_modsync_command(engine, mode):
     return [*cmd, "--bin", "modsync", "--"]
 
 
-def _acquire_archives(args, scope, guide_file, temp, work, modsync_cmd):
-    archives_dir = work / "archives"
-    archives_dir.mkdir(parents=True, exist_ok=True)
-    settings_dir = work / "settings"
-    settings_dir.mkdir(parents=True, exist_ok=True)
+def _plan_acquisition_items(scope, guide_file):
     items = cache.discover([str(guide_file)])
     retained_ids = None if scope is None else set(scope["archive_source_ids"])
     retained = [item for item in items if retained_ids is None or item["id"] in retained_ids]
     skipped_steps = []
     acquirable = []
-    components = []
     for item in retained:
         reason = cache.uncached_reason(item)
         if reason:
@@ -214,6 +210,115 @@ def _acquire_archives(args, scope, guide_file, temp, work, modsync_cmd):
                     })
             continue
         acquirable.append(item)
+    return acquirable, skipped_steps
+
+
+def _safe_archive_name(name):
+    if (not isinstance(name, str) or not name or name in (".", "..")
+            or "/" in name or "\\" in name or "\x00" in name):
+        raise ValueError("unsafe acquired archive filename")
+    return name
+
+
+def _verify_acquired_archives(archives_dir, restore_path, map_path, scope, guide_file):
+    if archives_dir.is_symlink() or not archives_dir.is_dir():
+        raise ValueError("acquired archives directory is missing or unsafe")
+    for meta_path in (restore_path, map_path):
+        if meta_path.is_symlink() or not meta_path.is_file():
+            raise ValueError("acquired metadata file is missing or unsafe")
+    archives_root = archives_dir.resolve(strict=True)
+    restore_data = json.loads(restore_path.read_text(encoding="utf-8"))
+    map_data = json.loads(map_path.read_text(encoding="utf-8"))
+    if (not isinstance(restore_data, dict) or restore_data.get("ok") is not True
+            or not isinstance(restore_data.get("entries"), list)
+            or not isinstance(restore_data.get("skipped_steps"), list)
+            or restore_data.get("unavailable_steps") != []
+            or not isinstance(map_data, dict)):
+        raise ValueError("acquired restore or archive-map metadata is invalid")
+    acquirable, expected_skipped = _plan_acquisition_items(scope, guide_file)
+    expected_skip_tuples = [
+        (step["section"], step["heading"], step["url"], step["reason"])
+        for step in expected_skipped
+    ]
+    actual_skip_tuples = []
+    for step in restore_data["skipped_steps"]:
+        if (not isinstance(step, dict)
+                or any(not isinstance(step.get(key), str) or not step[key].strip()
+                       for key in ("guide", "section", "heading", "url", "reason"))
+                or Path(step["guide"]).name != guide_file.name):
+            raise ValueError("acquired skipped_steps entry is invalid")
+        actual_skip_tuples.append(
+            (step["section"], step["heading"], step["url"], step["reason"])
+        )
+    if sorted(actual_skip_tuples) != sorted(expected_skip_tuples):
+        raise ValueError("acquired skipped_steps do not match current guide scope")
+
+    by_id = {}
+    for entry in restore_data["entries"]:
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+            raise ValueError("invalid entry in acquired restore report")
+        if entry["id"] in by_id:
+            raise ValueError("duplicate entry in acquired restore report: " + entry["id"])
+        by_id[entry["id"]] = entry
+    expected_ids = {item["id"] for item in acquirable}
+    if set(by_id) != expected_ids:
+        raise ValueError("acquired bundle entry inventory does not match expected guide scope")
+
+    verified = {}
+    expected_map_keys = set()
+    for item in acquirable:
+        entry = by_id[item["id"]]
+        if (entry.get("status") != "restored"
+                or cache.link_key(entry.get("url", "")) != cache.link_key(item["url"])):
+            raise ValueError("acquired archive entry is incomplete for " + item["id"])
+        files = entry.get("files")
+        if not isinstance(files, list) or not files:
+            raise ValueError("acquired entry has no verified files for " + item["id"])
+        url_key = cache.link_key(item["url"])
+        expected_map_keys.add(url_key)
+        mapped = map_data.get(url_key)
+        names = []
+        for record in files:
+            if not isinstance(record, dict):
+                raise ValueError("invalid file record in acquired restore report")
+            name = _safe_archive_name(record.get("file"))
+            expected_sha = record.get("sha256")
+            expected_size = record.get("size")
+            if (not isinstance(expected_sha, str) or not cache.SHA256.fullmatch(expected_sha)
+                    or type(expected_size) is not int or expected_size < 0):
+                raise ValueError("invalid checksum or size in acquired restore report")
+            names.append(name)
+            prior = verified.get(name)
+            if prior is not None:
+                if prior != (expected_sha, expected_size):
+                    raise ValueError("conflicting file metadata for " + name)
+                continue
+            fpath = archives_dir / name
+            if fpath.is_symlink() or not fpath.is_file() or fpath.resolve().parent != archives_root:
+                raise ValueError("acquired archive path is missing or unsafe: " + name)
+            actual_size = fpath.stat().st_size
+            if actual_size != expected_size or cache.digest(fpath) != expected_sha:
+                raise ValueError("acquired archive integrity check failed for " + name)
+            verified[name] = (expected_sha, actual_size)
+        expected_mapped = names[0] if len(names) == 1 else names
+        if mapped != expected_mapped:
+            raise ValueError("acquired archive-map mismatch for " + item["id"])
+    if set(map_data) != expected_map_keys:
+        raise ValueError("acquired archive-map contains unexpected entries")
+    for child in archives_dir.iterdir():
+        if child.is_symlink() or not child.is_file():
+            raise ValueError("acquired archives directory contains non-file entry")
+    return verified, restore_data, map_data
+
+
+def _acquire_archives(args, scope, guide_file, temp, work, modsync_cmd, workers=16):
+    archives_dir = work / "archives"
+    archives_dir.mkdir(parents=True, exist_ok=True)
+    settings_dir = work / "settings"
+    settings_dir.mkdir(parents=True, exist_ok=True)
+    acquirable, skipped_steps = _plan_acquisition_items(scope, guide_file)
+    components = []
+    for item in acquirable:
         components.append({
             "Guid": str(uuid.uuid5(uuid.NAMESPACE_URL, item["id"])),
             "Name": item["id"][:16],
@@ -259,7 +364,7 @@ def _acquire_archives(args, scope, guide_file, temp, work, modsync_cmd):
     acquire_input = work / "acquire-input.json"
     contract.write_json(acquire_input, components)
     acquire_log = temp / "acquire-private.log"
-    checked([*modsync_cmd, "fetch-downloads", "--workers", "16", "--input", str(acquire_input),
+    checked([*modsync_cmd, "fetch-downloads", "--workers", str(workers), "--input", str(acquire_input),
              "--source-dir", str(archives_dir), "--settings-dir", str(settings_dir),
              "--progress-json", "--fomod-skip", "--non-interactive"],
             acquire_log, env=installer_environment())
@@ -335,6 +440,118 @@ def _acquire_archives(args, scope, guide_file, temp, work, modsync_cmd):
     })
 
 
+def _install_from_acquired_bundle(args, scope, guide_file, temp, work):
+    bundle_path = Path(args.acquired_bundle)
+    if bundle_path.is_symlink() or not bundle_path.is_file():
+        raise ValueError("acquired bundle is missing or unsafe")
+    archives_dst = work / "archives"
+    if archives_dst.exists():
+        if archives_dst.is_symlink() or not archives_dst.is_dir() or any(archives_dst.iterdir()):
+            raise ValueError("target archives directory is not empty before unsealing")
+        archives_dst.rmdir()
+    guide_sha = hashlib.sha256(guide_file.read_bytes()).hexdigest()
+    unsealed_root = Path(tempfile.mkdtemp(prefix="unsealed-", dir=work))
+    unsealed_dir = unsealed_root / "bundle"
+    try:
+        import seal
+        seal.unseal(bundle_path, unsealed_dir)
+        manifest_path = unsealed_dir / "acquire-manifest.json"
+        restore_path = unsealed_dir / "restore.json"
+        map_path = unsealed_dir / "archive-map.json"
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            raise ValueError("acquired bundle manifest missing or unsafe")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        expected_profile = scope["profile"] if scope is not None else None
+        if (not isinstance(manifest, dict)
+                or manifest.get("schema_version") != 1
+                or manifest.get("game") != args.game
+                or manifest.get("install_profile") != expected_profile
+                or manifest.get("guide_sha256") != guide_sha
+                or manifest.get("restore_sha256") != cache.digest(restore_path)
+                or manifest.get("archive_map_sha256") != cache.digest(map_path)):
+            raise ValueError("acquired bundle identity does not match current install scope")
+        verified, restore_data, _ = _verify_acquired_archives(
+            unsealed_dir / "archives", restore_path, map_path, scope, guide_file)
+        total_bytes = sum(size for _, size in verified.values())
+        if (manifest.get("archive_count") != len(verified)
+                or manifest.get("archive_total_bytes") != total_bytes):
+            raise ValueError("acquired bundle archive counts or byte totals differ")
+        for step in restore_data["skipped_steps"]:
+            step["guide"] = str(guide_file)
+        shutil.move(str(unsealed_dir / "archives"), str(archives_dst))
+        shutil.copyfile(map_path, temp / "archive-map.json")
+        contract.write_json(temp / "restore.json", restore_data)
+    finally:
+        shutil.rmtree(unsealed_root, ignore_errors=True)
+    if getattr(args, "consume_acquired_bundle", False):
+        bundle_path.unlink()
+
+
+def acquire(args):
+    temp = Path(args.output)
+    temp.mkdir(parents=True, exist_ok=True)
+    work = Path(args.work_dir)
+    work.mkdir(parents=True, exist_ok=True)
+    bundle_out = Path(args.bundle_out)
+    guide_file = (Path(args.guides) / "content" / args.game / "full.md").resolve()
+    scope = install_scope(args, args.game) if hasattr(args, "install_profile") else None
+    if scope is not None:
+        contract.write_json(temp / "install-profile-source-scope.json", scope)
+    build_descriptor = None
+    mode = getattr(args, "mode", "cli")
+    try:
+        build_descriptor = production_build_capability(args.engine, mode, temp)
+        modsync_cmd = _resolve_modsync_command(args.engine, mode)
+        _acquire_archives(args, scope, guide_file, temp, work, modsync_cmd, workers=12)
+        if (scope is None or scope["requires_k1_widescreen_inputs"]) and native_k1_scope(args.guides):
+            auxiliary = k1_widescreen_inputs.ensure(
+                work / "archives", work / "k1-aux", temp / "k1-native-inputs.json", remote=False)
+            if auxiliary.get("ok") is not True:
+                raise ValueError("Pinned K1 native inputs unavailable; inspect encrypted acquisition evidence")
+        verified, _, _ = _verify_acquired_archives(
+            work / "archives", temp / "restore.json", temp / "archive-map.json", scope, guide_file)
+        guide_sha = hashlib.sha256(guide_file.read_bytes()).hexdigest()
+        restore_sha = cache.digest(temp / "restore.json")
+        archive_map_sha = cache.digest(temp / "archive-map.json")
+        total_bytes = sum(size for _, size in verified.values())
+        bundle_dir = Path(tempfile.mkdtemp(prefix="bundle-", dir=work))
+        try:
+            shutil.move(str(work / "archives"), str(bundle_dir / "archives"))
+            shutil.copyfile(temp / "archive-map.json", bundle_dir / "archive-map.json")
+            shutil.copyfile(temp / "restore.json", bundle_dir / "restore.json")
+            contract.write_json(bundle_dir / "acquire-manifest.json", {
+                "schema_version": 1,
+                "game": args.game,
+                "install_profile": scope["profile"] if scope is not None else None,
+                "guide_sha256": guide_sha,
+                "restore_sha256": restore_sha,
+                "archive_map_sha256": archive_map_sha,
+                "archive_count": len(verified),
+                "archive_total_bytes": total_bytes,
+            })
+            import seal
+            seal.seal(bundle_dir, bundle_out)
+        finally:
+            shutil.rmtree(bundle_dir, ignore_errors=True)
+        shutil.rmtree(work / "k1-aux", ignore_errors=True)
+        contract.write_json(temp / "acquisition-receipt.json", {
+            "schema_version": 1,
+            "status": "acquired",
+            "game": args.game,
+            "install_profile": scope["profile"] if scope is not None else None,
+            "guide_sha256": guide_sha,
+            "bundle_sha256": cache.digest(bundle_out),
+            "bundle_bytes": bundle_out.stat().st_size,
+            "archive_count": len(verified),
+            "archive_total_bytes": total_bytes,
+            "restore_sha256": restore_sha,
+            "archive_map_sha256": archive_map_sha,
+        })
+    finally:
+        if build_descriptor is not None:
+            os.close(build_descriptor)
+
+
 def install(args):
     temp = Path(args.output)
     temp.mkdir(parents=True, exist_ok=True)
@@ -347,8 +564,11 @@ def install(args):
     build_descriptor = None
     try:
         build_descriptor = production_build_capability(args.engine, args.mode, temp)
-        modsync_cmd = _resolve_modsync_command(args.engine, args.mode)
-        _acquire_archives(args, scope, guide_file, temp, work, modsync_cmd)
+        if getattr(args, "acquired_bundle", None) is not None:
+            _install_from_acquired_bundle(args, scope, guide_file, temp, work)
+        else:
+            modsync_cmd = _resolve_modsync_command(args.engine, args.mode)
+            _acquire_archives(args, scope, guide_file, temp, work, modsync_cmd)
         if (scope is None or scope["requires_k1_widescreen_inputs"]) and native_k1_scope(args.guides):
             auxiliary = k1_widescreen_inputs.ensure(
                 work / "archives", work / "k1-aux", temp / "k1-native-inputs.json", remote=False)
@@ -503,7 +723,7 @@ def retain_port_diagnostics(work, destination):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("install", "identity"):
+    for name in ("acquire", "install", "identity"):
         child = sub.add_parser(name)
         child.add_argument("--guides", required=True)
         child.add_argument("--output", required=True)
@@ -511,6 +731,13 @@ def main(argv=None):
         if name == "identity":
             child.add_argument("--engine-sha", required=True)
             child.add_argument("--guide-sha", required=True)
+        if name == "acquire":
+            child.add_argument("--install-profile", choices=("minimal", "full", "exhaustive"),
+                               default="minimal", help="original guide coverage to acquire")
+            child.add_argument("--work-dir", required=True)
+            child.add_argument("--bundle-out", required=True, type=Path)
+            child.add_argument("--game", choices=("k1", "k2"), required=True)
+            child.add_argument("--mode", choices=("cli", "gui"), default="cli")
         if name == "install":
             child.add_argument("--install-profile", choices=("minimal", "full", "exhaustive"),
                                default="minimal", help="original guide coverage to acquire and install")
@@ -518,6 +745,8 @@ def main(argv=None):
             child.add_argument("--patcher", type=Path)
             for flag in ("execute-request-dir", "execute-xvfb", "execute-wine", "execute-wineserver", "execute-wine-prefix"):
                 child.add_argument("--" + flag, type=Path)
+            child.add_argument("--acquired-bundle", type=Path)
+            child.add_argument("--consume-acquired-bundle", action="store_true")
             child.add_argument("--work-dir", required=True)
             child.add_argument("--game-dir", required=True)
             child.add_argument("--game", choices=("k1", "k2"), required=True)
@@ -527,6 +756,8 @@ def main(argv=None):
     try:
         if args.command == "identity":
             identity(args.engine, args.guides, args.engine_sha, args.guide_sha, args.output)
+        elif args.command == "acquire":
+            acquire(args)
         else:
             install(args)
         return 0

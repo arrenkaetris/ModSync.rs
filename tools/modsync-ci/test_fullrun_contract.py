@@ -217,6 +217,21 @@ class Aggregate(unittest.TestCase):
         results["lint"] = {"result": "success"}
         self.assertEqual(ci.aggregate("full", results, require_production=True, require_comparison=True, require_lint=True)["status"], "passed")
 
+    def test_full_and_install_require_acquire_when_present_or_requested(self):
+        base = {name: {"result": "success"} for name in ("plan", "toolkit", "install")}
+        for op in ("full", "install"):
+            with self.assertRaisesRegex(ValueError, "acquire"):
+                ci.aggregate(op, base, require_acquire=True)
+            for state in ("failure", "skipped", "cancelled", None):
+                with self.subTest(op=op, state=state), self.assertRaisesRegex(ValueError, "acquire"):
+                    ci.aggregate(op, {**base, "acquire": {"result": state}})
+            passed = ci.aggregate(op, {**base, "acquire": {"result": "success"}}, require_acquire=True)
+            self.assertEqual(passed["status"], "passed")
+            self.assertIn("acquire", passed["required_jobs"])
+        self.assertEqual(ci.aggregate("check", {"plan": {"result": "success"}, "toolkit": {"result": "success"}, "acquire": {"result": "skipped"}})["status"], "passed")
+        with self.assertRaises(ValueError):
+            ci.aggregate("check", {"plan": {"result": "success"}, "toolkit": {"result": "success"}, "acquire": {"result": "success"}}, require_acquire=True)
+
     def test_default_workflow_policy_uses_full_for_pr_and_dispatch(self):
         self.assertEqual(ci.workflow_policy("push")["install_profile"], "quick")
         self.assertEqual(ci.workflow_policy("pull_request")["install_profile"], "full")

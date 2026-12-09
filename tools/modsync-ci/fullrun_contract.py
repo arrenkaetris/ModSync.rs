@@ -239,7 +239,8 @@ def require_complete(report, mode, expected_guide_sha256=None, install_profile=N
             "cross_lane_parity": "unverified"}
 
 
-def aggregate(operation, results, require_comparison=False, require_production=False, require_lint=False):
+def aggregate(operation, results, require_comparison=False, require_production=False, require_lint=False,
+              require_acquire=False):
     required = {"check": ("plan", "toolkit"),
                 "full": ("plan", "toolkit", "install"),
                 "install": ("plan", "toolkit", "install")}
@@ -253,6 +254,10 @@ def aggregate(operation, results, require_comparison=False, require_production=F
         if operation not in ("full", "install"):
             raise ValueError("production builds require an installation operation")
         required[operation] += ("production",)
+    if require_acquire or (operation in ("full", "install") and "acquire" in results):
+        if operation not in ("full", "install"):
+            raise ValueError("acquisition requires an installation operation")
+        required[operation] += ("acquire",)
     missing = [name for name in required[operation]
                if not isinstance(results.get(name), dict) or results[name].get("result") != "success"]
     if missing:
@@ -367,7 +372,8 @@ def main(argv=None):
             value = aggregate(args.operation, json.loads(os.environ.get("NEEDS_JSON", "{}")),
                               require_comparison=os.environ.get("REQUIRE_COMPARISON", "false") == "true",
                               require_production=os.environ.get("REQUIRE_PRODUCTION", "false") == "true",
-                              require_lint=os.environ.get("REQUIRE_LINT", "false") == "true")
+                              require_lint=os.environ.get("REQUIRE_LINT", "false") == "true",
+                              require_acquire=os.environ.get("REQUIRE_ACQUIRE", "false") == "true")
         if args.command != "check-credentials":
             write_json(args.output, value)
         print(json.dumps(value, sort_keys=True))
