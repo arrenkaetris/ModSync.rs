@@ -287,5 +287,13 @@ class WorkflowGraph(unittest.TestCase):
             text = path.read_text()
             self.assertNotRegex(text, r"cargo(?: \+\S+)? (?:test|nextest)\b|--all-targets")
 
+    def test_lint_omits_unused_gui_debug_build_and_keeps_validator_and_clippy_gates(self):
+        main = yaml.load((ROOT / ".github/workflows/fullrun.yml").read_text(), Loader=yaml.BaseLoader)
+        runs = [step.get("run", "").strip() for step in main["jobs"]["lint"]["steps"] if "run" in step]
+        self.assertIn("cargo build --locked --no-default-features --lib --bin modsync", runs)
+        self.assertNotIn("cargo build --locked --lib --bin modsync", runs)
+        clippy_runs = [r for r in runs if r.startswith("cargo clippy ")]
+        self.assertEqual(len(clippy_runs), 4)
+
 if __name__ == "__main__":
     unittest.main()

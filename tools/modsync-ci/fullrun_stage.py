@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Thin repository-local adapters for existing archive and install tools."""
 import argparse
+import concurrent.futures
 import gzip
 import hashlib
 import json
@@ -220,6 +221,16 @@ def _safe_archive_name(name):
     return name
 
 
+def _digest_files(paths, max_workers=None):
+    if not paths:
+        return []
+    workers = min(8, (os.cpu_count() or 4) * 2) if max_workers is None else max_workers
+    if len(paths) <= 1 or workers <= 1:
+        return [cache.digest(path) for path in paths]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(paths))) as pool:
+        return list(pool.map(cache.digest, paths))
+
+
 def _verify_acquired_archives(archives_dir, restore_path, map_path, scope, guide_file):
     if archives_dir.is_symlink() or not archives_dir.is_dir():
         raise ValueError("acquired archives directory is missing or unsafe")
@@ -266,6 +277,7 @@ def _verify_acquired_archives(archives_dir, restore_path, map_path, scope, guide
 
     verified = {}
     expected_map_keys = set()
+    to_hash = []
     for item in acquirable:
         entry = by_id[item["id"]]
         if (entry.get("status") != "restored"
@@ -296,13 +308,17 @@ def _verify_acquired_archives(archives_dir, restore_path, map_path, scope, guide
             fpath = archives_dir / name
             if fpath.is_symlink() or not fpath.is_file() or fpath.resolve().parent != archives_root:
                 raise ValueError("acquired archive path is missing or unsafe: " + name)
-            actual_size = fpath.stat().st_size
-            if actual_size != expected_size or cache.digest(fpath) != expected_sha:
+            actual_size = fpath.lstat().st_size
+            if actual_size != expected_size:
                 raise ValueError("acquired archive integrity check failed for " + name)
             verified[name] = (expected_sha, actual_size)
+            to_hash.append((name, fpath, expected_sha))
         expected_mapped = names[0] if len(names) == 1 else names
         if mapped != expected_mapped:
             raise ValueError("acquired archive-map mismatch for " + item["id"])
+    for (name, _, expected_sha), actual_sha in zip(to_hash, _digest_files([p for _, p, _ in to_hash])):
+        if actual_sha != expected_sha:
+            raise ValueError("acquired archive integrity check failed for " + name)
     if set(map_data) != expected_map_keys:
         raise ValueError("acquired archive-map contains unexpected entries")
     for child in archives_dir.iterdir():
@@ -410,18 +426,26 @@ def _acquire_archives(args, scope, guide_file, temp, work, modsync_cmd, workers=
     archive_map = {}
     restore_entries = []
     archives_root = archives_dir.resolve(strict=True)
+    to_hash_paths = {}
     for item in acquirable:
         url_key = cache.link_key(item["url"])
         bucket = by_link.get(url_key)
         if not bucket or not bucket["files"]:
             raise ValueError("acquired archive missing for " + item["id"])
+        for name in bucket["files"]:
+            if name not in to_hash_paths:
+                fpath = archives_dir / name
+                if fpath.is_symlink() or not fpath.is_file() or fpath.resolve().parent != archives_root:
+                    raise ValueError("acquired archive path is missing or unsafe")
+                to_hash_paths[name] = (fpath, fpath.lstat().st_size)
+    ordered_names = list(to_hash_paths)
+    digests_by_name = dict(zip(ordered_names, _digest_files([to_hash_paths[n][0] for n in ordered_names])))
+    for item in acquirable:
+        url_key = cache.link_key(item["url"])
+        bucket = by_link[url_key]
         names = bucket["files"]
-        file_records = []
-        for name in names:
-            fpath = archives_dir / name
-            if fpath.is_symlink() or not fpath.is_file() or fpath.resolve().parent != archives_root:
-                raise ValueError("acquired archive path is missing or unsafe")
-            file_records.append({"file": name, "sha256": cache.digest(fpath), "size": fpath.stat().st_size})
+        file_records = [{"file": name, "sha256": digests_by_name[name], "size": to_hash_paths[name][1]}
+                        for name in names]
         archive_map[url_key] = names[0] if len(names) == 1 else names
         restore_entries.append({
             "id": item["id"],
@@ -445,7 +469,7 @@ def _install_from_acquired_bundle(args, scope, guide_file, temp, work):
     if bundle_path.is_symlink() or not bundle_path.is_file():
         raise ValueError("acquired bundle is missing or unsafe")
     archives_dst = work / "archives"
-    if archives_dst.exists():
+    if archives_dst.exists() or archives_dst.is_symlink():
         if archives_dst.is_symlink() or not archives_dst.is_dir() or any(archives_dst.iterdir()):
             raise ValueError("target archives directory is not empty before unsealing")
         archives_dst.rmdir()
@@ -502,7 +526,7 @@ def acquire(args):
     try:
         build_descriptor = production_build_capability(args.engine, mode, temp)
         modsync_cmd = _resolve_modsync_command(args.engine, mode)
-        _acquire_archives(args, scope, guide_file, temp, work, modsync_cmd, workers=12)
+        _acquire_archives(args, scope, guide_file, temp, work, modsync_cmd, workers=16)
         if (scope is None or scope["requires_k1_widescreen_inputs"]) and native_k1_scope(args.guides):
             auxiliary = k1_widescreen_inputs.ensure(
                 work / "archives", work / "k1-aux", temp / "k1-native-inputs.json", remote=False)
