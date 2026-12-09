@@ -58,6 +58,10 @@ pub struct NexusModFile {
     pub category_name: String,
     #[serde(default, deserialize_with = "lowercase_optional")]
     pub md5: String,
+    #[serde(default, deserialize_with = "optional_number_to_i64")]
+    pub uploaded_timestamp: Option<i64>,
+    #[serde(default)]
+    pub uploaded_time: Option<String>,
 }
 
 /// Optional wire fields for the metadata endpoint, separate from download discovery.
@@ -71,6 +75,8 @@ pub struct NexusFileMetadata {
     pub uploaded_timestamp: Option<i64>,
     #[serde(default)]
     pub md5: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -880,11 +886,15 @@ impl NexusClient {
             .client
             .get(url)
             .header("Application-Name", "ModSync")
-            .header("Application-Version", "2.0.0a1")
+            .header("Application-Version", env!("CARGO_PKG_VERSION"))
             .header(reqwest::header::ACCEPT, "application/json")
             .header(
                 reqwest::header::USER_AGENT,
-                "ModSync/2.0.0a1 (https://github.com/bodencrouch/ModSync.rs)",
+                concat!(
+                    "ModSync/",
+                    env!("CARGO_PKG_VERSION"),
+                    " (https://github.com/bodencrouch/ModSync.rs)"
+                ),
             );
         if let Some(key) = self.api_key.as_deref().filter(|key| !key.trim().is_empty()) {
             request = request.header("apikey", key);

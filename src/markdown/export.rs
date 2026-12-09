@@ -224,6 +224,16 @@ fn prepare_metadata(value: &mut Value) {
 
 pub(crate) fn render(guide: &Guide, metadata: &Value) -> Result<String> {
     let mut output = String::new();
+    if let Some(prov) = crate::model::extract_provenance_map(metadata) {
+        let prov_json = serde_json::to_string(&Value::Object(prov))?;
+        ensure!(
+            !prov_json.contains("-->"),
+            "Markdown provenance metadata contains an HTML comment terminator"
+        );
+        output.push_str("<!-- modsync:metadata ");
+        output.push_str(&prov_json);
+        output.push_str(" -->\n\n");
+    }
     let mut budget = crate::json_native::ValueBudget::default();
     let preamble = content(metadata, "preambleContent");
     if nonblank(preamble) {

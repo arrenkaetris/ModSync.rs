@@ -2992,6 +2992,11 @@ fn dispatch(command: Option<Action>, case_insensitive_pathing: bool) -> Result<(
                 return Ok(());
             }
 
+            let effective_peer_dir = settings_dir.clone().or_else(|| {
+                modsync::profiles::settings_directory(None)
+                    .ok()
+                    .filter(|dir| std::fs::create_dir_all(dir).is_ok())
+            });
             let peer: Option<Arc<dyn modsync::acquisition::Acquire>> =
                 match (effective_mode, peer_settings) {
                     (p2p::PeerMode::Off, _) => None,
@@ -2999,7 +3004,7 @@ fn dispatch(command: Option<Action>, case_insensitive_pathing: bool) -> Result<(
                         &execution,
                         peer_settings,
                         archive_options.clone(),
-                        settings_dir.clone(),
+                        effective_peer_dir,
                     ))),
                     // Unreachable: effective_mode is only non-Off when peer_settings was
                     // actually read (see above).

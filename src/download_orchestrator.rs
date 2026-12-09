@@ -776,14 +776,13 @@ fn expand_nexus_page(
             )
         })?;
     let files = client.get_mod_files_with_cancel(&game_domain, &mod_id.to_string(), cancelled)?;
-    let eligible: Vec<_> = files
-        .iter()
-        .filter(|file| {
-            NEXUS_PAGE_CATEGORIES
-                .iter()
-                .any(|category| file.category_name.eq_ignore_ascii_case(category))
-        })
-        .collect();
+    let eligible = select_eligible_nexus_files(
+        &files,
+        page,
+        component,
+        &target.registry_url,
+        guide.guide_date_epoch(),
+    );
     ensure!(
         !eligible.is_empty(),
         "Nexus mod {mod_id} lists no MAIN, UPDATE or MISCELLANEOUS file"
@@ -1242,15 +1241,25 @@ pub struct RunReport {
     pub cancelled: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+struct OriginResolvedMeta {
+    extra_url: Option<String>,
+    version: Option<String>,
+    file_id: Option<String>,
+    uploaded_at: Option<String>,
+}
+
 struct RunContext<'a> {
     loopback_ca: Option<&'a download::LoopbackCa>,
     plan: &'a AcquisitionPlan,
     settings: &'a RunSettings,
+    guide: Option<&'a Guide>,
     cancelled: &'a AtomicBool,
     events: mpsc::Sender<AcquisitionEvent>,
     nexus: Option<Mutex<NexusClient>>,
     /// One run-wide decision: Ok(true) premium, Ok(false) valid free, Err(text) failed.
     premium: Option<std::result::Result<bool, String>>,
+    origin_meta: Mutex<BTreeMap<usize, OriginResolvedMeta>>,
 }
 
 fn validate_premium_with_retries(
@@ -1564,10 +1573,12 @@ fn run_guarded(
         loopback_ca,
         plan,
         settings,
+        guide,
         cancelled,
         events,
         nexus,
         premium,
+        origin_meta: Mutex::new(BTreeMap::new()),
     };
     let outcomes = thread::scope(|scope| {
         let context = &context;
@@ -1935,10 +1946,16 @@ fn acquire_sources(
         let more = position < target.sources.len();
         match step {
             Step::Done(acquired, kind) => {
+                let resolved_meta = context.origin_meta.lock().unwrap().remove(&index);
                 if matches!(kind, SourceKind::Origin(_))
                     && !context.cancelled.load(Ordering::Relaxed)
                 {
-                    let source_urls = target_source_urls(target);
+                    let mut source_urls = target_source_urls(target);
+                    if let Some(extra) = resolved_meta.as_ref().and_then(|m| m.extra_url.as_ref())
+                        && !source_urls.iter().any(|u| u == extra)
+                    {
+                        source_urls.push(extra.clone());
+                    }
                     let entry_result =
                         match crate::resource_index::lookup_by_sha256(&acquired.sha256) {
                             Some(mut existing) if existing.encrypted => {
@@ -1952,7 +1969,18 @@ fn acquire_sources(
                                 context.cancelled,
                             ),
                         };
-                    if let Ok(entry) = entry_result {
+                    if let Ok(mut entry) = entry_result {
+                        if let Some(meta) = &resolved_meta {
+                            if entry.version.is_none() {
+                                entry.version.clone_from(&meta.version);
+                            }
+                            if entry.file_id.is_none() {
+                                entry.file_id.clone_from(&meta.file_id);
+                            }
+                            if entry.uploaded_at.is_none() {
+                                entry.uploaded_at.clone_from(&meta.uploaded_at);
+                            }
+                        }
                         let _ = crate::resource_index::register_entry(entry, None);
                     }
                 }
@@ -2856,7 +2884,13 @@ fn origin_once(
             .as_ref()
             .context("Nexus client missing for a Nexus origin")?;
         // API failures take the same typed retry policy as transfers.
-        let link = nexus_link(url, target, nexus, cancelled).map_err(download::request_failure)?;
+        let (link, nexus_meta) = nexus_link(url, target, context.guide, nexus, cancelled)
+            .map_err(download::request_failure)?;
+        context
+            .origin_meta
+            .lock()
+            .unwrap()
+            .insert(index, nexus_meta);
         let resolved = nexus_client_lock(nexus, cancelled)?
             .nxm_download_link_with_cancel(&link, cancelled)
             .map_err(|error| {
@@ -2878,6 +2912,23 @@ fn origin_once(
         // The page, selection and link are read (and any gate found) before the first
         // `Transferring` event, so Peer is granted only once every provider gate is clear.
         let file = deadlystream_file(context, target, url, cancelled)?;
+        let extra_url = file.download_id.as_ref().and_then(|dl_id| {
+            let mut logical = deadlystream::page_url(url).ok()?;
+            logical
+                .query_pairs_mut()
+                .append_pair("do", "download")
+                .append_pair("r", dl_id);
+            Some(logical.to_string())
+        });
+        context.origin_meta.lock().unwrap().insert(
+            index,
+            OriginResolvedMeta {
+                extra_url,
+                version: file.version.clone(),
+                file_id: file.download_id.clone(),
+                uploaded_at: file.updated.clone(),
+            },
+        );
         (
             file.url,
             Some(file.name),
@@ -3111,18 +3162,154 @@ fn nexus_client_lock<'a>(
     }
 }
 
+fn nexus_disambiguation_pins(
+    url: &str,
+    component: Option<&Component>,
+    registry_url: &str,
+) -> (Option<i64>, Option<String>) {
+    let url_version = reqwest::Url::parse(url.trim()).ok().and_then(|parsed| {
+        parsed
+            .query_pairs()
+            .find(|(k, v)| k.eq_ignore_ascii_case("version") && !v.trim().is_empty())
+            .map(|(_, v)| v.trim().to_owned())
+    });
+    let reg_meta = component.and_then(|c| c.resource_registry.get(registry_url));
+    let handler_meta = reg_meta.and_then(|m| m.get("HandlerMetadata"));
+    let pinned_file_id = handler_meta
+        .and_then(|hm| hm.get("fileId"))
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        })
+        .filter(|id| *id > 0);
+    let pinned_version = url_version
+        .or_else(|| {
+            reg_meta
+                .and_then(|m| metadata_str(m, "ModVersion"))
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            handler_meta
+                .and_then(|hm| metadata_str(hm, "version"))
+                .map(str::to_owned)
+        });
+    (pinned_file_id, pinned_version)
+}
+
+fn dedup_nexus_by_latest_timestamp<'a>(
+    candidates: Vec<&'a crate::updates::NexusModFile>,
+) -> Vec<&'a crate::updates::NexusModFile> {
+    let mut out: Vec<&'a crate::updates::NexusModFile> = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|f| f.file_name.eq_ignore_ascii_case(&candidate.file_name))
+        {
+            let cur_key = (existing.uploaded_timestamp.unwrap_or(0), existing.file_id);
+            let new_key = (candidate.uploaded_timestamp.unwrap_or(0), candidate.file_id);
+            if new_key > cur_key {
+                *existing = candidate;
+            }
+        } else {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+fn select_eligible_nexus_files<'a>(
+    files: &'a [crate::updates::NexusModFile],
+    page: &str,
+    component: &Component,
+    registry_url: &str,
+    guide_cutoff_epoch: Option<i64>,
+) -> Vec<&'a crate::updates::NexusModFile> {
+    let live: Vec<&'a crate::updates::NexusModFile> = files
+        .iter()
+        .filter(|file| {
+            NEXUS_PAGE_CATEGORIES
+                .iter()
+                .any(|category| file.category_name.eq_ignore_ascii_case(category))
+        })
+        .collect();
+    let (pinned_file_id, pinned_version) =
+        nexus_disambiguation_pins(page, Some(component), registry_url);
+
+    if let Some(fid) = pinned_file_id {
+        let exact: Vec<_> = files.iter().filter(|f| f.file_id == fid).collect();
+        return exact;
+    }
+    if let Some(ver) = pinned_version.as_deref() {
+        let live_ver: Vec<_> = live
+            .iter()
+            .copied()
+            .filter(|f| f.version.trim().eq_ignore_ascii_case(ver))
+            .collect();
+        if !live_ver.is_empty() {
+            return dedup_nexus_by_latest_timestamp(live_ver);
+        }
+        let all_ver: Vec<_> = files
+            .iter()
+            .filter(|f| f.version.trim().eq_ignore_ascii_case(ver))
+            .collect();
+        return dedup_nexus_by_latest_timestamp(all_ver);
+    }
+    if let Some(cutoff) = guide_cutoff_epoch {
+        let live_before: Vec<_> = live
+            .iter()
+            .copied()
+            .filter(|f| {
+                f.uploaded_timestamp
+                    .is_some_and(|ts| ts > 0 && ts <= cutoff)
+            })
+            .collect();
+        if !live_before.is_empty() {
+            return dedup_nexus_by_latest_timestamp(live_before);
+        }
+        let all_before: Vec<_> = files
+            .iter()
+            .filter(|f| {
+                f.uploaded_timestamp
+                    .is_some_and(|ts| ts > 0 && ts <= cutoff)
+            })
+            .collect();
+        return dedup_nexus_by_latest_timestamp(all_before);
+    }
+    live
+}
+
 /// An nxm URL carries its own file id. A nexusmods.com page URL names the file through a
 /// `file_id` query parameter or an authored `Files` name; anything else is not guessed.
 fn nexus_link(
     url: &str,
     target: &ArchiveTarget,
+    guide: Option<&Guide>,
     nexus: &Mutex<NexusClient>,
     cancelled: &AtomicBool,
-) -> Result<protocol::Link> {
+) -> Result<(protocol::Link, OriginResolvedMeta)> {
     if url.trim_start().to_ascii_lowercase().starts_with("nxm://") {
-        return protocol::parse(url);
+        let link = protocol::parse(url)?;
+        let meta = match &link {
+            protocol::Link::Nxm {
+                game_domain,
+                mod_id,
+                file_id,
+                ..
+            } => OriginResolvedMeta {
+                extra_url: Some(format!(
+                    "https://www.nexusmods.com/{game_domain}/mods/{mod_id}?tab=files&file_id={file_id}"
+                )),
+                version: None,
+                file_id: Some(file_id.to_string()),
+                uploaded_at: None,
+            },
+            _ => OriginResolvedMeta::default(),
+        };
+        return Ok((link, meta));
     }
     let (game_domain, mod_id, query_file) = nexus_page(url)?;
+    let mut resolved_version = None;
+    let mut resolved_uploaded = None;
     let file_id = match (query_file, &target.filename) {
         (Some(id), _) => id,
         (None, Some(name)) => {
@@ -3136,7 +3323,7 @@ fn nexus_link(
                 .filter(|file| file.file_name.eq_ignore_ascii_case(name))
                 .collect();
             // An old or optional copy of a name yields to the live one; two live copies
-            // are ambiguous and never resolved by list order.
+            // are ambiguous and resolved only via explicit version/file_id pin or guideDate.
             let eligible: Vec<_> = matching
                 .iter()
                 .copied()
@@ -3146,13 +3333,81 @@ fn nexus_link(
                         .any(|category| file.category_name.eq_ignore_ascii_case(category))
                 })
                 .collect();
-            let file = match (matching.as_slice(), eligible.as_slice()) {
-                ([], _) => bail!("Nexus mod {mod_id} lists no file named {name}"),
-                ([only], _) | (_, [only]) => *only,
+            let component = guide.and_then(|g| {
+                g.components
+                    .iter()
+                    .find(|c| c.guid == target.component_guid)
+            });
+            let (pinned_file_id, pinned_version) =
+                nexus_disambiguation_pins(url, component, &target.registry_url);
+            let cutoff_epoch = guide.and_then(Guide::guide_date_epoch);
+
+            let disambiguated = (|| -> Option<&crate::updates::NexusModFile> {
+                if let Some(fid) = pinned_file_id {
+                    return matching.iter().copied().find(|f| f.file_id == fid);
+                }
+                if let Some(ver) = pinned_version.as_deref() {
+                    let ver_matches: Vec<_> = matching
+                        .iter()
+                        .copied()
+                        .filter(|f| f.version.trim().eq_ignore_ascii_case(ver))
+                        .collect();
+                    if ver_matches.len() == 1 {
+                        return Some(ver_matches[0]);
+                    }
+                    if ver_matches.len() > 1 {
+                        return ver_matches
+                            .into_iter()
+                            .max_by_key(|f| (f.uploaded_timestamp.unwrap_or(0), f.file_id));
+                    }
+                    return None;
+                }
+                if let Some(cutoff) = cutoff_epoch {
+                    let pool = if !eligible.is_empty() {
+                        &eligible
+                    } else {
+                        &matching
+                    };
+                    if let Some(best) = pool
+                        .iter()
+                        .copied()
+                        .filter(|f| {
+                            f.uploaded_timestamp
+                                .is_some_and(|ts| ts > 0 && ts <= cutoff)
+                        })
+                        .max_by_key(|f| (f.uploaded_timestamp.unwrap_or(0), f.file_id))
+                    {
+                        return Some(best);
+                    }
+                }
+                None
+            })();
+
+            let file = match (matching.as_slice(), eligible.as_slice(), disambiguated) {
+                ([], _, _) => bail!("Nexus mod {mod_id} lists no file named {name}"),
+                (_, _, Some(chosen)) => chosen,
+                (_, _, None)
+                    if pinned_file_id.is_some()
+                        || pinned_version.is_some()
+                        || cutoff_epoch.is_some() =>
+                {
+                    bail!(
+                        "Nexus mod {mod_id} has no file named {name} matching the requested pin or guide date"
+                    )
+                }
+                ([only], _, None) | (_, [only], None) => *only,
                 _ => bail!(
                     "Nexus mod {mod_id} lists more than one file named {name}; add a file_id to the URL"
                 ),
             };
+            if !file.version.trim().is_empty() {
+                resolved_version = Some(file.version.trim().to_owned());
+            }
+            resolved_uploaded = file.uploaded_time.clone().or_else(|| {
+                file.uploaded_timestamp
+                    .filter(|ts| *ts > 0)
+                    .map(|ts| ts.to_string())
+            });
             u64::try_from(file.file_id)?
         }
         (None, None) => {
@@ -3162,14 +3417,25 @@ fn nexus_link(
             )
         }
     };
-    Ok(protocol::Link::Nxm {
-        game_domain,
-        mod_id,
-        file_id,
-        key: None,
-        expires: 0,
-        user_id: 0,
-    })
+    let meta = OriginResolvedMeta {
+        extra_url: Some(format!(
+            "https://www.nexusmods.com/{game_domain}/mods/{mod_id}?tab=files&file_id={file_id}"
+        )),
+        version: resolved_version,
+        file_id: Some(file_id.to_string()),
+        uploaded_at: resolved_uploaded,
+    };
+    Ok((
+        protocol::Link::Nxm {
+            game_domain,
+            mod_id,
+            file_id,
+            key: None,
+            expires: 0,
+            user_id: 0,
+        },
+        meta,
+    ))
 }
 
 fn nxm_url(link: &protocol::Link) -> Result<String> {

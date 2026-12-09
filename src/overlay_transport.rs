@@ -2,8 +2,7 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use emissary_core::{
-    BandwidthConfig, Config, ExploratoryConfig, Ntcp2Config, Profile, SamConfig, Ssu2Config,
-    TransitConfig,
+    BandwidthConfig, Config, ExploratoryConfig, Ntcp2Config, Profile, SamConfig, TransitConfig,
     crypto::base32_encode,
     router::Router,
     runtime::{
@@ -22,10 +21,13 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     future::Future,
     io::{Cursor, Read, Write},
-    net::{Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     pin::{Pin, pin},
-    sync::{Arc, OnceLock, RwLock},
+    sync::{
+        Arc, OnceLock, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context as TaskContext, Poll, Waker},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -40,11 +42,9 @@ use tokio_util::compat::{Compat, TokioAsyncReadCompatExt, TokioAsyncWriteCompatE
 use yosemite::{DestinationKind, Session as SamSession, SessionOptions, style};
 
 /// Verified public I2P OpenTrackers addressed by immutable `.b32.i2p` hashes (no hosts.txt lookup).
-pub const DEFAULT_I2P_TRACKERS: [&str; 4] = [
+pub const DEFAULT_I2P_TRACKERS: [&str; 2] = [
     "http://w7tpbzncbcocrqtwwm3nezhnnsw4ozadvi2hmvzdhrqzfxfum7wa.b32.i2p/a",
     "http://punzipidirfqspstvzpj6gb4tkuykqp6quurj6e23bgxcxhdoe7q.b32.i2p/a",
-    "http://by7luzwhx733fhc5ug2o75dcaunblq2ztlshzd7qvptaoa73nqua.b32.i2p/a",
-    "http://wc4sciqgkceddn6twerzkfod6p2npm733p7z3zwsjfzhc4yulita.b32.i2p/a",
 ];
 
 const RESEED_URLS: [&str; 7] = [
@@ -144,8 +144,23 @@ impl EmissaryTcpStream for TokioI2pTcpStream {
 
 pub(crate) struct TokioI2pTcpListener(TcpListener);
 
+fn loopback_only_addr(address: SocketAddr) -> SocketAddr {
+    match address {
+        SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, v4.port()))
+        }
+        SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+            SocketAddr::from((Ipv6Addr::LOCALHOST, v6.port()))
+        }
+        other => other,
+    }
+}
+
 impl EmissaryTcpListener<TokioI2pTcpStream> for TokioI2pTcpListener {
     async fn bind(address: SocketAddr) -> Option<Self> {
+        // Remap any wildcard listener (`0.0.0.0`/`[::]`) to loopback so Windows Defender
+        // and macOS Application Firewall never prompt on client-only router startup.
+        let address = loopback_only_addr(address);
         let socket = match address {
             SocketAddr::V4(_) => {
                 Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).ok()?
@@ -195,6 +210,7 @@ impl EmissaryUdpSocket for TokioI2pUdpSocket {
     }
 
     async fn bind_with_mtu(address: SocketAddr, mtu: usize) -> Option<Self> {
+        let address = loopback_only_addr(address);
         let socket = match address {
             SocketAddr::V4(_) => {
                 Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).ok()?
@@ -515,7 +531,7 @@ fn fetch_or_load_netdb(dir: &Path) -> Result<Vec<Vec<u8>>> {
     let client = reqwest::blocking::Client::builder()
         .use_rustls_tls()
         .no_proxy()
-        .user_agent("Wget/1.11.4")
+        .user_agent(concat!("ModSync/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(15))
         .build()?;
     let mut order: Vec<usize> = (0..RESEED_URLS.len()).collect();
@@ -585,6 +601,7 @@ async fn probe_sam_port(addr: SocketAddr) -> bool {
 }
 
 fn ensure_sam_port(netdb_dir: Option<PathBuf>) -> Result<u16> {
+    let startup_secs = env_usize("MODSYNC_I2P_STARTUP_TIMEOUT_SECS", 25, 1, 120) as u64;
     if let Ok(explicit) = std::env::var("MODSYNC_I2P_SAM") {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("embedded") {
@@ -595,7 +612,7 @@ fn ensure_sam_port(netdb_dir: Option<PathBuf>) -> Result<u16> {
                 addr.ip().is_loopback(),
                 "MODSYNC_I2P_SAM must point to loopback"
             );
-            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            let deadline = std::time::Instant::now() + Duration::from_secs(startup_secs);
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
@@ -603,7 +620,7 @@ fn ensure_sam_port(netdb_dir: Option<PathBuf>) -> Result<u16> {
                 if rt.block_on(probe_sam_port(addr)) {
                     return Ok(addr.port());
                 }
-                std::thread::sleep(Duration::from_millis(250));
+                std::thread::sleep(Duration::from_millis(200));
             }
             bail!("Timed out waiting for external SAMv3 bridge on {addr}");
         }
@@ -627,14 +644,12 @@ fn ensure_sam_port(netdb_dir: Option<PathBuf>) -> Result<u16> {
                 rt.block_on(async move {
                     let mut iv = [0u8; 16];
                     let mut ntcp_key = [0u8; 32];
-                    let mut ssu_key = [0u8; 32];
-                    let mut intro_key = [0u8; 32];
                     let mut rng = rand::rng();
                     rng.fill(&mut iv);
                     rng.fill(&mut ntcp_key);
-                    rng.fill(&mut ssu_key);
-                    rng.fill(&mut intro_key);
 
+                    // Client-only outbound NTCP2 mode (`publish: false`, `ssu2: None`):
+                    // dials public I2P routers outbound over TCP without binding any `0.0.0.0` listener.
                     let config = Config {
                         bandwidth: Some(BandwidthConfig {
                             bandwidth: 64 * 1024 * 1024,
@@ -648,7 +663,7 @@ fn ensure_sam_port(netdb_dir: Option<PathBuf>) -> Result<u16> {
                         }),
                         ntcp2: Some(Ntcp2Config {
                             ipv4: true,
-                            ipv4_host: Some(Ipv4Addr::UNSPECIFIED),
+                            ipv4_host: None,
                             ipv6: false,
                             ipv6_host: None,
                             iv,
@@ -658,20 +673,7 @@ fn ensure_sam_port(netdb_dir: Option<PathBuf>) -> Result<u16> {
                             ml_kem: None,
                             disable_pq: false,
                         }),
-                        ssu2: Some(Ssu2Config {
-                            disable_pq: false,
-                            intro_key,
-                            ipv4: true,
-                            ipv4_host: Some(Ipv4Addr::UNSPECIFIED),
-                            ipv4_mtu: None,
-                            ipv6: false,
-                            ipv6_host: None,
-                            ipv6_mtu: None,
-                            port: 0,
-                            publish: false,
-                            static_key: ssu_key,
-                            ml_kem: None,
-                        }),
+                        ssu2: None,
                         routers,
                         samv3_config: Some(SamConfig {
                             tcp_port: 0,
@@ -985,6 +987,14 @@ struct RemoteTracker {
     host: String,
     path: String,
     semaphore: Arc<tokio::sync::Semaphore>,
+    cooldown_until: Arc<AtomicU64>,
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 fn parse_tracker_urls() -> Vec<RemoteTracker> {
@@ -1014,6 +1024,7 @@ fn parse_tracker_urls() -> Vec<RemoteTracker> {
                 host,
                 path,
                 semaphore: Arc::new(tokio::sync::Semaphore::new(16)),
+                cooldown_until: Arc::new(AtomicU64::new(0)),
             })
         })
         .collect()
@@ -1040,8 +1051,18 @@ pub struct I2pLoopbackBridge {
 
 impl I2pLoopbackBridge {
     /// Start or attach to an I2P SAMv3 router, create a high-throughput Stream session,
-    /// and launch the loopback SOCKS5 + HTTP tracker bridges.
+    /// and launch the loopback SOCKS5 + HTTP tracker bridges within a bounded startup budget.
     pub async fn start(cache_dir: Option<PathBuf>) -> Result<Self> {
+        let startup_secs = env_usize("MODSYNC_I2P_STARTUP_TIMEOUT_SECS", 25, 1, 120) as u64;
+        tokio::time::timeout(
+            Duration::from_secs(startup_secs),
+            Self::start_inner(cache_dir, startup_secs),
+        )
+        .await
+        .with_context(|| format!("I2P overlay bootstrap exceeded {startup_secs}s"))?
+    }
+
+    async fn start_inner(cache_dir: Option<PathBuf>, startup_secs: u64) -> Result<Self> {
         let dir = cache_dir.clone();
         let sam_port = tokio::task::spawn_blocking(move || ensure_sam_port(dir))
             .await
@@ -1066,7 +1087,7 @@ impl I2pLoopbackBridge {
         let session_id = opts.nickname.clone();
 
         let session = tokio::time::timeout(
-            Duration::from_secs(90),
+            Duration::from_secs(startup_secs),
             SamSession::<style::Stream>::new(opts),
         )
         .await
@@ -1328,8 +1349,14 @@ async fn handle_tracker_http(
         filtered_query.join("&")
     );
 
-    let result = if let Ok(_permit) = tracker.semaphore.acquire().await {
-        query_i2p_tracker(
+    let now = now_epoch_secs();
+    let result = if now < tracker.cooldown_until.load(Ordering::Relaxed) {
+        Err(anyhow::anyhow!(
+            "I2P tracker {} circuit-broken in cooldown",
+            tracker.host
+        ))
+    } else if let Ok(_permit) = tracker.semaphore.acquire().await {
+        let res = query_i2p_tracker(
             sam_port,
             session_id,
             &tracker.host,
@@ -1337,7 +1364,13 @@ async fn handle_tracker_http(
             own_b32,
             peer_map,
         )
-        .await
+        .await;
+        if res.is_err() {
+            tracker
+                .cooldown_until
+                .store(now_epoch_secs().saturating_add(120), Ordering::Relaxed);
+        }
+        res
     } else {
         bail!("I2P tracker semaphore closed");
     };
@@ -1384,19 +1417,20 @@ async fn query_i2p_tracker(
     peer_map: &RwLock<PeerMap>,
 ) -> Result<Vec<u8>> {
     let mut remote = tokio::time::timeout(
-        Duration::from_secs(45),
+        Duration::from_secs(15),
         sam_stream_connect(sam_port, session_id, tracker_host),
     )
     .await
     .context("Timed out connecting to I2P tracker")??;
 
     let req = format!(
-        "GET {path_and_query} HTTP/1.0\r\nHost: {tracker_host}\r\nUser-Agent: ModSync/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+        "GET {path_and_query} HTTP/1.0\r\nHost: {tracker_host}\r\nUser-Agent: ModSync/{}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+        env!("CARGO_PKG_VERSION")
     );
     remote.write_all(req.as_bytes()).await?;
 
     let mut raw = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let mut buf = [0u8; 4096];
     let mut expected_total: Option<usize> = None;
     loop {
@@ -1432,6 +1466,18 @@ async fn query_i2p_tracker(
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .context("Missing HTTP headers in I2P tracker reply")?;
+    if let Ok(hdr_str) = std::str::from_utf8(&raw[..hdr_end])
+        && let Some(status_line) = hdr_str.lines().next()
+        && let Some(code) = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+    {
+        ensure!(
+            (200..300).contains(&code),
+            "I2P tracker returned HTTP {code}"
+        );
+    }
     let body = &raw[hdr_end + 4..];
     let (parsed, _) = Bencode::parse(body)?;
     let Bencode::Dict(mut dict) = parsed else {

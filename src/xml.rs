@@ -80,8 +80,12 @@ pub fn parse(text: &str) -> Result<Value> {
         "XML needs exactly one root"
     );
     let (name, mut value) = root.fields.into_iter().next().unwrap();
+    let mut xml_metadata = None;
     if name != "ModComponents" {
         let object = value.as_object_mut().context("XML root needs components")?;
+        xml_metadata = object
+            .remove("Metadata")
+            .or_else(|| object.remove("metadata"));
         value = object
             .remove("ModComponents")
             .or_else(|| object.remove("thisMod"))
@@ -91,6 +95,13 @@ pub fn parse(text: &str) -> Result<Value> {
     let mut restoration_work = 0;
     for component in &mut components {
         normalize(component, false, false, &mut restoration_work)?;
+    }
+    if let Some(mut meta) = xml_metadata.filter(Value::is_object) {
+        restore_untyped_nulls(&mut meta, 0, &mut restoration_work)?;
+        return Ok(serde_json::json!({
+            "metadata": meta,
+            "thisMod": components,
+        }));
     }
     Ok(Value::Array(components))
 }
@@ -342,9 +353,12 @@ fn normalize(
     Ok(())
 }
 
-pub fn render(components: &Value) -> Result<String> {
+pub fn render_with_metadata(components: &Value, metadata: Option<&Value>) -> Result<String> {
     let mut out =
         String::from("<ModSync xmlns:json=\"http://james.newtonking.com/projects/json\">");
+    if let Some(meta) = metadata.filter(|m| m.as_object().is_some_and(|o| !o.is_empty())) {
+        write_value("Metadata", meta, &mut out, false)?;
+    }
     for component in components.as_array().context("Expected component array")? {
         let mut component = component.clone();
         rewrite_resources(&mut component);
