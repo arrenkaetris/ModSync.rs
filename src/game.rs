@@ -1,4 +1,8 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Detected {
@@ -94,68 +98,88 @@ const ASPYR: &[&str] = &[
     "override/lbl_miscroll_op",
 ];
 
-fn find_ci(root: &Path, relative: &str) -> Option<PathBuf> {
-    let mut current = root.to_path_buf();
-    for segment in relative.split('/').filter(|s| !s.is_empty()) {
-        let exact = current.join(segment);
+#[derive(Default)]
+struct DirCache(HashMap<PathBuf, Option<HashMap<String, OsString>>>);
+
+impl DirCache {
+    fn child(&mut self, dir: &Path, segment: &str) -> Option<PathBuf> {
+        let exact = dir.join(segment);
         if exact.exists() {
-            current = exact;
-            continue;
+            return Some(exact);
         }
-        let entries = std::fs::read_dir(&current).ok()?;
-        let mut matched: Option<std::ffi::OsString> = None;
-        for entry in entries.take(100_000).flatten() {
-            let name = entry.file_name();
-            if name
-                .to_str()
-                .is_some_and(|text| text.eq_ignore_ascii_case(segment))
-                && matched.as_ref().is_none_or(|prev| &name < prev)
-            {
-                matched = Some(name);
-            }
-        }
-        current.push(matched?);
+        let map = self
+            .0
+            .entry(dir.to_path_buf())
+            .or_insert_with(|| {
+                let entries = std::fs::read_dir(dir).ok()?;
+                let mut names = HashMap::new();
+                for entry in entries.take(100_000).flatten() {
+                    let name = entry.file_name();
+                    if let Some(text) = name.to_str() {
+                        let key = text.to_ascii_lowercase();
+                        match names.get(&key) {
+                            Some(prev) if prev <= &name => {}
+                            _ => {
+                                names.insert(key, name);
+                            }
+                        }
+                    }
+                }
+                Some(names)
+            })
+            .as_ref()?;
+        let found = map.get(&segment.to_ascii_lowercase())?;
+        let candidate = dir.join(found);
+        candidate.exists().then_some(candidate)
     }
-    Some(current)
-}
 
-fn has_dir_ci(root: &Path, relative: &str) -> bool {
-    find_ci(root, relative).is_some_and(|path| path.is_dir())
-}
+    fn find(&mut self, root: &Path, relative: &str) -> Option<PathBuf> {
+        let mut current = root.to_path_buf();
+        for segment in relative.split('/').filter(|s| !s.is_empty()) {
+            current = self.child(&current, segment)?;
+        }
+        Some(current)
+    }
 
-fn has_file_ci(root: &Path, relative: &str) -> bool {
-    find_ci(root, relative).is_some_and(|path| path.is_file())
-}
+    fn has_dir(&mut self, root: &Path, relative: &str) -> bool {
+        self.find(root, relative).is_some_and(|path| path.is_dir())
+    }
 
-fn is_asset_root(root: &Path) -> bool {
-    root.is_dir() && (has_file_ci(root, "dialog.tlk") || has_file_ci(root, "chitin.key"))
-}
+    fn has_file(&mut self, root: &Path, relative: &str) -> bool {
+        self.find(root, relative).is_some_and(|path| path.is_file())
+    }
 
-fn score(root: &Path, checks: &[&str]) -> usize {
-    checks
-        .iter()
-        .filter(|relative| find_ci(root, relative).is_some())
-        .count()
+    fn is_asset_root(&mut self, root: &Path) -> bool {
+        root.is_dir() && (self.has_file(root, "dialog.tlk") || self.has_file(root, "chitin.key"))
+    }
+
+    fn score(&mut self, root: &Path, checks: &[&str]) -> usize {
+        checks
+            .iter()
+            .filter(|relative| self.find(root, relative).is_some())
+            .count()
+    }
 }
 
 pub fn detect(root: &Path) -> Detected {
-    let resolved = resolve_install_root(root);
+    let mut cache = DirCache::default();
+    let resolved = resolve_with_cache(root, &mut cache);
     let root = resolved.as_path();
     if !root.is_dir() {
         return Detected::Unknown;
     }
-    let kotor1 = score(root, KOTOR1);
-    let kotor2 = score(root, KOTOR2);
+    let kotor1 = cache.score(root, KOTOR1);
+    let kotor2 = cache.score(root, KOTOR2);
     if kotor1 > kotor2 {
         return Detected::Kotor1;
     }
     if kotor2 == 0 {
         return Detected::Unknown;
     }
-    if !has_dir_ci(root, "override") {
+    if !cache.has_dir(root, "override") {
         return Detected::Kotor2Legacy;
     }
-    if score(root, ASPYR) * 10 >= ASPYR.len() * 7 {
+    if cache.score(root, ASPYR) * 10 >= ASPYR.len() * 7 {
         Detected::Kotor2Aspyr
     } else {
         Detected::Kotor2Legacy
@@ -163,13 +187,18 @@ pub fn detect(root: &Path) -> Detected {
 }
 
 pub fn resolve_install_root(root: &Path) -> PathBuf {
-    if let Some(steamassets) = find_ci(root, "steamassets")
-        && is_asset_root(&steamassets)
+    let mut cache = DirCache::default();
+    resolve_with_cache(root, &mut cache)
+}
+
+fn resolve_with_cache(root: &Path, cache: &mut DirCache) -> PathBuf {
+    if let Some(steamassets) = cache.find(root, "steamassets")
+        && cache.is_asset_root(&steamassets)
     {
         return steamassets;
     }
-    if let Some(bundle_assets) = find_ci(root, "Contents/Assets")
-        && is_asset_root(&bundle_assets)
+    if let Some(bundle_assets) = cache.find(root, "Contents/Assets")
+        && cache.is_asset_root(&bundle_assets)
     {
         return bundle_assets;
     }
@@ -177,12 +206,12 @@ pub fn resolve_install_root(root: &Path) -> PathBuf {
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.eq_ignore_ascii_case("Contents"))
-        && let Some(assets) = find_ci(root, "Assets")
-        && is_asset_root(&assets)
+        && let Some(assets) = cache.find(root, "Assets")
+        && cache.is_asset_root(&assets)
     {
         return assets;
     }
-    if !is_asset_root(root)
+    if !cache.is_asset_root(root)
         && let Ok(entries) = std::fs::read_dir(root)
     {
         let mut candidates = Vec::new();
@@ -192,8 +221,8 @@ pub fn resolve_install_root(root: &Path) -> PathBuf {
                 .extension()
                 .and_then(|ext| ext.to_str())
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
-                && let Some(bundle_assets) = find_ci(&path, "Contents/Assets")
-                && is_asset_root(&bundle_assets)
+                && let Some(bundle_assets) = cache.find(&path, "Contents/Assets")
+                && cache.is_asset_root(&bundle_assets)
             {
                 candidates.push(bundle_assets);
                 if candidates.len() > 1 {

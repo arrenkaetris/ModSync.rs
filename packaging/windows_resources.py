@@ -11,13 +11,14 @@ import xml.etree.ElementTree as ET
 
 
 def extract_manifest(template_text):
+    normalized = template_text.replace("\r\n", "\n")
     start_marker = "/* @MANIFEST_BEGIN@\n"
     end_marker = "\n@MANIFEST_END@ */"
-    start = template_text.find(start_marker)
-    end = template_text.find(end_marker)
+    start = normalized.find(start_marker)
+    end = normalized.find(end_marker)
     if start < 0 or end < start:
         raise ValueError("Resource template is missing embedded RT_MANIFEST payload")
-    xml_text = template_text[start + len(start_marker):end]
+    xml_text = normalized[start + len(start_marker):end]
     ET.fromstring(xml_text)
     return xml_text
 
