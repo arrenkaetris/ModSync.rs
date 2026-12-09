@@ -13,6 +13,23 @@ use std::{
     time::Duration,
 };
 
+static DELIVERY_WAKE: std::sync::Mutex<Option<Box<dyn Fn() + Send + Sync>>> =
+    std::sync::Mutex::new(None);
+
+pub fn set_delivery_wake(wake: impl Fn() + Send + Sync + 'static) {
+    *DELIVERY_WAKE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(wake));
+}
+
+pub fn wake_delivery() {
+    if let Some(wake) = DELIVERY_WAKE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        wake();
+    }
+}
+
 pub const ACTIVATE_MESSAGE: &str = "__MODSYNC_ACTIVATE__";
 const MESSAGE_LIMIT: usize = 8192;
 const FRAME_LIMIT: usize = 64 * 1024;
@@ -106,6 +123,7 @@ fn admit(
         sender
             .try_send(request.message.clone())
             .map_err(|_| anyhow::anyhow!("Primary request queue is full or closed"))?;
+        wake_delivery();
         recent.push_back((request.id.clone(), request.message));
         if recent.len() > RECENT_LIMIT {
             recent.pop_front();

@@ -5831,6 +5831,8 @@ pub fn launch(
             }
             app.refresh_input_stamp();
             app.repaint = Some(creation.egui_ctx.clone());
+            let delivery_ctx = creation.egui_ctx.clone();
+            modsync::single_instance::set_delivery_wake(move || delivery_ctx.request_repaint());
             #[cfg(target_os = "macos")]
             {
                 app.native_protocol_receiver = Some(native_protocol_receiver);

@@ -265,6 +265,8 @@ struct InFlight {
 
 pub(super) struct Bridge {
     path: PathBuf,
+    #[cfg(not(unix))]
+    address: std::net::SocketAddr,
     rx: Receiver<Envelope>,
     repaint_slot: Arc<Mutex<Option<egui::Context>>>,
     stop: Arc<AtomicBool>,
@@ -294,10 +296,21 @@ impl Bridge {
         let (tx, rx) = mpsc::channel::<Envelope>();
         let repaint_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
-        let listener_thread = spawn_listener(path, tx, repaint_slot.clone(), stop.clone())?;
+        #[cfg(not(unix))]
+        let mut address = "127.0.0.1:0".parse().unwrap();
+        let listener_thread = spawn_listener(
+            path,
+            tx,
+            repaint_slot.clone(),
+            stop.clone(),
+            #[cfg(not(unix))]
+            &mut address,
+        )?;
         ACTIVE.store(true, Ordering::Release);
         Ok(Self {
             path: path.to_path_buf(),
+            #[cfg(not(unix))]
+            address,
             rx,
             repaint_slot,
             stop,
@@ -526,6 +539,8 @@ impl Drop for Bridge {
                 }
             }
         }
+        #[cfg(not(unix))]
+        let _ = std::net::TcpStream::connect(self.address);
         if let Some(handle) = self.listener_thread.take() {
             let _ = handle.join();
         }
@@ -538,26 +553,61 @@ fn handle_client_stream<R: Read, W: Write>(
     tx: &Sender<Envelope>,
     repaint_slot: &Mutex<Option<egui::Context>>,
     stop: &AtomicBool,
+    token: Option<&str>,
 ) {
     let mut reader = BufReader::new(reader);
+    let mut line = String::new();
     loop {
         if stop.load(Ordering::Acquire) {
             break;
         }
-        let mut line = String::new();
-        let read = match (&mut reader).take(65_536).read_line(&mut line) {
+        let read = match (&mut reader)
+            .take((65_536 - line.len()) as u64)
+            .read_line(&mut line)
+        {
             Ok(0) => break,
             Ok(n) => n,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
             Err(_) => break,
         };
-        if read >= 65_536 && !line.ends_with('\n') {
+        if line.len() >= 65_536 && !line.ends_with('\n') {
             let _ = writeln!(writer, "{{\"ok\":false,\"error\":\"request_too_large\"}}");
-            let _ = writer.flush();
             break;
         }
-        let trimmed = line.trim();
+        if read > 0 && !line.ends_with('\n') {
+            continue;
+        }
+        let complete = std::mem::take(&mut line);
+        let trimmed = complete.trim();
         if trimmed.is_empty() {
             continue;
+        }
+        if let Some(expected) = token {
+            let value = serde_json::from_str::<serde_json::Value>(trimmed).ok();
+            let supplied = value
+                .as_ref()
+                .and_then(|v| v.get("token"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let mut difference = supplied.len() ^ expected.len();
+            for (index, byte) in expected.bytes().enumerate() {
+                difference |=
+                    usize::from(byte ^ supplied.as_bytes().get(index).copied().unwrap_or(0));
+            }
+            if difference != 0 {
+                let _ = writeln!(writer, "{{\"ok\":false,\"error\":\"unauthorized\"}}");
+                let _ = writer.flush();
+                break;
+            }
         }
         let request: Request = match serde_json::from_str(trimmed) {
             Ok(req) => req,
@@ -586,7 +636,19 @@ fn handle_client_stream<R: Read, W: Write>(
         {
             ctx.request_repaint();
         }
-        match reply_rx.recv_timeout(std::time::Duration::from_secs(30)) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let reply = loop {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            match reply_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                Err(mpsc::RecvTimeoutError::Timeout) if std::time::Instant::now() < deadline => {
+                    continue;
+                }
+                result => break result,
+            }
+        };
+        match reply {
             Ok(response) => {
                 if let Ok(encoded) = serde_json::to_string(&response)
                     && (writeln!(writer, "{encoded}").is_err() || writer.flush().is_err())
@@ -649,10 +711,19 @@ fn spawn_listener(
                 let Ok(stream) = incoming else {
                     continue;
                 };
+                if stream
+                    .set_read_timeout(Some(std::time::Duration::from_millis(100)))
+                    .is_err()
+                    || stream
+                        .set_write_timeout(Some(std::time::Duration::from_millis(100)))
+                        .is_err()
+                {
+                    continue;
+                }
                 let Ok(writer) = stream.try_clone() else {
                     continue;
                 };
-                handle_client_stream(stream, writer, &tx, &repaint_slot, &stop);
+                handle_client_stream(stream, writer, &tx, &repaint_slot, &stop, None);
             }
         })
         .context("Failed to spawn automation socket listener")
@@ -664,6 +735,7 @@ fn spawn_listener(
     tx: Sender<Envelope>,
     repaint_slot: Arc<Mutex<Option<egui::Context>>>,
     stop: Arc<AtomicBool>,
+    address: &mut std::net::SocketAddr,
 ) -> Result<JoinHandle<()>> {
     use std::net::TcpListener;
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -675,8 +747,16 @@ fn spawn_listener(
     let listener = TcpListener::bind("127.0.0.1:0")
         .context("Failed to bind 127.0.0.1 loopback automation listener")?;
     let local = listener.local_addr()?;
-    std::fs::write(path, format!("{local}\n"))
-        .with_context(|| format!("Failed to write automation address to {}", path.display()))?;
+    *address = local;
+    let token: String = rand::random::<[u8; 32]>()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    write_private_descriptor(
+        path,
+        &serde_json::json!({"port": local.port(), "token": token}).to_string(),
+    )
+    .with_context(|| format!("Failed to write automation address to {}", path.display()))?;
     std::thread::Builder::new()
         .name("ui-automation".into())
         .spawn(move || {
@@ -687,11 +767,75 @@ fn spawn_listener(
                 let Ok(stream) = incoming else {
                     continue;
                 };
+                if stream
+                    .set_read_timeout(Some(std::time::Duration::from_millis(100)))
+                    .is_err()
+                    || stream
+                        .set_write_timeout(Some(std::time::Duration::from_millis(100)))
+                        .is_err()
+                {
+                    continue;
+                }
                 let Ok(writer) = stream.try_clone() else {
                     continue;
                 };
-                handle_client_stream(stream, writer, &tx, &repaint_slot, &stop);
+                handle_client_stream(stream, writer, &tx, &repaint_slot, &stop, Some(&token));
             }
         })
         .context("Failed to spawn automation TCP listener")
+}
+
+#[cfg(windows)]
+fn write_private_descriptor(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree},
+        Security::{
+            Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            SECURITY_ATTRIBUTES,
+        },
+        Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL},
+    };
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let acl: Vec<u16> = "D:P(A;;FA;;;OW)".encode_utf16().chain(Some(0)).collect();
+    let mut descriptor = std::ptr::null_mut();
+    // SAFETY: NUL-terminated strings and out-pointer remain valid for each call.
+    unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            acl.as_ptr(),
+            1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        let handle = CreateFileW(
+            name.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            &attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        );
+        LocalFree(descriptor);
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        std::fs::File::from_raw_handle(handle).write_all(content.as_bytes())
+    }
+}
+
+#[cfg(all(not(unix), not(windows)))]
+fn write_private_descriptor(_path: &Path, _content: &str) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Owner-only automation descriptors are unsupported on this platform",
+    ))
 }

@@ -155,13 +155,14 @@ class AutomationClient:
         self.path = Path(path)
         self.timeout = timeout
         self._sock = None
+        self._token = None
         self._file = None
 
     def connect(self, limit, check=lambda: None, clock=time.monotonic, sleep=time.sleep):
         while clock() < limit:
             check()
             try:
-                if os.name == "posix" and hasattr(socket, "AF_UNIX"):
+                if os.name == "posix" and hasattr(socket, "AF_UNIX") and not self.path.is_file():
                     if self.path.exists():
                         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                         sock.settimeout(max(0.5, min(self.timeout, limit - clock())))
@@ -171,8 +172,13 @@ class AutomationClient:
                         return True
                 elif self.path.is_file():
                     address = self.path.read_text(encoding="utf-8").strip()
-                    if ":" in address:
+                    if address.startswith("{"):
+                        descriptor = json.loads(address)
+                        host, port = "127.0.0.1", descriptor["port"]
+                        self._token = descriptor["token"]
+                    else:
                         host, port = address.rsplit(":", 1)
+                    if host == "127.0.0.1":
                         sock = socket.create_connection(
                             (host, int(port)),
                             timeout=max(0.5, min(self.timeout, limit - clock())),
@@ -204,6 +210,8 @@ class AutomationClient:
             raise Blocked("automation_socket_not_connected")
         if deadline is not None and hasattr(time, "time"):
             self._sock.settimeout(max(0.5, min(self.timeout, deadline - time.monotonic())))
+        if self._token is not None:
+            payload = {**payload, "token": self._token}
         raw_req = json.dumps(payload, separators=(",", ":")) + "\n"
         try:
             self._sock.sendall(raw_req.encode("utf-8"))

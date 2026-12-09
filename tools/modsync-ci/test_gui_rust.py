@@ -9,6 +9,8 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import subprocess
+import time
 import sys
 import tempfile
 import threading
@@ -1361,6 +1363,32 @@ class AutomationClientTests(unittest.TestCase):
             client.snapshot()
         self.assertEqual(str(caught.exception), "desktop_exited_before_completion")
 
+    def test_tcp_descriptor_token_is_sent_on_every_command(self):
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(server.close)
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        requests = []
+        def serve():
+            connection, _ = server.accept()
+            with connection, connection.makefile("rw", encoding="utf-8") as stream:
+                for _ in range(2):
+                    requests.append(json.loads(stream.readline()))
+                    stream.write('{"ok":true,"snapshot":{"frame":1}}\n')
+                    stream.flush()
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.path.write_text(json.dumps({"port": server.getsockname()[1], "token": "a" * 64}))
+        client = gui_rust.AutomationClient(self.path, timeout=2)
+        try:
+            self.assertTrue(client.connect(time.monotonic() + 2))
+            client.snapshot()
+            client.click("wizard.next")
+        finally:
+            client.close()
+            thread.join(timeout=2)
+        self.assertEqual([request["token"] for request in requests], ["a" * 64] * 2)
+
     def test_requests_before_connecting_are_blocked(self):
         with self.assertRaises(gui_rust.Blocked) as caught:
             gui_rust.AutomationClient(self.path).snapshot()
@@ -1371,6 +1399,71 @@ class AutomationClientTests(unittest.TestCase):
         client = gui_rust.AutomationClient(self.path)
         self.assertFalse(client.connect(5, clock=lambda: next(ticks), sleep=lambda _: None))
         self.assertIsNone(client._sock)
+
+
+class LiveBridgeTests(unittest.TestCase):
+    def test_live_xvfb_egui_dispatch(self):
+        binary = os.environ.get("MODSYNC_GUI_BIN")
+        if not shutil.which("Xvfb") or not binary or not Path(binary).is_file():
+            self.skipTest("Xvfb or MODSYNC_GUI_BIN is absent")
+        with tempfile.TemporaryDirectory(prefix="ms-live-") as temporary:
+            root = Path(temporary)
+            (root / "settings").mkdir(mode=0o700)
+            with (root / "xvfb.log").open("w+") as xlog, (root / "gui.log").open("w+") as glog:
+                read_fd, write_fd = os.pipe()
+                xvfb = subprocess.Popen(["Xvfb", "-displayfd", str(write_fd), "-screen", "0", "1280x800x24"],
+                                        pass_fds=(write_fd,), stdout=xlog, stderr=xlog)
+                os.close(write_fd)
+                try:
+                    import select
+                    self.assertTrue(select.select([read_fd], [], [], 15)[0], "Xvfb startup timed out")
+                    display = os.read(read_fd, 64).decode().strip()
+                    environment = dict(os.environ, DISPLAY=":" + display, LIBGL_ALWAYS_SOFTWARE="1",
+                                       XDG_CONFIG_HOME=str(root / "config"), XDG_DATA_HOME=str(root / "data"))
+                    process = subprocess.Popen([binary, "--automation-socket", str(root / "a.sock"),
+                                                "--settings-dir", str(root / "settings")],
+                                               env=environment, stdout=glog, stderr=glog, start_new_session=True)
+                    try:
+                        client = gui_rust.AutomationClient(root / "a.sock", timeout=15)
+                        try:
+                            self.assertTrue(client.connect(time.monotonic() + 30), "bridge did not start")
+                            target = "nav.summary"
+                            deadline = time.monotonic() + 30
+                            while True:
+                                state = client.snapshot()
+                                if "first_run_telemetry" in state["modals"]:
+                                    control = gui_rust.control_entry(state, "modal.telemetry.keep_off")
+                                    if control and control["enabled"]:
+                                        dismissed = client.click("modal.telemetry.keep_off")
+                                        self.assertTrue(dismissed["ok"], dismissed.get("error"))
+                                    self.assertLess(time.monotonic(), deadline, str(state))
+                                    time.sleep(0.05)
+                                    continue
+                                before = gui_rust.control_entry(state, target)
+                                if before and before["enabled"]:
+                                    break
+                                self.assertLess(time.monotonic(), deadline, str(state))
+                                time.sleep(0.05)
+                            self.assertTrue(client.scroll_into_view(target)["ok"])
+                            reply = client.click(target)
+                            self.assertTrue(reply["ok"], reply.get("error"))
+                            self.assertEqual(reply["snapshot"]["page"], 1)
+                            self.assertTrue(reply["snapshot"]["utility"])
+                            self.assertGreater(reply["snapshot"]["frame"], state["frame"])
+                            print("LIVE Xvfb PASS: Rust semantic snapshot, scroll_into_view, click nav.summary, egui utility page changed")
+                        finally:
+                            client.close()
+                    finally:
+                        import signal
+                        os.killpg(process.pid, signal.SIGTERM)
+                        process.wait(timeout=15)
+                        glog.seek(0)
+                        if process.returncode not in (0, -15):
+                            self.fail(glog.read()[-4000:])
+                finally:
+                    os.close(read_fd)
+                    xvfb.terminate()
+                    xvfb.wait(timeout=15)
 
 
 class FakeBridgeClient:

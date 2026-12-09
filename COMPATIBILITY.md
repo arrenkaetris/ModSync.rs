@@ -5607,3 +5607,5 @@ fresh install logs were rejected. Source payload hashes remained intact.
 HoloPatcher/KPatcher argument adapters were exercised with the compatible pinned
 OdyPatcher CLI. Commands, output excerpts and production-check results accompany
 the OdyPatcher integration review.
+
+Automation bridge shutdown interrupts idle reads and pending frame replies. TCP automation requires a session token from an exclusively created owner-only Windows descriptor; other non-Unix platforms fail closed. Protocol and activation admission wake the desktop immediately. The Python live Xvfb smoke checks Rust semantic snapshots and real egui scroll/click dispatch.
