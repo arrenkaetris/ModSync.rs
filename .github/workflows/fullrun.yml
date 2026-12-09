@@ -253,7 +253,7 @@ jobs:
           warp_repo=0
           if curl -fsSL --max-time 20 https://pkg.cloudflareclient.com/pubkey.gpg \
               | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg 2>/dev/null; then
-            echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ noble main" \
+            echo "deb [arch=amd64 signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ noble main" \
               | sudo tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null
             warp_repo=1
           fi

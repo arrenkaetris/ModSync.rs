@@ -3521,8 +3521,8 @@ impl DirectPeerSession {
                     last_activity = activity;
                     last_change = std::time::Instant::now();
                 } else if activity > 0
-                    && stall_retries < 2
-                    && last_change.elapsed() >= Duration::from_secs(150)
+                    && stall_retries < 4
+                    && last_change.elapsed() >= Duration::from_secs(120)
                 {
                     let _ = session.delete(handle.id().into(), false).await;
                     tokio::time::sleep(Duration::from_secs(2)).await;
