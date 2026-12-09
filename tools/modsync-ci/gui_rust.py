@@ -186,7 +186,8 @@ class AutomationClient:
                         self._sock = sock
                         self._file = sock.makefile("r", encoding="utf-8")
                         return True
-            except OSError:
+            except (OSError, ValueError, KeyError):
+                # Descriptor may be empty or half-written while the GUI starts; retry.
                 pass
             sleep(0.05)
         return False

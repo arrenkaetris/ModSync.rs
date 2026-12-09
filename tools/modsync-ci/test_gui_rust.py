@@ -1363,6 +1363,17 @@ class AutomationClientTests(unittest.TestCase):
             client.snapshot()
         self.assertEqual(str(caught.exception), "desktop_exited_before_completion")
 
+    def test_half_written_descriptor_is_retried_not_raised(self):
+        with tempfile.TemporaryDirectory() as root:
+            descriptor = Path(root) / "automation.json"
+            client = gui_rust.AutomationClient(descriptor, timeout=1.0)
+            for partial in ("{", '{"port": 1}'):
+                descriptor.write_text(partial, encoding="utf-8")
+                ticks = iter(range(3))
+                self.assertFalse(
+                    client.connect(2, clock=lambda: next(ticks), sleep=lambda _: None)
+                )
+
     def test_tcp_descriptor_token_is_sent_on_every_command(self):
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.addCleanup(server.close)
