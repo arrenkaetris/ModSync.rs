@@ -65,11 +65,27 @@ pub fn inspect(
             "Expected SHA-256 must be 64 hexadecimal characters"
         );
     }
-    let checked = torrent_info
-        .map(base64_decode)
-        .transpose()?
-        .map(|info| check_torrent_info(&info, &magnet.info_hash))
-        .transpose()?;
+    let checked = match torrent_info {
+        Some(b64) => Some(check_torrent_info(&base64_decode(b64)?, &magnet.info_hash)?),
+        None => {
+            let expected_opaque = opaque_torrent_name(&sha256)?;
+            if magnet
+                .name
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(&expected_opaque))
+            {
+                let rebuilt =
+                    rebuild_encrypted_single_info(archive, &sha256, &AtomicBool::new(false))?;
+                Some(check_torrent_info(&rebuilt, &magnet.info_hash)?)
+            } else if magnet.name.is_none() {
+                let rebuilt =
+                    rebuild_encrypted_single_info(archive, &sha256, &AtomicBool::new(false))?;
+                check_torrent_info(&rebuilt, &magnet.info_hash).ok()
+            } else {
+                None
+            }
+        }
+    };
     let matches_content_hash = expected
         .as_deref()
         .is_none_or(|expected| expected.eq_ignore_ascii_case(&sha256));
@@ -95,8 +111,63 @@ pub fn inspect(
 
 pub const PIECE_LENGTH: u32 = 2 * 1024 * 1024;
 
-/// Validate an authored archive, announce it to the swarm, and seed until Ctrl+C.
+/// Validate an authored archive, derive its canonical encrypted torrent identity,
+/// announce it to the swarm, and seed until Ctrl+C.
 pub fn seed(archive: &Path, trackers: Vec<String>) -> Result<SeedInfo> {
+    ensure!(archive.is_file(), "Seed archive does not exist");
+    let cancelled = stop_signal_flag()?;
+    let entry = derive_encrypted_torrent_cancelled(
+        archive,
+        &[],
+        &crate::archive::Options::default(),
+        &cancelled,
+    )?;
+    let info_bytes = base64_decode(&entry.torrent_info)?;
+    let share_root = default_share_root();
+    let mut started_peer = None;
+    let outcome = share_authored(
+        archive,
+        AuthoredTorrent {
+            magnet: &entry.magnet,
+            torrent_info: Some(&info_bytes),
+        },
+        &entry.sha256,
+        ShareTransport::Direct {
+            upload_bps: None,
+            share_root: &share_root,
+            trackers: &trackers,
+            allow_i2p: false,
+        },
+        ShareUntil {
+            max_duration: None,
+            max_ratio: None,
+        },
+        &cancelled,
+        |peer| {
+            started_peer = peer.map(|p| p.to_string());
+            if let Ok(line) = serde_json::to_string(&SeedInfo {
+                magnet: entry.magnet.clone(),
+                sha256: entry.sha256.clone(),
+                peer: started_peer.clone(),
+                torrent_info: Some(entry.torrent_info.clone()),
+            }) {
+                println!("{line}");
+                let _ = std::io::stdout().flush();
+            }
+        },
+    )?;
+    match outcome {
+        ShareOutcome::Stopped { .. } => Ok(SeedInfo {
+            magnet: entry.magnet,
+            sha256: entry.sha256,
+            peer: started_peer,
+            torrent_info: Some(entry.torrent_info),
+        }),
+        other => anyhow::bail!("Not shared: {}", serde_json::to_string(&other)?),
+    }
+}
+
+fn seed_plain(archive: &Path, trackers: Vec<String>) -> Result<SeedInfo> {
     ensure!(archive.is_file(), "Seed archive does not exist");
     crate::archive::verify(
         archive,
@@ -141,6 +212,7 @@ pub fn seed(archive: &Path, trackers: Vec<String>) -> Result<SeedInfo> {
                 torrent_info: None,
             })?
         );
+        let _ = std::io::stdout().flush();
         wait_for_cancel(&cancelled).await;
         session.stop().await;
         Ok::<_, anyhow::Error>((magnet, peer))
@@ -234,10 +306,16 @@ fn fetch_direct(
         result?;
         Ok::<_, anyhow::Error>(())
     })?;
-    publish(
-        &only_file(download.path())?,
+    let downloaded_file = only_file(download.path())?;
+    let torrent_name = torrent
+        .map(|t| t.name.as_str())
+        .or_else(|| downloaded_file.file_name().and_then(|n| n.to_str()));
+    let cipher = resolve_stream_cipher(&sanitized.info_hash, sha256, torrent_name)?;
+    publish_with_cipher(
+        &downloaded_file,
         destination,
         sha256,
+        cipher,
         cancelled,
         options,
     )
@@ -449,23 +527,6 @@ fn only_file(root: &Path) -> Result<PathBuf> {
     Ok(files.into_iter().next().unwrap())
 }
 
-fn publish(
-    source: &Path,
-    destination: &Path,
-    expected_sha256: &str,
-    cancelled: &AtomicBool,
-    options: &crate::archive::Options,
-) -> Result<()> {
-    publish_with_cipher(
-        source,
-        destination,
-        expected_sha256,
-        None,
-        cancelled,
-        options,
-    )
-}
-
 fn publish_with_cipher(
     source: &Path,
     destination: &Path,
@@ -547,6 +608,96 @@ pub(crate) fn opaque_torrent_name(plaintext_sha256: &str) -> Result<String> {
     hasher.update(raw);
     let digest = format!("{:x}", hasher.finalize());
     Ok(format!("{}.bin", &digest[..32]))
+}
+
+pub(crate) fn resolve_stream_cipher(
+    info_hash: &str,
+    plaintext_sha256: &str,
+    torrent_name: Option<&str>,
+) -> Result<Option<([u8; 32], [u8; 16])>> {
+    if let Some(entry) = crate::resource_index::lookup_by_info_hash(info_hash) {
+        return if entry.encrypted {
+            Ok(Some(derive_p2p_cipher(&entry.sha256)?))
+        } else {
+            Ok(None)
+        };
+    }
+    let expected_opaque = opaque_torrent_name(plaintext_sha256)?;
+    if torrent_name.is_some_and(|n| n.eq_ignore_ascii_case(&expected_opaque)) {
+        return Ok(Some(derive_p2p_cipher(plaintext_sha256)?));
+    }
+    Ok(None)
+}
+
+pub(crate) fn rebuild_encrypted_single_info(
+    path: &Path,
+    plaintext_sha256: &str,
+    cancelled: &AtomicBool,
+) -> Result<Vec<u8>> {
+    let cipher = derive_p2p_cipher(plaintext_sha256)?;
+    let opaque_name = opaque_torrent_name(plaintext_sha256)?;
+    rebuild_single_info_with_cipher(path, &opaque_name, Some(cipher), cancelled)
+}
+
+pub fn derive_encrypted_torrent(
+    archive: &Path,
+    source_urls: &[String],
+) -> Result<crate::resource_index::CatalogEntry> {
+    derive_encrypted_torrent_cancelled(
+        archive,
+        source_urls,
+        &crate::archive::Options::default(),
+        &AtomicBool::new(false),
+    )
+}
+
+pub fn derive_encrypted_torrent_cancelled(
+    archive: &Path,
+    source_urls: &[String],
+    options: &crate::archive::Options,
+    cancelled: &AtomicBool,
+) -> Result<crate::resource_index::CatalogEntry> {
+    ensure!(!cancelled.load(Ordering::Relaxed), "Derivation cancelled");
+    let meta = {
+        let file = crate::paths::open_regular_read(archive)?;
+        file.metadata()?
+    };
+    let bytes = meta.len();
+    ensure!(bytes > 0, "Empty archive has no torrent identity");
+    let raw_name = archive
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("Archive needs a UTF-8 file name")?;
+    let name = crate::download::one_component(raw_name)?.to_owned();
+    ensure!(safe_file_name(&name), "Unsafe archive file name");
+    if crate::archive::is_archive_filename(archive) {
+        crate::archive::verify(archive, archive, options, cancelled)?;
+    }
+    let sha256 = file_sha256_cancelled(archive, cancelled)?;
+    let info_bytes = rebuild_encrypted_single_info(archive, &sha256, cancelled)?;
+    let info_hash = format!("{:x}", sha1::Sha1::digest(&info_bytes));
+    let opaque_name = opaque_torrent_name(&sha256)?;
+    let torrent_info = base64_encode(&info_bytes);
+    let magnet = format!("magnet:?xt=urn:btih:{info_hash}&dn={opaque_name}");
+    let urls = crate::resource_index::normalize_source_urls(source_urls);
+    let mut url_hashes = Vec::new();
+    for u in &urls {
+        url_hashes.extend(crate::resource_index::url_hash_candidates(u));
+    }
+    url_hashes.sort();
+    url_hashes.dedup();
+    Ok(crate::resource_index::CatalogEntry {
+        sha256,
+        bytes,
+        name,
+        info_hash,
+        magnet,
+        torrent_info,
+        urls,
+        url_hashes,
+        primary: true,
+        encrypted: true,
+    })
 }
 
 fn apply_ctr_at_offset(cipher: &([u8; 32], [u8; 16]), offset: u64, buf: &mut [u8]) -> Result<()> {
@@ -1876,10 +2027,6 @@ fn fetch_authored_inner(
         .torrent_info
         .map(|info| check_torrent_info(info, &magnet.info_hash))
         .transpose()?;
-    let cipher = crate::resource_index::lookup_by_info_hash(&magnet.info_hash)
-        .filter(|entry| entry.encrypted)
-        .map(|entry| derive_p2p_cipher(&entry.sha256))
-        .transpose()?;
     let targets = HealthTarget::from_sources(&magnet.trackers, &policy.extra_peers);
     if targets.is_empty() {
         return Err(PeerUnavailable::NoPeerSource.into());
@@ -2004,6 +2151,11 @@ fn fetch_authored_inner(
     }
     on(PeerProgress::Verifying);
     let file = only_file(download.path())?;
+    let torrent_name = info
+        .as_ref()
+        .map(|i| i.name.as_str())
+        .or_else(|| file.file_name().and_then(|n| n.to_str()));
+    let cipher = resolve_stream_cipher(&magnet.info_hash, sha256, torrent_name)?;
     publish_with_cipher(&file, destination, sha256, cipher, cancelled, options)?;
     Ok(sha256.to_ascii_lowercase())
 }
@@ -2103,6 +2255,11 @@ pub fn share_verified_authored_observed(
     if !policy.keep_sharing {
         return Ok(ShareOutcome::SharingOff);
     }
+    ensure!(archive.is_file(), "Share archive does not exist");
+    ensure!(
+        sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+        "A 64-digit SHA-256 is required"
+    );
     ensure!(
         !cancelled.load(Ordering::Relaxed),
         "Sharing preparation cancelled"
@@ -2112,17 +2269,47 @@ pub fn share_verified_authored_observed(
     // Its SHA-1 must still equal the authored magnet; it never authorizes a new swarm.
     let rebuilt;
     let authored = if authored.torrent_info.is_none() {
+        let actual_sha = file_sha256_cancelled(archive, cancelled)?;
+        if !actual_sha.eq_ignore_ascii_case(sha256) {
+            return Ok(ShareOutcome::HashMismatch {
+                expected: sha256.to_ascii_lowercase(),
+                actual: actual_sha,
+            });
+        }
         let magnet = sanitize_magnet(authored.magnet, &[])?;
-        let name = magnet
+        let expected_opaque = opaque_torrent_name(sha256)?;
+        rebuilt = if magnet
             .name
             .as_deref()
-            .or_else(|| archive.file_name()?.to_str())
-            .context("Missing archive name")?;
-        rebuilt = rebuild_single_info(archive, name, cancelled)?;
-        if !format!("{:x}", sha1::Sha1::digest(&rebuilt)).eq_ignore_ascii_case(&magnet.info_hash) {
+            .is_some_and(|n| n.eq_ignore_ascii_case(&expected_opaque))
+        {
+            rebuild_encrypted_single_info(archive, sha256, cancelled)?
+        } else if magnet.name.is_none() {
+            let encrypted = rebuild_encrypted_single_info(archive, sha256, cancelled)?;
+            if format!("{:x}", sha1::Sha1::digest(&encrypted))
+                .eq_ignore_ascii_case(&magnet.info_hash)
+            {
+                encrypted
+            } else {
+                let name = archive
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .context("Missing archive name")?;
+                rebuild_single_info(archive, name, cancelled)?
+            }
+        } else {
+            let name = magnet
+                .name
+                .as_deref()
+                .or_else(|| archive.file_name()?.to_str())
+                .context("Missing archive name")?;
+            rebuild_single_info(archive, name, cancelled)?
+        };
+        let rebuilt_hash = format!("{:x}", sha1::Sha1::digest(&rebuilt));
+        if !rebuilt_hash.eq_ignore_ascii_case(&magnet.info_hash) {
             return Ok(ShareOutcome::IdentityMismatch {
                 authored: magnet.info_hash,
-                rebuilt: format!("{:x}", sha1::Sha1::digest(&rebuilt)),
+                rebuilt: rebuilt_hash,
             });
         }
         AuthoredTorrent {
@@ -2137,6 +2324,7 @@ pub fn share_verified_authored_observed(
             upload_bps: policy.capped_upload(),
             share_root: &policy.share_root,
             trackers: &policy.all_trackers,
+            allow_i2p: use_i2p_transport(&policy.extra_peers),
         }
     } else {
         ShareTransport::Proxied(policy)
@@ -2147,9 +2335,25 @@ pub fn share_verified_authored_observed(
 }
 
 fn rebuild_single_info(path: &Path, name: &str, cancelled: &AtomicBool) -> Result<Vec<u8>> {
+    rebuild_single_info_with_cipher(path, name, None, cancelled)
+}
+
+fn rebuild_single_info_with_cipher(
+    path: &Path,
+    name: &str,
+    cipher: Option<([u8; 32], [u8; 16])>,
+    cancelled: &AtomicBool,
+) -> Result<Vec<u8>> {
+    use aes::cipher::{KeyIvInit, StreamCipher, generic_array::GenericArray};
     ensure!(safe_file_name(name), "Unsafe torrent name");
     const PIECE: usize = PIECE_LENGTH as usize;
     let mut file = crate::paths::open_regular_read(path)?;
+    let mut ctr = cipher.as_ref().map(|(key, iv)| {
+        ctr::Ctr128BE::<aes::Aes256>::new(
+            GenericArray::from_slice(key),
+            GenericArray::from_slice(iv),
+        )
+    });
     let mut buffer = [0u8; 64 * 1024];
     let mut length = 0u64;
     let mut remaining = PIECE;
@@ -2165,6 +2369,9 @@ fn rebuild_single_info(path: &Path, name: &str, cancelled: &AtomicBool) -> Resul
         if read == 0 {
             break;
         }
+        if let Some(stream) = ctr.as_mut() {
+            stream.apply_keystream(&mut buffer[..read]);
+        }
         length += read as u64;
         remaining -= read;
         hash.update(&buffer[..read]);
@@ -2177,6 +2384,7 @@ fn rebuild_single_info(path: &Path, name: &str, cancelled: &AtomicBool) -> Resul
             );
         }
     }
+    ensure!(length > 0, "Empty archive has no torrent identity");
     // Preserve the pinned librqbit 9.0.1 creator's final-piece behavior, including
     // its empty final checksum at an exact piece boundary. Hash comparison and
     // the engine's subsequent piece recheck still fail closed.
@@ -2203,11 +2411,12 @@ fn rebuild_single_info(path: &Path, name: &str, cancelled: &AtomicBool) -> Resul
 enum ShareTransport<'a> {
     /// Through a health-checked SOCKS5 proxy.
     Proxied(&'a PeerPolicy),
-    /// Direct BitTorrent with listener and DHT.
+    /// Direct BitTorrent with listener and DHT (or built-in I2P overlay when enabled).
     Direct {
         upload_bps: Option<NonZeroU32>,
         share_root: &'a Path,
         trackers: &'a [String],
+        allow_i2p: bool,
     },
 }
 
@@ -2267,6 +2476,7 @@ pub fn share_verified_authored(
             upload_bps: policy.capped_upload(),
             share_root: &policy.share_root,
             trackers: &policy.all_trackers,
+            allow_i2p: use_i2p_transport(&policy.extra_peers),
         },
         Some(p) => ShareTransport::Proxied(p),
     };
@@ -2382,9 +2592,34 @@ fn share_authored_observed(
             seconds: 0,
         });
     }
+    let mut cipher = resolve_stream_cipher(&magnet.info_hash, sha256, Some(&name))?;
+    let mut encrypted_rebuilt = None;
+    if info.is_none() && cipher.is_none() && magnet.name.is_none() {
+        let rebuilt = rebuild_encrypted_single_info(&copy.path, sha256, cancelled)?;
+        if format!("{:x}", sha1::Sha1::digest(&rebuilt)).eq_ignore_ascii_case(&magnet.info_hash) {
+            cipher = Some(derive_p2p_cipher(sha256)?);
+            encrypted_rebuilt = Some(rebuilt);
+        }
+    }
     let runtime = tokio::runtime::Runtime::new()?;
-    let torrent_bytes: Vec<u8> = match &info {
-        Some(info) => info.torrent.clone(),
+    let (checked_length, torrent_bytes): (u64, Vec<u8>) = match &info {
+        Some(info) => (info.length, info.torrent.clone()),
+        None if cipher.is_some() => {
+            let rebuilt = match encrypted_rebuilt {
+                Some(bytes) => bytes,
+                None => rebuild_encrypted_single_info(&copy.path, sha256, cancelled)?,
+            };
+            let checked = match check_torrent_info(&rebuilt, &magnet.info_hash) {
+                Ok(checked) => checked,
+                Err(_) => {
+                    return Ok(ShareOutcome::IdentityMismatch {
+                        authored: magnet.info_hash,
+                        rebuilt: format!("{:x}", sha1::Sha1::digest(&rebuilt)),
+                    });
+                }
+            };
+            (checked.length, checked.torrent)
+        }
         None => {
             let created = runtime.block_on(async {
                 let spawner = librqbit::spawn_utils::BlockingSpawner::new(1);
@@ -2406,7 +2641,8 @@ fn share_authored_observed(
                     rebuilt,
                 });
             }
-            created.as_bytes()?.to_vec()
+            let length = std::fs::metadata(&copy.path)?.len();
+            (length, created.as_bytes()?.to_vec())
         }
     };
     let folder = copy.dir.path().to_path_buf();
@@ -2469,8 +2705,8 @@ fn share_authored_observed(
                     )
                     .await?,
                 ),
-                (ShareTransport::Direct { upload_bps, share_root, .. }, _) => {
-                    if use_i2p_transport(&[]) {
+                (ShareTransport::Direct { upload_bps, share_root, allow_i2p, .. }, _) => {
+                    if allow_i2p {
                         let netdb_dir = share_root.parent().map(|p| p.join("i2p-netdb"));
                         let bridge = crate::overlay_transport::I2pLoopbackBridge::start(netdb_dir).await?;
                         active_trackers = bridge.local_trackers().to_vec();
@@ -2499,21 +2735,16 @@ fn share_authored_observed(
                 (ShareTransport::Proxied(_), None) => anyhow::bail!("No proxy"),
             };
             let result = async {
-                let cipher_storage = match (&info, crate::resource_index::lookup_by_info_hash(&magnet.info_hash)) {
-                    (Some(checked), Some(entry)) if entry.encrypted => {
-                        derive_p2p_cipher(&entry.sha256).ok().map(|c| {
-                            librqbit::storage::StorageFactoryExt::boxed(
-                                ReadOnlyFileStorageFactory::new(
-                                    copy.path.clone(),
-                                    checked.length,
-                                    Some(c),
-                                    Arc::new(ReadOnlyFdPool::new(8)),
-                                ),
-                            )
-                        })
-                    }
-                    _ => None,
-                };
+                let cipher_storage = cipher.map(|c| {
+                    librqbit::storage::StorageFactoryExt::boxed(
+                        ReadOnlyFileStorageFactory::new(
+                            copy.path.clone(),
+                            checked_length,
+                            Some(c),
+                            Arc::new(ReadOnlyFdPool::new(8)),
+                        ),
+                    )
+                });
                 let handle = session
                     .add_torrent(
                         AddTorrent::from_bytes(torrent_bytes.clone()),
@@ -2932,20 +3163,32 @@ pub fn cli_seed(
     trackers: Vec<String>,
     authored_magnet: Option<&str>,
     torrent_info: Option<&str>,
+    plain: bool,
     proxy: &CliProxyOptions,
 ) -> Result<()> {
     let info = decode_cli_info(torrent_info)?;
     let until = proxy.share_until();
-    match (authored_magnet, proxy.no_proxy) {
-        (None, true) => {
+    match (authored_magnet, plain, proxy.no_proxy) {
+        (None, true, true) => {
             ensure!(info.is_none(), "--torrent-info needs --authored-magnet");
-            seed(archive, trackers).map(|_| ())
+            seed_plain(archive, trackers).map(|_| ())
         }
-        (None, false) => {
+        (None, true, false) => {
             ensure!(info.is_none(), "--torrent-info needs --authored-magnet");
             seed_minted_proxied(archive, trackers, proxy)
         }
-        (Some(magnet), no_proxy) => {
+        (None, false, _) => {
+            ensure!(info.is_none(), "--torrent-info needs --authored-magnet");
+            let cancelled = stop_signal_flag()?;
+            let entry = derive_encrypted_torrent_cancelled(
+                archive,
+                &[],
+                &crate::archive::Options::default(),
+                &cancelled,
+            )?;
+            cli_seed_derived_with_cancel(archive, &entry, trackers, proxy, &cancelled)
+        }
+        (Some(magnet), _, no_proxy) => {
             // Handlers first, so a signal during the copy still cleans up.
             let cancelled = stop_signal_flag()?;
             ensure!(archive.is_file(), "Seed archive does not exist");
@@ -2963,10 +3206,20 @@ pub fn cli_seed(
                     upload_bps: proxy.upload_bps(),
                     share_root: &share_root,
                     trackers: &trackers,
+                    allow_i2p: false,
                 }
             } else {
                 policy = proxy.policy(trackers, Vec::new())?;
-                ShareTransport::Proxied(&policy)
+                if policy.is_direct() {
+                    ShareTransport::Direct {
+                        upload_bps: policy.capped_upload(),
+                        share_root: &policy.share_root,
+                        trackers: &policy.all_trackers,
+                        allow_i2p: use_i2p_transport(&policy.extra_peers),
+                    }
+                } else {
+                    ShareTransport::Proxied(&policy)
+                }
             };
             let magnet_text = magnet.to_owned();
             let sha = sha256.clone();
@@ -2989,6 +3242,7 @@ pub fn cli_seed(
                         torrent_info: None,
                     }) {
                         println!("{line}");
+                        let _ = std::io::stdout().flush();
                     }
                 },
             )?;
@@ -2998,6 +3252,162 @@ pub fn cli_seed(
                 other => anyhow::bail!("Not shared: {}", serde_json::to_string(&other)?),
             }
         }
+    }
+}
+
+pub fn cli_seed_derived(
+    archive: &Path,
+    entry: &crate::resource_index::CatalogEntry,
+    trackers: Vec<String>,
+    proxy: &CliProxyOptions,
+) -> Result<()> {
+    let cancelled = stop_signal_flag()?;
+    cli_seed_derived_with_cancel(archive, entry, trackers, proxy, &cancelled)
+}
+
+pub fn cli_seed_derived_batch(
+    items: &[(crate::resource_index::CatalogEntry, PathBuf)],
+    trackers: Vec<String>,
+    proxy: &CliProxyOptions,
+) -> Result<()> {
+    ensure!(!items.is_empty(), "No derived archives to seed");
+    if items.len() == 1 {
+        let (entry, path) = &items[0];
+        return cli_seed_derived(path, entry, trackers, proxy);
+    }
+    ensure!(
+        proxy.no_proxy
+            || proxy
+                .policy(trackers.clone(), Vec::new())
+                .is_ok_and(|p| p.is_direct()),
+        "Multi-archive seeding requires --no-proxy or direct transport"
+    );
+    let cancelled = stop_signal_flag()?;
+    let share_root = default_share_root();
+    let policy_trackers = global_trackers(trackers);
+    let upload_bps = proxy.upload_bps();
+    let fd_pool = Arc::new(ReadOnlyFdPool::new(MAX_READ_ONLY_FDS));
+    let session_root = tempfile::Builder::new()
+        .prefix(".modsync-derive-seeder-")
+        .tempdir()?;
+    let mut prepared = Vec::with_capacity(items.len());
+    for (entry, path) in items {
+        let info_bytes = base64_decode(&entry.torrent_info)?;
+        let checked = check_torrent_info(&info_bytes, &entry.info_hash)?;
+        let cipher = Some(derive_p2p_cipher(&entry.sha256)?);
+        prepared.push((entry.clone(), path.clone(), checked, cipher));
+    }
+    let runtime = tokio::runtime::Runtime::new()?;
+    runtime.block_on(async {
+        let session = direct_session_configured(
+            session_root.path().to_path_buf(),
+            0,
+            upload_bps,
+            Some(sharing_peer_options()),
+            false,
+            &policy_trackers,
+            Some(prepared.len().clamp(1, 16)),
+        )
+        .await?;
+        let peer = session
+            .listen_addr()
+            .map(|a| local_peer(a.port()).to_string());
+        for (entry, path, checked, cipher) in prepared {
+            let storage =
+                ReadOnlyFileStorageFactory::new(path, checked.length, cipher, fd_pool.clone());
+            let _ = session
+                .add_torrent(
+                    AddTorrent::from_bytes(checked.torrent),
+                    Some(librqbit::AddTorrentOptions {
+                        paused: false,
+                        overwrite: true,
+                        output_folder: Some(session_root.path().to_string_lossy().into_owned()),
+                        trackers: (!policy_trackers.is_empty()).then(|| policy_trackers.clone()),
+                        storage_factory: Some(librqbit::storage::StorageFactoryExt::boxed(storage)),
+                        ..Default::default()
+                    }),
+                )
+                .await?;
+            println!(
+                "{}",
+                serde_json::to_string(&SeedInfo {
+                    magnet: entry.magnet,
+                    sha256: entry.sha256,
+                    peer: peer.clone(),
+                    torrent_info: Some(entry.torrent_info),
+                })?
+            );
+            let _ = std::io::stdout().flush();
+        }
+        let _ = &share_root;
+        wait_for_cancel(&cancelled).await;
+        session.stop().await;
+        Ok::<_, anyhow::Error>(())
+    })
+}
+
+fn cli_seed_derived_with_cancel(
+    archive: &Path,
+    entry: &crate::resource_index::CatalogEntry,
+    trackers: Vec<String>,
+    proxy: &CliProxyOptions,
+    cancelled: &AtomicBool,
+) -> Result<()> {
+    let info_bytes = base64_decode(&entry.torrent_info)?;
+    let policy;
+    let share_root = default_share_root();
+    let transport = if proxy.no_proxy {
+        ShareTransport::Direct {
+            upload_bps: proxy.upload_bps(),
+            share_root: &share_root,
+            trackers: &trackers,
+            allow_i2p: false,
+        }
+    } else {
+        policy = proxy.policy(trackers, Vec::new())?;
+        if policy.is_direct() {
+            ShareTransport::Direct {
+                upload_bps: policy.capped_upload(),
+                share_root: &policy.share_root,
+                trackers: &policy.all_trackers,
+                allow_i2p: use_i2p_transport(&policy.extra_peers),
+            }
+        } else {
+            ShareTransport::Proxied(&policy)
+        }
+    };
+    let until = ShareUntil {
+        max_duration: proxy
+            .share_hours
+            .filter(|&h| h > 0.0)
+            .map(|h| Duration::from_secs_f64(h * 3600.0)),
+        max_ratio: proxy.share_ratio.filter(|&r| r > 0.0),
+    };
+    let outcome = share_authored(
+        archive,
+        AuthoredTorrent {
+            magnet: &entry.magnet,
+            torrent_info: Some(&info_bytes),
+        },
+        &entry.sha256,
+        transport,
+        until,
+        cancelled,
+        |peer| {
+            if let Ok(line) = serde_json::to_string(&SeedInfo {
+                magnet: entry.magnet.clone(),
+                sha256: entry.sha256.clone(),
+                peer: peer.map(|p| p.to_string()),
+                torrent_info: Some(entry.torrent_info.clone()),
+            }) {
+                println!("{line}");
+                let _ = std::io::stdout().flush();
+            }
+        },
+    )?;
+    match outcome {
+        ShareOutcome::Stopped { .. } => Ok(()),
+        other => anyhow::bail!("Not shared: {}", serde_json::to_string(&other)?),
     }
 }
 
@@ -3415,10 +3825,6 @@ impl DirectPeerSession {
             .torrent_info
             .map(|bytes| check_torrent_info(bytes, &magnet.info_hash))
             .transpose()?;
-        let cipher = crate::resource_index::lookup_by_info_hash(&magnet.info_hash)
-            .filter(|entry| entry.encrypted)
-            .map(|entry| derive_p2p_cipher(&entry.sha256))
-            .transpose()?;
         let parent = destination
             .parent()
             .context("Choose a destination folder")?;
@@ -3559,6 +3965,11 @@ impl DirectPeerSession {
 
         on(PeerProgress::Verifying);
         let file = only_file(&download_dir)?;
+        let torrent_name = info
+            .as_ref()
+            .map(|i| i.name.as_str())
+            .or_else(|| file.file_name().and_then(|n| n.to_str()));
+        let cipher = resolve_stream_cipher(&magnet.info_hash, sha256, torrent_name)?;
         publish_with_cipher(&file, destination, sha256, cipher, cancelled, options)?;
         if policy.upload_while_downloading || policy.keep_sharing {
             self.enroll_seed(destination, authored, sha256, &magnet.all_trackers);
@@ -3606,15 +4017,30 @@ impl DirectPeerSession {
                 },
                 None => {
                     let p = path_owned.clone();
-                    let name = magnet
-                        .name
-                        .clone()
-                        .or_else(|| p.file_name()?.to_str().map(str::to_owned));
-                    let Some(name) = name else {
-                        return;
-                    };
+                    let sha_for_rebuild = sha_owned.clone();
+                    let mag_name = magnet.name.clone();
+                    let expected_ih = magnet.info_hash.clone();
                     let flag = AtomicBool::new(false);
-                    let rebuilt = match tokio::task::spawn_blocking(move || {
+                    let rebuilt = match tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                        let expected_opaque = opaque_torrent_name(&sha_for_rebuild)?;
+                        if mag_name
+                            .as_deref()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(&expected_opaque))
+                        {
+                            return rebuild_encrypted_single_info(&p, &sha_for_rebuild, &flag);
+                        }
+                        if mag_name.is_none() {
+                            let encrypted =
+                                rebuild_encrypted_single_info(&p, &sha_for_rebuild, &flag)?;
+                            if format!("{:x}", sha1::Sha1::digest(&encrypted))
+                                .eq_ignore_ascii_case(&expected_ih)
+                            {
+                                return Ok(encrypted);
+                            }
+                        }
+                        let name = mag_name
+                            .or_else(|| p.file_name()?.to_str().map(str::to_owned))
+                            .context("Missing archive name")?;
                         rebuild_single_info(&p, &name, &flag)
                     })
                     .await
@@ -3628,10 +4054,9 @@ impl DirectPeerSession {
                     }
                 }
             };
-            let _ = &sha_owned;
-            let cipher = crate::resource_index::lookup_by_info_hash(&magnet.info_hash)
-                .filter(|entry| entry.encrypted)
-                .and_then(|entry| derive_p2p_cipher(&entry.sha256).ok());
+            let cipher = resolve_stream_cipher(&magnet.info_hash, &sha_owned, Some(&checked.name))
+                .ok()
+                .flatten();
             let Ok(meta) = std::fs::symlink_metadata(&path_owned) else {
                 return;
             };

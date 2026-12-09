@@ -6,19 +6,30 @@ bytes and names (``modsync torrent-seed --authored-magnet``, which reports its o
 ``p2p_loopback.py``, compares this module with what the pinned torrent creator mints
 in the binary it transfers with.
 """
+import base64
+import gzip
 import hashlib
+import http.server
 import io
 import json
+import os
 from pathlib import Path
+import selectors
+import shutil
+import ssl
 import struct
+import subprocess
 import tempfile
+import threading
 import unittest
+import urllib.parse
 import zlib
 from contextlib import redirect_stdout
 
 import torrent_identity as identity
 
 HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[3]
 FIXTURES = HERE.parents[1] / "fixtures" / "ci"
 PIN_FIXTURES = HERE / "fixtures"
 MIB = 1024 * 1024
@@ -261,6 +272,569 @@ class Survey(unittest.TestCase):
             code, _ = self.run_survey("--write-pins")
         self.assertEqual((code, self.pins.read_text()), (1, before))
         self.assertIn("new pins refused", errors.getvalue())
+
+
+def _find_modsync_binary():
+    env_bin = os.environ.get("MODSYNC_BIN")
+    if env_bin and Path(env_bin).is_file():
+        return Path(env_bin)
+    candidates = []
+    target_dir = os.environ.get("CARGO_TARGET_DIR")
+    if target_dir:
+        candidates.extend([
+            Path(target_dir) / "debug" / "modsync",
+            Path(target_dir) / "release" / "modsync",
+        ])
+    candidates.extend([
+        Path("/run/media/brunner56/NVMe1TB/modsync-p2p-target/debug/modsync"),
+        Path("/run/media/brunner56/NVMe1TB/modsync-p2p-target/release/modsync"),
+        ROOT / "target" / "debug" / "modsync",
+        ROOT / "target" / "release" / "modsync",
+    ])
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _openssl_aes128(mode, key, iv, data):
+    openssl_bin = shutil.which("openssl")
+    assert openssl_bin is not None, "openssl binary required for MEGA fixture encryption"
+    proc = subprocess.run(
+        [openssl_bin, "enc", f"-aes-128-{mode}", "-K", key.hex(), "-iv", iv.hex(), "-nopad"],
+        input=data,
+        capture_output=True,
+        check=True,
+    )
+    return proc.stdout
+
+
+def _mega_encrypt_payload(plaintext, filename, key_seed):
+    """Encrypt ``plaintext`` using MEGA's AES-128-CTR + condensed MAC + CBC attributes."""
+    aes_key = hashlib.sha256(b"mega-key:" + key_seed).digest()[:16]
+    iv = hashlib.sha256(b"mega-iv:" + key_seed).digest()[:8]
+    padded_len = ((len(plaintext) + 15) // 16) * 16
+    padded_plain = plaintext + b"\x00" * (padded_len - len(plaintext))
+    # Single chunk (< 131072 bytes) condensed MAC matching mega 0.8.0 fingerprint.rs.
+    cur_mac = _openssl_aes128("cbc", aes_key, iv + iv, padded_plain)[-16:]
+    final_mac = _openssl_aes128("cbc", aes_key, b"\x00" * 16, cur_mac)[-16:]
+    meta_mac = bytes(
+        [final_mac[i] ^ final_mac[i + 4] for i in range(4)]
+        + [final_mac[i + 8] ^ final_mac[i + 12] for i in range(4)]
+    )
+    k_first = bytes(a ^ b for a, b in zip(aes_key, iv + meta_mac))
+    full_key_32 = k_first + iv + meta_mac
+    b64_key = base64.urlsafe_b64encode(full_key_32).decode("ascii").rstrip("=")
+
+    ciphertext = _openssl_aes128("ctr", aes_key, iv + b"\x00" * 8, plaintext)
+    attr_raw = b"MEGA" + json.dumps({"n": filename}, separators=(",", ":")).encode("utf-8")
+    attr_pad = ((len(attr_raw) + 15) // 16) * 16
+    attr_enc = _openssl_aes128("cbc", aes_key, b"\x00" * 16, attr_raw + b"\x00" * (attr_pad - len(attr_raw)))
+    at_b64 = base64.urlsafe_b64encode(attr_enc).decode("ascii").rstrip("=")
+    return b64_key, at_b64, ciphertext
+
+
+def _make_loopback_ca(temp_dir):
+    openssl_bin = shutil.which("openssl")
+    assert openssl_bin is not None, "openssl binary required for loopback TLS fixtures"
+    ca_key = temp_dir / "ca.key"
+    ca_pem = temp_dir / "ca.pem"
+    srv_key = temp_dir / "srv.key"
+    srv_csr = temp_dir / "srv.csr"
+    srv_pem = temp_dir / "srv.pem"
+    ext_cfg = temp_dir / "ext.cnf"
+    ext_cfg.write_text(
+        "[req]\ndistinguished_name=dn\n[dn]\n[v3_ca]\nbasicConstraints=critical,CA:TRUE\n"
+        "keyUsage=critical,keyCertSign,cRLSign\n"
+        "[v3_leaf]\nbasicConstraints=CA:FALSE\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [openssl_bin, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+         "-keyout", str(ca_key), "-out", str(ca_pem), "-subj", "/CN=ModSyncLoopbackCA",
+         "-config", str(ext_cfg), "-extensions", "v3_ca"],
+        check=True, capture_output=True,
+    )
+    subprocess.run(
+        [openssl_bin, "req", "-newkey", "rsa:2048", "-nodes",
+         "-keyout", str(srv_key), "-out", str(srv_csr), "-subj", "/CN=127.0.0.1"],
+        check=True, capture_output=True,
+    )
+    subprocess.run(
+        [openssl_bin, "x509", "-req", "-in", str(srv_csr), "-CA", str(ca_pem),
+         "-CAkey", str(ca_key), "-CAcreateserial", "-out", str(srv_pem), "-days", "2",
+         "-extfile", str(ext_cfg), "-extensions", "v3_leaf"],
+        check=True, capture_output=True,
+    )
+    return ca_pem, srv_pem, srv_key
+
+
+class CatalogParity(unittest.TestCase):
+    def test_embedded_catalog_parity_all_379_entries(self):
+        catalog_gz = ROOT / "src" / "resource_index.gz"
+        self.assertTrue(catalog_gz.is_file(), f"Missing {catalog_gz}")
+        with gzip.open(catalog_gz, "rt", encoding="utf-8") as handle:
+            catalog = json.load(handle)
+        entries = catalog["entries"]
+        self.assertEqual(len(entries), 379)
+        for idx, entry in enumerate(entries):
+            with self.subTest(index=idx, name=entry["name"]):
+                self.assertTrue(entry["encrypted"])
+                raw_info = base64.b64decode(entry["torrent_info"])
+                self.assertEqual(hashlib.sha1(raw_info).hexdigest(), entry["info_hash"])
+                opaque = identity.opaque_name(entry["sha256"])
+                prefix = (
+                    f"d6:lengthi{entry['bytes']}e4:name{len(opaque)}:{opaque}"
+                    f"12:piece lengthi{identity.PIECE_LENGTH}e6:pieces"
+                ).encode("utf-8")
+                self.assertTrue(raw_info.startswith(prefix))
+                self.assertTrue(raw_info.endswith(b"e"))
+
+    def test_canonical_url_normalization_and_distinction(self):
+        self.assertEqual(
+            identity.canonical_url("http://www.deadlystream.com/files/file/2242-slug/"),
+            "https://deadlystream.com/files/file/2242-slug",
+        )
+        self.assertNotEqual(
+            identity.canonical_url("https://deadlystream.com/files/file/2242-slug/?do=download&r=12345"),
+            identity.canonical_url("https://deadlystream.com/files/file/2242-slug/?do=download&r=67890"),
+        )
+        self.assertEqual(
+            identity.canonical_url("https://deadlystream.com/files/file/2242-slug/?r=12345&do=download"),
+            identity.canonical_url("https://deadlystream.com/files/file/2242-slug/?do=download&r=12345"),
+        )
+        nexus_a = identity.canonical_url("https://www.nexusmods.com/kotor/mods/4242?tab=files&file_id=101")
+        nexus_b = identity.canonical_url("https://nexusmods.com/kotor/mods/4242/?file_id=101&tab=description")
+        nexus_c = identity.canonical_url("nxm://kotor/mods/4242/files/101?key=secret&expires=999")
+        self.assertEqual(nexus_a, "https://nexusmods.com/kotor/mods/4242?file_id=101")
+        self.assertEqual(nexus_a, nexus_b)
+        self.assertEqual(nexus_a, nexus_c)
+        self.assertNotEqual(
+            nexus_a,
+            identity.canonical_url("https://nexusmods.com/kotor/mods/4242?file_id=102"),
+        )
+        self.assertNotEqual(
+            identity.canonical_url("https://mega.nz/file/TestNode#KeyA"),
+            identity.canonical_url("https://mega.nz/file/TestNode#KeyB"),
+        )
+        self.assertNotEqual(
+            identity.canonical_url("https://mega.nz/#!NodeId!Key1"),
+            identity.canonical_url("https://mega.nz/#!NodeId!Key2"),
+        )
+        self.assertEqual(
+            identity.canonical_url("https://www.moddb.com/mods/example/"),
+            "https://moddb.com/mods/example",
+        )
+        self.assertEqual(
+            identity.canonical_url("https://www.gamefront.com/games/kotor/file/example/"),
+            "https://gamefront.com/games/kotor/file/example",
+        )
+
+
+class CliLinkIdentityAndLoopback(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.binary = _find_modsync_binary()
+        if cls.binary is None:
+            raise unittest.SkipTest("modsync binary not built; skipping live CLI P2P verification")
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name)
+        self.addCleanup(self.directory.cleanup)
+
+    def run_cli(self, *args, timeout=60):
+        return subprocess.run(
+            [str(self.binary), *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=True,
+        )
+
+    def _read_seeder_startup(self, proc, label, timeout=30.0):
+        selector = selectors.DefaultSelector()
+        selector.register(proc.stdout, selectors.EVENT_READ)
+        try:
+            events = selector.select(timeout=timeout)
+        finally:
+            selector.close()
+        line = proc.stdout.readline() if events else ""
+        if not line.strip():
+            proc.kill()
+            _, stderr_out = proc.communicate(timeout=5)
+            self.fail(f"{label} failed to emit SeedInfo within {timeout}s (rc={proc.returncode}): {stderr_out}")
+        return json.loads(line)
+
+    def _stop_seeder(self, proc):
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
+
+    def test_help_has_no_p2p_or_torrent_jargon(self):
+        res = self.run_cli("--help")
+        combined = (res.stdout + "\n" + res.stderr).lower()
+        for word in ("torrent", "p2p", "bittorrent", "magnet", "kolto"):
+            self.assertNotIn(word, combined)
+
+    def test_python_and_rust_encrypted_derivation_parity_and_idempotency(self):
+        for label, size in (("small.zip", 4096), ("exact-2m.zip", 2 * MIB), ("plus-one.zip", 2 * MIB + 1)):
+            with self.subTest(label=label, size=size):
+                data = stored_zip(size)
+                path_a = self.root / f"dir_a_{label}" / "Mod_v1.zip"
+                path_b = self.root / f"dir_b_{label}" / "Mod-v1-copy.zip"
+                path_a.parent.mkdir(parents=True, exist_ok=True)
+                path_b.parent.mkdir(parents=True, exist_ok=True)
+                path_a.write_bytes(data)
+                path_b.write_bytes(data)
+
+                py_entry = identity.create_encrypted(path_a)
+                res_a = json.loads(self.run_cli("torrent-derive", "--archive", str(path_a)).stdout)
+                res_b = json.loads(self.run_cli("torrent-derive", "--archive", str(path_b)).stdout)
+
+                self.assertEqual(res_a["sha256"], py_entry["sha256"])
+                self.assertEqual(res_a["bytes"], py_entry["bytes"])
+                self.assertEqual(res_a["info_hash"], py_entry["info_hash"])
+                self.assertEqual(res_a["magnet"], py_entry["magnet"])
+                self.assertEqual(res_a["torrent_info"], py_entry["torrent_info"])
+                self.assertTrue(res_a["encrypted"])
+                # Filename independence & idempotency.
+                self.assertEqual(res_a["info_hash"], res_b["info_hash"])
+                self.assertEqual(res_a["magnet"], res_b["magnet"])
+                self.assertEqual(res_a["torrent_info"], res_b["torrent_info"])
+
+    def test_provider_link_derivation_idempotency_and_version_separation(self):
+        ca_pem, srv_pem, srv_key = _make_loopback_ca(self.root)
+        v1_bytes = stored_zip(4096, member=b"v1_payload.bin")
+        v2_bytes = stored_zip(4096 + 128, member=b"v2_payload.bin")
+
+        state = {
+            "version": 1,
+            "ds_payload": v1_bytes,
+            "ds_release": "1001",
+            "nexus_payload": v1_bytes,
+            "direct_payload": v1_bytes,
+            "mega_nodes": {},
+        }
+        mega_key_v1, mega_at_v1, mega_ct_v1 = _mega_encrypt_payload(v1_bytes, "mega_mod.zip", b"v1-seed")
+        mega_key_v2, mega_at_v2, mega_ct_v2 = _mega_encrypt_payload(v2_bytes, "mega_mod.zip", b"v2-seed")
+        state["mega_nodes"]["TestNdV1"] = {"at": mega_at_v1, "ct": mega_ct_v1, "size": len(v1_bytes)}
+        state["mega_nodes"]["TestNdV2"] = {"at": mega_at_v2, "ct": mega_ct_v2, "size": len(v2_bytes)}
+        state["mega_active"] = "TestNdV1"
+
+        https_port_holder = {}
+
+        class FixtureHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def send_bytes(self, status, body, content_type, headers=None):
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                if headers:
+                    for k, v in headers.items():
+                        self.send_header(k, v)
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(body)
+
+            def do_HEAD(self):
+                self.do_GET()
+
+            def do_GET(self):
+                parsed = urllib.parse.urlsplit(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
+                # DeadlyStream page / selection / download
+                if parsed.path.startswith("/files/file/"):
+                    if qs.get("do") == ["download"] and "r" in qs:
+                        payload = state["ds_payload"]
+                        self.send_bytes(
+                            200,
+                            payload,
+                            "application/zip",
+                            {"Content-Disposition": 'attachment; filename="ds_mod.zip"'},
+                        )
+                        return
+                    if qs.get("do") == ["download"] and qs.get("csrfKey") == ["ds_csrf_1"]:
+                        rel = state["ds_release"]
+                        html = (
+                            '<html><body><h1>Download your files</h1>'
+                            f'<a href="/files/file/4242-test-mod/?do=download&r={rel}" '
+                            'data-action="download">Download</a></body></html>'
+                        ).encode("utf-8")
+                        self.send_bytes(200, html, "text/html; charset=utf-8")
+                        return
+                    html = (
+                        '<html><body><input type="hidden" name="csrfKey" value="ds_csrf_1">'
+                        '<a href="/files/file/4242-test-mod/?do=download&csrfKey=ds_csrf_1">Download</a>'
+                        "</body></html>"
+                    ).encode("utf-8")
+                    self.send_bytes(200, html, "text/html; charset=utf-8")
+                    return
+                # Nexus API mock (HTTP loopback)
+                if parsed.path == "/v1/users/validate.json":
+                    self.send_bytes(200, json.dumps({"is_premium": True}).encode(), "application/json")
+                    return
+                if parsed.path == "/v1/games/kotor/mods/4242/files.json":
+                    body = {"files": [{"file_id": 101, "file_name": "nexus_mod.zip", "category_name": "MAIN"}]}
+                    self.send_bytes(200, json.dumps(body).encode(), "application/json")
+                    return
+                if parsed.path == "/v1/games/kotor/mods/4242/files/101.json":
+                    body = {"file_id": 101, "file_name": "nexus_mod.zip", "category_name": "MAIN"}
+                    self.send_bytes(200, json.dumps(body).encode(), "application/json")
+                    return
+                if parsed.path == "/v1/games/kotor/mods/4242/files/101/download_link.json":
+                    port = https_port_holder["port"]
+                    body = [{"URI": f"https://127.0.0.1:{port}/cdn/nexus_mod.zip", "name": "Loopback"}]
+                    self.send_bytes(200, json.dumps(body).encode(), "application/json")
+                    return
+                if parsed.path == "/cdn/nexus_mod.zip":
+                    self.send_bytes(200, state["nexus_payload"], "application/zip")
+                    return
+                if parsed.path == "/downloads/direct_mod.zip":
+                    self.send_bytes(200, state["direct_payload"], "application/zip")
+                    return
+                if parsed.path.startswith("/mega-storage/"):
+                    node = state["mega_nodes"][state["mega_active"]]
+                    self.send_bytes(200, node["ct"], "application/octet-stream")
+                    return
+                self.send_bytes(404, b"not found", "text/plain")
+
+            def do_POST(self):
+                parsed = urllib.parse.urlsplit(self.path)
+                if parsed.path == "/cs":
+                    length = int(self.headers.get("Content-Length", "0"))
+                    req_json = json.loads(self.rfile.read(length).decode("utf-8"))
+                    handle = req_json[0]["p"]
+                    node = state["mega_nodes"][handle]
+                    state["mega_active"] = handle
+                    port = https_port_holder["port"]
+                    reply = [{
+                        "g": f"https://127.0.0.1:{port}/mega-storage/{handle}",
+                        "s": node["size"],
+                        "at": node["at"],
+                    }]
+                    self.send_bytes(200, json.dumps(reply).encode(), "application/json")
+                    return
+                self.send_bytes(404, b"not found", "text/plain")
+
+        https_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(certfile=str(srv_pem), keyfile=str(srv_key))
+        https_srv.socket = ctx.wrap_socket(https_srv.socket, server_side=True)
+        https_port = https_srv.server_address[1]
+        https_port_holder["port"] = https_port
+
+        http_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler)
+        http_port = http_srv.server_address[1]
+
+        t1 = threading.Thread(target=https_srv.serve_forever, daemon=True)
+        t2 = threading.Thread(target=http_srv.serve_forever, daemon=True)
+        t1.start()
+        t2.start()
+        self.addCleanup(https_srv.shutdown)
+        self.addCleanup(https_srv.server_close)
+        self.addCleanup(http_srv.shutdown)
+        self.addCleanup(http_srv.server_close)
+
+        https_base = f"https://127.0.0.1:{https_port}"
+        nexus_api_base = f"http://127.0.0.1:{http_port}/v1"
+
+        # 1. DeadlyStream: idempotent v1 + canonical URL variants + v2 version separation.
+        ds_settings = self.root / "ds_settings"
+        ds_url = "https://deadlystream.com/files/file/4242-test-mod/"
+        ds_url_www = "http://www.deadlystream.com/files/file/4242-test-mod/"
+        ds_v1_a = json.loads(self.run_cli(
+            "torrent-derive", "--url", ds_url,
+            "--deadlystream-base", https_base, "--extra-ca-file", str(ca_pem),
+            "--settings-dir", str(ds_settings),
+        ).stdout)
+        ds_v1_b = json.loads(self.run_cli(
+            "torrent-derive", "--url", ds_url_www,
+            "--deadlystream-base", https_base, "--extra-ca-file", str(ca_pem),
+            "--settings-dir", str(ds_settings),
+        ).stdout)
+        self.assertEqual(ds_v1_a["info_hash"], ds_v1_b["info_hash"])
+        state["ds_payload"] = v2_bytes
+        state["ds_release"] = "1002"
+        ds_v2 = json.loads(self.run_cli(
+            "torrent-derive", "--url", ds_url,
+            "--deadlystream-base", https_base, "--extra-ca-file", str(ca_pem),
+            "--settings-dir", str(ds_settings),
+        ).stdout)
+        self.assertNotEqual(ds_v2["info_hash"], ds_v1_a["info_hash"])
+        ds_local = json.loads((ds_settings / "resource_index_local.json").read_text(encoding="utf-8"))
+        by_sha = {e["sha256"]: e for e in ds_local["entries"]}
+        self.assertEqual(len(by_sha), 2)
+        self.assertFalse(by_sha[ds_v1_a["sha256"]]["primary"])
+        self.assertTrue(by_sha[ds_v2["sha256"]]["primary"])
+
+        # 2. NexusMods: idempotent across ?tab variants and nxm://, plus v2 separation.
+        nx_settings = self.root / "nx_settings"
+        nx_u1 = "https://www.nexusmods.com/kotor/mods/4242?tab=files&file_id=101"
+        nx_u2 = "https://nexusmods.com/kotor/mods/4242/?file_id=101&tab=description"
+        nx_nxm = "nxm://kotor/mods/4242/files/101?key=tok1&expires=9999999999&user_id=1"
+        nx_v1_a = json.loads(self.run_cli(
+            "torrent-derive", "--url", nx_u1,
+            "--nexus-api-base", nexus_api_base, "--nexus-mods-api-key", "test-key",
+            "--extra-ca-file", str(ca_pem), "--settings-dir", str(nx_settings),
+        ).stdout)
+        nx_v1_b = json.loads(self.run_cli(
+            "torrent-derive", "--url", nx_u2,
+            "--nexus-api-base", nexus_api_base, "--nexus-mods-api-key", "test-key",
+            "--extra-ca-file", str(ca_pem), "--settings-dir", str(nx_settings),
+        ).stdout)
+        nx_v1_c = json.loads(self.run_cli(
+            "torrent-derive", "--url", nx_nxm,
+            "--nexus-api-base", nexus_api_base, "--nexus-mods-api-key", "test-key",
+            "--extra-ca-file", str(ca_pem), "--settings-dir", str(nx_settings),
+        ).stdout)
+        self.assertEqual(nx_v1_a["info_hash"], nx_v1_b["info_hash"])
+        self.assertEqual(nx_v1_a["info_hash"], nx_v1_c["info_hash"])
+        state["nexus_payload"] = v2_bytes
+        nx_v2 = json.loads(self.run_cli(
+            "torrent-derive", "--url", nx_u1,
+            "--nexus-api-base", nexus_api_base, "--nexus-mods-api-key", "test-key",
+            "--extra-ca-file", str(ca_pem), "--settings-dir", str(nx_settings),
+        ).stdout)
+        self.assertNotEqual(nx_v2["info_hash"], nx_v1_a["info_hash"])
+        nx_local = json.loads((nx_settings / "resource_index_local.json").read_text(encoding="utf-8"))
+        nx_by_sha = {e["sha256"]: e for e in nx_local["entries"]}
+        self.assertEqual(len(nx_by_sha), 2)
+        self.assertFalse(nx_by_sha[nx_v1_a["sha256"]]["primary"])
+        self.assertTrue(nx_by_sha[nx_v2["sha256"]]["primary"])
+
+        # 3. MEGA.nz: encrypted MEGA node resolution (both /file/<id>#<key> and /#!<id>!<key>)
+        # + idempotent v1 + distinct v2 (including re-keyed same node).
+        mg_settings = self.root / "mg_settings"
+        mega_u1 = f"https://mega.nz/file/TestNdV1#{mega_key_v1}"
+        mega_u1_legacy = f"https://mega.nz/#!TestNdV1!{mega_key_v1}"
+        mega_u2 = f"https://mega.nz/file/TestNdV2#{mega_key_v2}"
+        mg_v1_a = json.loads(self.run_cli(
+            "torrent-derive", "--url", mega_u1,
+            "--mega-api-base", https_base, "--extra-ca-file", str(ca_pem),
+            "--settings-dir", str(mg_settings),
+        ).stdout)
+        mg_v1_b = json.loads(self.run_cli(
+            "torrent-derive", "--url", mega_u1_legacy,
+            "--mega-api-base", https_base, "--extra-ca-file", str(ca_pem),
+            "--settings-dir", str(mg_settings),
+        ).stdout)
+        self.assertEqual(mg_v1_a["info_hash"], mg_v1_b["info_hash"])
+        mg_v2 = json.loads(self.run_cli(
+            "torrent-derive", "--url", mega_u2,
+            "--mega-api-base", https_base, "--extra-ca-file", str(ca_pem),
+            "--settings-dir", str(mg_settings),
+        ).stdout)
+        self.assertNotEqual(mg_v2["info_hash"], mg_v1_a["info_hash"])
+
+        # 4. Direct HTTPS: idempotent v1 + v2 at exact same URL + torrent-seed --url loopback.
+        dir_settings = self.root / "dir_settings"
+        direct_url = f"{https_base}/downloads/direct_mod.zip"
+        d_v1_a = json.loads(self.run_cli(
+            "torrent-derive", "--url", direct_url,
+            "--extra-ca-file", str(ca_pem), "--settings-dir", str(dir_settings),
+        ).stdout)
+        d_v1_b = json.loads(self.run_cli(
+            "torrent-derive", "--url", direct_url,
+            "--extra-ca-file", str(ca_pem), "--settings-dir", str(dir_settings),
+        ).stdout)
+        self.assertEqual(d_v1_a["info_hash"], d_v1_b["info_hash"])
+        state["direct_payload"] = v2_bytes
+        d_v2 = json.loads(self.run_cli(
+            "torrent-derive", "--url", direct_url,
+            "--extra-ca-file", str(ca_pem), "--settings-dir", str(dir_settings),
+        ).stdout)
+        self.assertNotEqual(d_v2["info_hash"], d_v1_a["info_hash"])
+        d_local = json.loads((dir_settings / "resource_index_local.json").read_text(encoding="utf-8"))
+        d_by_sha = {e["sha256"]: e for e in d_local["entries"]}
+        self.assertEqual(len(d_by_sha), 2)
+        self.assertFalse(d_by_sha[d_v1_a["sha256"]]["primary"])
+        self.assertTrue(d_by_sha[d_v2["sha256"]]["primary"])
+
+        url_seeder = subprocess.Popen(
+            [
+                str(self.binary), "torrent-seed",
+                "--no-proxy", "--peer-proxy-list-url", "",
+                "--url", direct_url, "--extra-ca-file", str(ca_pem),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            seed_info = self._read_seeder_startup(url_seeder, "URL seeder")
+            self.assertEqual(seed_info["sha256"], d_v2["sha256"])
+            self.assertEqual(seed_info["magnet"], d_v2["magnet"])
+            out_from_url_seed = self.root / "from_url_seed.zip"
+            self.run_cli(
+                "torrent-download", "--no-proxy",
+                "--peer", seed_info["peer"],
+                "--sha256", seed_info["sha256"],
+                seed_info["magnet"], str(out_from_url_seed),
+            )
+            self.assertEqual(out_from_url_seed.read_bytes(), v2_bytes)
+        finally:
+            self._stop_seeder(url_seeder)
+
+    def test_live_encrypted_loopback_seed_and_download(self):
+        payload = stored_zip(64 * 1024, member=b"live_loopback_transfer.bin")
+        src_archive = self.root / "FreshLoopbackMod.zip"
+        src_archive.write_bytes(payload)
+        derived = json.loads(self.run_cli("torrent-derive", "--archive", str(src_archive)).stdout)
+
+        seeder = subprocess.Popen(
+            [str(self.binary), "torrent-seed", "--no-proxy", "--peer-proxy-list-url", "", str(src_archive)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            seed_info = self._read_seeder_startup(seeder, "Archive seeder")
+            self.assertEqual(seed_info["sha256"], derived["sha256"])
+            self.assertEqual(seed_info["magnet"], derived["magnet"])
+            self.assertEqual(seed_info["torrentInfo"], derived["torrent_info"])
+            self.assertIsNotNone(seed_info.get("peer"))
+
+            out_with_info = self.root / "downloaded_with_info.zip"
+            self.run_cli(
+                "torrent-download", "--no-proxy",
+                "--peer", seed_info["peer"],
+                "--sha256", seed_info["sha256"],
+                "--torrent-info", seed_info["torrentInfo"],
+                seed_info["magnet"], str(out_with_info),
+            )
+            self.assertEqual(out_with_info.read_bytes(), payload)
+
+            # Stateless download WITHOUT --torrent-info (resolves cipher via <32hex>.bin).
+            out_stateless = self.root / "downloaded_stateless.zip"
+            self.run_cli(
+                "torrent-download", "--no-proxy",
+                "--peer", seed_info["peer"],
+                "--sha256", seed_info["sha256"],
+                seed_info["magnet"], str(out_stateless),
+            )
+            self.assertEqual(out_stateless.read_bytes(), payload)
+
+            # Inspect without --torrent-info validates rebuilt encrypted info.
+            inspected = json.loads(
+                self.run_cli(
+                    "torrent-inspect", str(out_stateless), seed_info["magnet"],
+                    "--sha256", seed_info["sha256"],
+                ).stdout
+            )
+            self.assertTrue(inspected["torrentInfoValid"])
+            self.assertTrue(inspected["matchesContentHash"])
+            self.assertEqual(inspected["torrentLength"], len(payload))
+        finally:
+            self._stop_seeder(seeder)
 
 
 if __name__ == "__main__":

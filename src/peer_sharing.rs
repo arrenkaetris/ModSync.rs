@@ -593,6 +593,65 @@ fn file_hash_cancelled(path: &Path, cancelled: &AtomicBool) -> Result<String> {
     }
 }
 
+fn validate_optional_content_hash(metadata: &Value) -> Result<Option<String>> {
+    let Some(value) = metadata.get("ContentHashSHA256") else {
+        return Ok(None);
+    };
+    let hash = value
+        .as_str()
+        .context("Invalid authored SHA-256")?
+        .trim()
+        .to_ascii_lowercase();
+    ensure!(
+        hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid authored SHA-256"
+    );
+    Ok(Some(hash))
+}
+
+fn derived_fingerprint(
+    content_sha256: &str,
+    info_hash: &str,
+    authored_content_hash: Option<&Value>,
+) -> Result<String> {
+    Ok(sha256(&serde_json::to_vec(&(
+        "derived-encrypted-v1",
+        content_sha256,
+        info_hash,
+        authored_content_hash,
+    ))?))
+}
+
+fn verify_provenance(record: &Record, metadata: &Value) -> Result<()> {
+    if metadata.get("Magnet").is_some() || metadata.get("TorrentInfo").is_some() {
+        let (hash, _, info_hash, _, fingerprint) = authorization(metadata)?;
+        ensure!(
+            hash == record.authored_sha256
+                && info_hash == record.info_hash
+                && fingerprint == record.provenance.authorization_sha256,
+            "Guide authorization changed"
+        );
+    } else {
+        let expected_hash = validate_optional_content_hash(metadata)?;
+        ensure!(
+            expected_hash
+                .as_deref()
+                .is_none_or(|hash| hash == record.authored_sha256),
+            "Guide authorization changed"
+        );
+        let fingerprint = derived_fingerprint(
+            &record.authored_sha256,
+            &record.info_hash,
+            metadata.get("ContentHashSHA256"),
+        )?;
+        ensure!(
+            fingerprint == record.provenance.authorization_sha256,
+            "Guide authorization changed"
+        );
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn make_record(
     guide: &Guide,
@@ -606,7 +665,18 @@ fn make_record(
 ) -> Result<Record> {
     let metadata = authored_metadata(guide, component_guid, url)
         .context("Resource is not in captured guide")?;
-    let (hash, magnet, info_hash, info, fingerprint) = authorization(metadata)?;
+    let has_authored_torrent =
+        metadata.get("Magnet").is_some() || metadata.get("TorrentInfo").is_some();
+    let authored = if has_authored_torrent {
+        Some(authorization(metadata)?)
+    } else {
+        None
+    };
+    let expected_optional_hash = if has_authored_torrent {
+        None
+    } else {
+        validate_optional_content_hash(metadata)?
+    };
     let root = fs::canonicalize(&plan.source_dir).context("Missing captured source root")?;
     let path = fs::canonicalize(path).context("Missing completed archive")?;
     ensure!(
@@ -619,12 +689,51 @@ fn make_record(
         .context("Non-UTF-8 archive name")?
         .to_owned();
     download::one_component(&name)?;
-    ensure!(
-        file_hash_cancelled(&path, cancelled)? == hash,
-        "Completed archive differs from authored SHA-256"
-    );
-    archive::verify(&path, &path, options, cancelled)?;
-    let verified_length = Some(fs::metadata(&path)?.len());
+    let (hash, magnet, info_hash, torrent_info, fingerprint, verified_length) = match authored {
+        Some((hash, magnet, info_hash, info, fingerprint)) => {
+            ensure!(
+                file_hash_cancelled(&path, cancelled)? == hash,
+                "Completed archive differs from authored SHA-256"
+            );
+            archive::verify(&path, &path, options, cancelled)?;
+            let verified_length = Some(fs::metadata(&path)?.len());
+            (
+                hash,
+                magnet,
+                info_hash,
+                info.as_deref().map(p2p::base64_encode),
+                fingerprint,
+                verified_length,
+            )
+        }
+        None => {
+            let derived = p2p::derive_encrypted_torrent_cancelled(
+                &path,
+                &[url.to_owned()],
+                options,
+                cancelled,
+            )?;
+            ensure!(
+                expected_optional_hash
+                    .as_deref()
+                    .is_none_or(|expected| expected == derived.sha256),
+                "Completed archive differs from authored SHA-256"
+            );
+            let fingerprint = derived_fingerprint(
+                &derived.sha256,
+                &derived.info_hash,
+                metadata.get("ContentHashSHA256"),
+            )?;
+            (
+                derived.sha256,
+                derived.magnet,
+                derived.info_hash,
+                Some(derived.torrent_info),
+                fingerprint,
+                Some(derived.bytes),
+            )
+        }
+    };
     let identity = sha256(&serde_json::to_vec(&(&root, &path, &hash, &info_hash))?);
     let guide_path = guide_path.map(fs::canonicalize).transpose()?;
     let requires_context_approval = guide_path.is_none();
@@ -637,7 +746,7 @@ fn make_record(
         authored_sha256: hash,
         magnet,
         info_hash,
-        torrent_info: info.as_deref().map(p2p::base64_encode),
+        torrent_info,
         max_expanded_bytes: options.max_expanded_bytes,
         provenance: Provenance {
             guide_path,
@@ -725,12 +834,23 @@ pub fn enroll_report_cancelled(
             result.rejected += 1;
             continue;
         };
-        if target.component_guid != outcome.component_guid
-            || target.registry_url != outcome.registry_url
-            || !target
+        let has_authored_torrent =
+            authored_metadata(guide, &outcome.component_guid, &outcome.registry_url)
+                .is_some_and(|m| m.get("Magnet").is_some() || m.get("TorrentInfo").is_some());
+        let has_eligible_source = if has_authored_torrent {
+            target
                 .sources
                 .iter()
                 .any(|source| matches!(source, Source::Peer { .. }))
+        } else {
+            target
+                .sources
+                .iter()
+                .any(|source| matches!(source, Source::Peer { .. } | Source::Origin { .. }))
+        };
+        if target.component_guid != outcome.component_guid
+            || target.registry_url != outcome.registry_url
+            || !has_eligible_source
         {
             result.rejected += 1;
             continue;
@@ -739,14 +859,42 @@ pub fn enroll_report_cancelled(
             result.rejected += 1;
             continue;
         };
-        match make_record(guide, plan, &outcome.component_guid, &outcome.registry_url, path, options, guide_path, cancelled) {
-            Ok(record) if outcome.sha256.as_ref().is_some_and(|hash| hash.eq_ignore_ascii_case(&record.authored_sha256))
-                && target.expected_sha256.as_ref().is_some_and(|hash| hash.eq_ignore_ascii_case(&record.authored_sha256))
-                && outcome.filename.as_deref() == Some(record.archive_name.as_str())
-                && target.filename.as_deref().is_none_or(|name| name == record.archive_name)
-                && target.sources.iter().any(|source| matches!(source, Source::Peer { magnet, sha256, .. }
-                    if sha256.eq_ignore_ascii_case(&record.authored_sha256)
-                    && p2p::sanitize_magnet(magnet, &[]).is_ok_and(|m| m.info_hash == record.info_hash))) => records.push(record),
+        match make_record(
+            guide,
+            plan,
+            &outcome.component_guid,
+            &outcome.registry_url,
+            path,
+            options,
+            guide_path,
+            cancelled,
+        ) {
+            Ok(record)
+                if outcome
+                    .sha256
+                    .as_ref()
+                    .is_some_and(|hash| hash.eq_ignore_ascii_case(&record.authored_sha256))
+                    && target
+                        .expected_sha256
+                        .as_ref()
+                        .is_none_or(|hash| hash.eq_ignore_ascii_case(&record.authored_sha256))
+                    && outcome.filename.as_deref() == Some(record.archive_name.as_str())
+                    && target
+                        .filename
+                        .as_deref()
+                        .is_none_or(|name| name == record.archive_name)
+                    && if has_authored_torrent || outcome.source == Some(SourceKind::Peer) {
+                        target.sources.iter().any(|source| matches!(source, Source::Peer { magnet, sha256, .. }
+                        if sha256.eq_ignore_ascii_case(&record.authored_sha256)
+                        && p2p::sanitize_magnet(magnet, &[]).is_ok_and(|m| m.info_hash == record.info_hash)))
+                    } else {
+                        target.sources.iter().any(|source| {
+                            matches!(source, Source::Origin { .. } | Source::Peer { .. })
+                        })
+                    } =>
+            {
+                records.push(record)
+            }
             _ => result.rejected += 1,
         }
     }
@@ -836,30 +984,42 @@ pub fn restart_decision(record: &Record) -> Result<(), String> {
         })
         .map(|(_, value)| value)
         .ok_or("Guide no longer authorizes this resource")?;
-    let (hash, _, info_hash, _, fingerprint) =
-        authorization(metadata).map_err(|e| format!("Changed guide authorization: {e:#}"))?;
-    if hash != record.authored_sha256
-        || info_hash != record.info_hash
-        || fingerprint != record.provenance.authorization_sha256
-    {
-        return Err("Guide authorization changed".into());
-    }
+    verify_provenance(record, metadata)
+        .map_err(|e| format!("Changed guide authorization: {e:#}"))?;
     let root = fs::canonicalize(&record.root).map_err(|e| format!("Source root missing: {e}"))?;
     let path =
         fs::canonicalize(&record.path).map_err(|e| format!("Source archive missing: {e}"))?;
     if path.parent() != Some(root.as_path()) {
         return Err("Source archive moved outside captured root".into());
     }
-    if file_hash(&path).map_err(|e| e.to_string())? != hash {
+    if file_hash(&path).map_err(|e| e.to_string())? != record.authored_sha256 {
         return Err("Source archive hash changed".into());
     }
-    archive::verify(
-        &path,
-        &path,
-        &record.archive_options(),
-        &AtomicBool::new(false),
-    )
-    .map_err(|e| format!("Source archive invalid: {e:#}"))?;
+    if archive::is_archive_filename(&path) {
+        archive::verify(
+            &path,
+            &path,
+            &record.archive_options(),
+            &AtomicBool::new(false),
+        )
+        .map_err(|e| format!("Source archive invalid: {e:#}"))?;
+    }
+    if let Some(info) = record
+        .decoded_info()
+        .map_err(|e| format!("Invalid torrent info: {e:#}"))?
+    {
+        p2p::check_torrent_info(&info, &record.info_hash)
+            .map_err(|e| format!("Torrent identity invalid: {e:#}"))?;
+    } else if metadata.get("Magnet").is_none() && metadata.get("TorrentInfo").is_none() {
+        let rebuilt = p2p::rebuild_encrypted_single_info(
+            &path,
+            &record.authored_sha256,
+            &AtomicBool::new(false),
+        )
+        .map_err(|e| format!("Source archive torrent rebuild failed: {e:#}"))?;
+        p2p::check_torrent_info(&rebuilt, &record.info_hash)
+            .map_err(|e| format!("Source archive torrent identity changed: {e:#}"))?;
+    }
     Ok(())
 }
 
@@ -1796,14 +1956,7 @@ fn check_provenance(record: &Record, guide: &Guide) -> Result<()> {
         })
         .map(|(_, metadata)| metadata)
         .context("Guide no longer authorizes this resource")?;
-    let (hash, _, info_hash, _, fingerprint) = authorization(metadata)?;
-    ensure!(
-        hash == record.authored_sha256
-            && info_hash == record.info_hash
-            && fingerprint == record.provenance.authorization_sha256,
-        "Guide authorization changed"
-    );
-    Ok(())
+    verify_provenance(record, metadata)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1862,10 +2015,19 @@ fn run_transfer(
             format!("{:x}", hash.finalize()) == record.authored_sha256,
             "Source archive hash changed"
         );
-        archive::verify(&path, &path, &record.archive_options(), &cancelled)?;
+        if archive::is_archive_filename(&path) {
+            archive::verify(&path, &path, &record.archive_options(), &cancelled)?;
+        }
         let info = record.decoded_info()?;
         if let Some(info) = &info {
             p2p::check_torrent_info(info, &record.info_hash)?;
+        } else if let Ok(expected_opaque) = p2p::opaque_torrent_name(&record.authored_sha256)
+            && p2p::sanitize_magnet(&record.magnet, &[])
+                .is_ok_and(|m| m.name.as_deref() == Some(expected_opaque.as_str()))
+        {
+            let rebuilt =
+                p2p::rebuild_encrypted_single_info(&path, &record.authored_sha256, &cancelled)?;
+            p2p::check_torrent_info(&rebuilt, &record.info_hash)?;
         }
         if record.uploaded_bytes >= total.max(1)
             || record.active_millis >= TOTAL_ACTIVE.as_millis() as u64

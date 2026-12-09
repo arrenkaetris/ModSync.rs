@@ -25,7 +25,7 @@ pub mod peer_acquire;
 pub mod peer_sharing;
 pub mod phase;
 pub mod recovery;
-pub(crate) mod resource_index;
+pub mod resource_index;
 pub mod validation;
 pub mod vendor_installer;
 
