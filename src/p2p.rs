@@ -4,17 +4,17 @@ use sha2::{Digest, Sha256};
 #[cfg(not(unix))]
 use std::io::{Seek, SeekFrom};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     fs::{File, OpenOptions},
     io::{Read, Write},
-    net::{IpAddr, SocketAddr, TcpStream, UdpSocket},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
     num::NonZeroU32,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(serde::Serialize)]
@@ -361,6 +361,24 @@ async fn session(root: PathBuf) -> Result<std::sync::Arc<Session>> {
 /// dropped the leecher, and an outbound-only seeder then redials only after
 /// minutes. Wait longer than a standard keep-alive, and send ours sooner.
 fn use_i2p_transport(extra_peers: &[SocketAddr]) -> bool {
+    if !extra_peers.is_empty() {
+        return false;
+    }
+    match std::env::var("MODSYNC_P2P_TRANSPORT") {
+        Ok(value) => {
+            let trimmed = value.trim();
+            trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("auto")
+                || trimmed.eq_ignore_ascii_case("cascade")
+                || trimmed
+                    .split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case("i2p"))
+        }
+        Err(_) => true,
+    }
+}
+
+pub fn use_cascade_transport(extra_peers: &[SocketAddr]) -> bool {
     extra_peers.is_empty()
         && !std::env::var("MODSYNC_P2P_TRANSPORT")
             .is_ok_and(|value| value.trim().eq_ignore_ascii_case("direct"))
@@ -697,6 +715,9 @@ pub fn derive_encrypted_torrent_cancelled(
         url_hashes,
         primary: true,
         encrypted: true,
+        version: None,
+        file_id: None,
+        uploaded_at: None,
     })
 }
 
@@ -754,15 +775,18 @@ pub const SHARING_DISCLOSURE: &str = "ModSync shares mod files with other users 
 pub const DEFAULT_PROXY_LIST_URL: &str =
     "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt";
 
-/// Built-in public BitTorrent bootstrap trackers (UDP and HTTPS).
-pub const DEFAULT_BOOTSTRAP_TRACKERS: [&str; 7] = [
+/// Built-in public BitTorrent bootstrap trackers (HTTPS, HTTP, and UDP).
+pub const DEFAULT_BOOTSTRAP_TRACKERS: [&str; 10] = [
+    "https://tracker.aburaya.live:443/announce",
+    "https://track3r.site:443/announce",
+    "https://tracker.pmman.tech:443/announce",
+    "http://tracker.opentrackr.org:1337/announce",
     "udp://tracker.opentrackr.org:1337/announce",
     "udp://open.tracker.cl:1337/announce",
     "udp://tracker.torrent.eu.org:451/announce",
     "udp://open.stealth.si:80/announce",
+    "udp://explodie.org:6969/announce",
     "udp://exodus.desync.com:6969/announce",
-    "https://tracker.tamersunion.org:443/announce",
-    "http://tracker.opentrackr.org:1337/announce",
 ];
 
 /// Default tracker lists: ngosang/trackerslist subsets (best, UDP, HTTP, HTTPS).
@@ -993,7 +1017,10 @@ impl PeerSettings {
             .map(|dir| dir.join("share"))
             .unwrap_or_else(default_share_root);
         let mut raw_trackers = self.trackers.clone();
-        raw_trackers.extend(DEFAULT_BOOTSTRAP_TRACKERS.iter().map(|s| (*s).to_owned()));
+        if !(allow_loopback_p2p() && !self.trackers.is_empty() && self.tracker_list_urls.is_empty())
+        {
+            raw_trackers.extend(DEFAULT_BOOTSTRAP_TRACKERS.iter().map(|s| (*s).to_owned()));
+        }
         raw_trackers.extend(fetch_tracker_lists(
             &self.tracker_list_urls,
             cache_dir.as_deref(),
@@ -1103,6 +1130,10 @@ impl HealthTarget {
     }
 }
 
+fn allow_loopback_p2p() -> bool {
+    std::env::var_os("MODSYNC_ALLOW_LOOPBACK_P2P").is_some()
+}
+
 /// Parse one proxy list line. Keeps `ip:port` and `socks5://ip:port` with a
 /// literal IP. Drops http, https, socks4 and anything with a host name.
 pub fn parse_proxy_line(line: &str) -> Option<SocketAddr> {
@@ -1118,7 +1149,9 @@ pub fn parse_proxy_line(line: &str) -> Option<SocketAddr> {
     rest.trim_end_matches('/')
         .parse::<SocketAddr>()
         .ok()
-        .filter(|address| is_global_ip(address.ip()))
+        .filter(|address| {
+            is_global_ip(address.ip()) || (allow_loopback_p2p() && address.ip().is_loopback())
+        })
 }
 
 fn is_global_ip(ip: IpAddr) -> bool {
@@ -1156,7 +1189,7 @@ fn tracker_host_is_global(tracker: &str) -> bool {
             url.host_str()
                 .and_then(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().ok())
         })
-        .is_none_or(is_global_ip)
+        .is_none_or(|ip| is_global_ip(ip) || (allow_loopback_p2p() && ip.is_loopback()))
 }
 
 /// Parse a whole proxy list, keeping order and dropping duplicates.
@@ -1427,7 +1460,8 @@ fn fetch_list(url: &str, cache_name: &str, cache_dir: Option<&Path>) -> Result<S
                 let client = reqwest::blocking::Client::builder()
                     .use_rustls_tls()
                     .no_proxy()
-                    .timeout(Duration::from_secs(20))
+                    .user_agent(concat!("ModSync/", env!("CARGO_PKG_VERSION")))
+                    .timeout(Duration::from_secs(8))
                     .build()?;
                 let response = client.get(parsed).send()?.error_for_status()?;
                 let mut text = String::new();
@@ -2534,13 +2568,9 @@ fn share_authored_observed(
         sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()),
         "A 64-digit SHA-256 is required"
     );
-    let (extra, share_root): (&[String], &Path) = match transport {
-        ShareTransport::Proxied(policy) => (&policy.trackers, &policy.share_root),
-        ShareTransport::Direct {
-            share_root,
-            trackers,
-            ..
-        } => (trackers, share_root),
+    let extra: &[String] = match transport {
+        ShareTransport::Proxied(policy) => &policy.trackers,
+        ShareTransport::Direct { trackers, .. } => trackers,
     };
     let magnet = sanitize_magnet(authored.magnet, extra)?;
     let info = match authored.torrent_info {
@@ -2567,8 +2597,8 @@ fn share_authored_observed(
     if !safe_file_name(&name) {
         return Ok(ShareOutcome::UnsafeName { name });
     }
-    // Baseline of the user's file. It is never opened for writing, so any
-    // change after this point is the user's (or an install's).
+    // Baseline of the user's file. Served strictly read-only via ReadOnlyFileStorageFactory
+    // (zero disk duplication), so any modification after this point is external.
     let stamp = file_stamp(archive);
     let actual = file_sha256_cancelled(archive, cancelled)?;
     if !actual.eq_ignore_ascii_case(sha256) {
@@ -2577,13 +2607,6 @@ fn share_authored_observed(
             actual,
         });
     }
-    let Some(copy) = ShareCopy::create_cancelled(archive, &name, share_root, sha256, cancelled)?
-    else {
-        return Ok(ShareOutcome::HashMismatch {
-            expected: sha256.to_ascii_lowercase(),
-            actual: "copy differs".to_owned(),
-        });
-    };
     if cancelled.load(Ordering::Relaxed) {
         return Ok(ShareOutcome::Stopped {
             reason: ShareStop::Cancelled,
@@ -2595,19 +2618,18 @@ fn share_authored_observed(
     let mut cipher = resolve_stream_cipher(&magnet.info_hash, sha256, Some(&name))?;
     let mut encrypted_rebuilt = None;
     if info.is_none() && cipher.is_none() && magnet.name.is_none() {
-        let rebuilt = rebuild_encrypted_single_info(&copy.path, sha256, cancelled)?;
+        let rebuilt = rebuild_encrypted_single_info(archive, sha256, cancelled)?;
         if format!("{:x}", sha1::Sha1::digest(&rebuilt)).eq_ignore_ascii_case(&magnet.info_hash) {
             cipher = Some(derive_p2p_cipher(sha256)?);
             encrypted_rebuilt = Some(rebuilt);
         }
     }
-    let runtime = tokio::runtime::Runtime::new()?;
     let (checked_length, torrent_bytes): (u64, Vec<u8>) = match &info {
         Some(info) => (info.length, info.torrent.clone()),
         None if cipher.is_some() => {
             let rebuilt = match encrypted_rebuilt {
                 Some(bytes) => bytes,
-                None => rebuild_encrypted_single_info(&copy.path, sha256, cancelled)?,
+                None => rebuild_encrypted_single_info(archive, sha256, cancelled)?,
             };
             let checked = match check_torrent_info(&rebuilt, &magnet.info_hash) {
                 Ok(checked) => checked,
@@ -2621,31 +2643,25 @@ fn share_authored_observed(
             (checked.length, checked.torrent)
         }
         None => {
-            let created = runtime.block_on(async {
-                let spawner = librqbit::spawn_utils::BlockingSpawner::new(1);
-                librqbit::create_torrent(
-                    &copy.path,
-                    librqbit::CreateTorrentOptions {
-                        name: Some(&name),
-                        trackers: magnet.trackers.clone(),
-                        piece_length: Some(PIECE_LENGTH),
-                    },
-                    &spawner,
-                )
-                .await
-            })?;
-            let rebuilt = created.info_hash().as_string();
-            if !rebuilt.eq_ignore_ascii_case(&magnet.info_hash) {
-                return Ok(ShareOutcome::IdentityMismatch {
-                    authored: magnet.info_hash,
-                    rebuilt,
-                });
-            }
-            let length = std::fs::metadata(&copy.path)?.len();
-            (length, created.as_bytes()?.to_vec())
+            let rebuilt = rebuild_single_info(archive, &name, cancelled)?;
+            let checked = match check_torrent_info(&rebuilt, &magnet.info_hash) {
+                Ok(checked) => checked,
+                Err(_) => {
+                    return Ok(ShareOutcome::IdentityMismatch {
+                        authored: magnet.info_hash,
+                        rebuilt: format!("{:x}", sha1::Sha1::digest(&rebuilt)),
+                    });
+                }
+            };
+            (checked.length, checked.torrent)
         }
     };
-    let folder = copy.dir.path().to_path_buf();
+    let runtime = tokio::runtime::Runtime::new()?;
+    let session_dir = tempfile::Builder::new()
+        .prefix(".modsync-share-ro-")
+        .tempdir()?;
+    let folder = session_dir.path().to_path_buf();
+    let fd_pool = Arc::new(ReadOnlyFdPool::new(8));
     let targets = match transport {
         ShareTransport::Proxied(policy) => {
             let targets = HealthTarget::from_sources(&magnet.trackers, &policy.extra_peers);
@@ -2693,6 +2709,7 @@ fn share_authored_observed(
         let mut final_handle = None;
         let end = runtime.block_on(async {
             let mut active_trackers = tracker_opt.clone();
+            let mut udp_discovered_peers = Vec::new();
             let (_i2p_guard, session) = match (transport, proxy) {
                 (ShareTransport::Proxied(policy), Some(proxy)) => (
                     None,
@@ -2708,19 +2725,38 @@ fn share_authored_observed(
                 (ShareTransport::Direct { upload_bps, share_root, allow_i2p, .. }, _) => {
                     if allow_i2p {
                         let netdb_dir = share_root.parent().map(|p| p.join("i2p-netdb"));
-                        let bridge = crate::overlay_transport::I2pLoopbackBridge::start(netdb_dir).await?;
-                        active_trackers = bridge.local_trackers().to_vec();
-                        let sess = i2p_session_configured(
-                            folder.clone(),
-                            upload_bps,
-                            Some(sharing_peer_options()),
-                            false,
-                            None,
-                            &bridge,
-                        )
-                        .await?;
-                        (Some(bridge), sess)
+                        match crate::overlay_transport::I2pLoopbackBridge::start(netdb_dir).await {
+                            Ok(bridge) => {
+                                active_trackers = bridge.local_trackers().to_vec();
+                                let sess = i2p_session_configured(
+                                    folder.clone(),
+                                    upload_bps,
+                                    Some(sharing_peer_options()),
+                                    false,
+                                    None,
+                                    &bridge,
+                                )
+                                .await?;
+                                (Some(bridge), sess)
+                            }
+                            Err(_) if cipher.is_some() => {
+                                active_trackers = http_trackers(tracker_opt.iter().cloned());
+                                udp_discovered_peers =
+                                    announce_udp_trackers_connected(&tracker_opt, &magnet.info_hash, 0).await;
+                                let sess = outbound_clearnet_session(
+                                    folder.clone(),
+                                    &active_trackers,
+                                    upload_bps,
+                                    false,
+                                    None,
+                                )
+                                .await?;
+                                (None, sess)
+                            }
+                            Err(error) => return Err(error),
+                        }
                     } else {
+                        let _ = share_root;
                         (
                             None,
                             direct_session(
@@ -2735,16 +2771,23 @@ fn share_authored_observed(
                 (ShareTransport::Proxied(_), None) => anyhow::bail!("No proxy"),
             };
             let result = async {
-                let cipher_storage = cipher.map(|c| {
-                    librqbit::storage::StorageFactoryExt::boxed(
-                        ReadOnlyFileStorageFactory::new(
-                            copy.path.clone(),
-                            checked_length,
-                            Some(c),
-                            Arc::new(ReadOnlyFdPool::new(8)),
-                        ),
-                    )
-                });
+                let ro_storage = librqbit::storage::StorageFactoryExt::boxed(
+                    ReadOnlyFileStorageFactory::new(
+                        archive.to_path_buf(),
+                        checked_length,
+                        cipher,
+                        fd_pool.clone(),
+                    ),
+                );
+                let initial_peers = match transport {
+                    ShareTransport::Proxied(policy) if !policy.extra_peers.is_empty() => {
+                        Some(policy.extra_peers.clone())
+                    }
+                    ShareTransport::Direct { .. } if !udp_discovered_peers.is_empty() => {
+                        Some(udp_discovered_peers)
+                    }
+                    _ => None,
+                };
                 let handle = session
                     .add_torrent(
                         AddTorrent::from_bytes(torrent_bytes.clone()),
@@ -2753,15 +2796,8 @@ fn share_authored_observed(
                             overwrite: true,
                             output_folder: Some(folder.to_string_lossy().into_owned()),
                             trackers: (!active_trackers.is_empty()).then_some(active_trackers.clone()),
-                            storage_factory: cipher_storage,
-                            initial_peers: match transport {
-                                ShareTransport::Proxied(policy)
-                                    if !policy.extra_peers.is_empty() =>
-                                {
-                                    Some(policy.extra_peers.clone())
-                                }
-                                _ => None,
-                            },
+                            storage_factory: Some(ro_storage),
+                            initial_peers,
                             ..Default::default()
                         }),
                     )
@@ -2769,7 +2805,7 @@ fn share_authored_observed(
                     .into_handle()
                     .context("Torrent did not start")?;
                 final_handle = Some(handle.clone());
-                // The paused add still rechecks the copy. Share only if every
+                // The paused add rechecks the read-only archive. Share only if every
                 // piece is already present, so nothing is ever downloaded.
                 loop {
                     let stats = handle.stats();
@@ -2860,7 +2896,7 @@ fn share_authored_observed(
             continue;
         }
         drop(runtime);
-        drop(copy);
+        drop(session_dir);
         return Ok(ShareOutcome::Stopped {
             reason,
             info_hash: magnet.info_hash,
@@ -3271,8 +3307,13 @@ pub fn cli_seed_derived_batch(
     proxy: &CliProxyOptions,
 ) -> Result<()> {
     ensure!(!items.is_empty(), "No derived archives to seed");
-    if items.len() == 1 {
-        let (entry, path) = &items[0];
+    let mut seen_hashes = HashSet::new();
+    let deduped: Vec<_> = items
+        .iter()
+        .filter(|(entry, _)| seen_hashes.insert(entry.info_hash.to_ascii_lowercase()))
+        .collect();
+    if deduped.len() == 1 {
+        let (entry, path) = deduped[0];
         return cli_seed_derived(path, entry, trackers, proxy);
     }
     ensure!(
@@ -3290,8 +3331,8 @@ pub fn cli_seed_derived_batch(
     let session_root = tempfile::Builder::new()
         .prefix(".modsync-derive-seeder-")
         .tempdir()?;
-    let mut prepared = Vec::with_capacity(items.len());
-    for (entry, path) in items {
+    let mut prepared = Vec::with_capacity(deduped.len());
+    for (entry, path) in deduped {
         let info_bytes = base64_decode(&entry.torrent_info)?;
         let checked = check_torrent_info(&info_bytes, &entry.info_hash)?;
         let cipher = Some(derive_p2p_cipher(&entry.sha256)?);
@@ -4300,6 +4341,1412 @@ pub fn cli_seed_catalog(
         session.stop().await;
         Ok::<_, anyhow::Error>(())
     })
+}
+
+// ---------------------------------------------------------------------------
+// Adaptive 4-Tier Firewall-Safe P2P Cascade, Connected-UDP BEP-15 Helper,
+// Persisted Transport Health (`transport-health.json`), and Concurrent SeedEngine.
+// ---------------------------------------------------------------------------
+
+fn clearnet_peer_options() -> librqbit::PeerConnectionOptions {
+    librqbit::PeerConnectionOptions {
+        connect_timeout: Some(Duration::from_secs(10)),
+        read_write_timeout: Some(Duration::from_secs(60)),
+        keep_alive_interval: Some(Duration::from_secs(30)),
+    }
+}
+
+/// Outbound-only clearnet BitTorrent session: `listen: None`, `dht: None`, and
+/// `disable_local_service_discovery: true` so ZERO `0.0.0.0` or `[::]` wildcard
+/// listeners are bound (never triggers Windows Defender or macOS Firewall popups).
+async fn outbound_clearnet_session(
+    root: PathBuf,
+    http_trackers: &[String],
+    upload_bps: Option<NonZeroU32>,
+    disable_upload: bool,
+    concurrent_init_limit: Option<usize>,
+) -> Result<Arc<Session>> {
+    let trackers: HashSet<reqwest::Url> = http_trackers
+        .iter()
+        .filter_map(|t| reqwest::Url::parse(t).ok())
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .collect();
+    Session::new_with_opts(
+        root,
+        librqbit::SessionOptions {
+            disable_upload,
+            dht: None,
+            listen: None,
+            disable_local_service_discovery: true,
+            connect: Some(librqbit::ConnectionOptions {
+                proxy_url: None,
+                enable_tcp: true,
+                peer_opts: Some(clearnet_peer_options()),
+            }),
+            concurrent_init_limit,
+            ipv4_only: true,
+            persistence: None,
+            fastresume: false,
+            blocklist_url: None,
+            allowlist_url: None,
+            trackers,
+            ratelimits: librqbit::limits::LimitsConfig {
+                upload_bps,
+                download_bps: None,
+            },
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+fn decode_hex_20(hex_str: &str) -> Option<[u8; 20]> {
+    let trimmed = hex_str.trim();
+    if trimmed.len() != 40 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 20];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+async fn query_single_udp_tracker_connected(
+    tracker_url: String,
+    info_hash: [u8; 20],
+    left_bytes: u64,
+    allow_loopback: bool,
+) -> Option<Vec<SocketAddr>> {
+    let parsed = reqwest::Url::parse(&tracker_url).ok()?;
+    if parsed.scheme() != "udp" {
+        return None;
+    }
+    let host = parsed.host_str()?.trim_matches(['[', ']']).to_owned();
+    let port = parsed.port().unwrap_or(80);
+    let resolved = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let remote = resolved.into_iter().find(|addr| {
+        addr.is_ipv4() && (is_global_ip(addr.ip()) || (allow_loopback && addr.ip().is_loopback()))
+    })?;
+
+    let sock = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .await
+        .ok()?;
+    // Connect the socket to the exact tracker endpoint so the OS stateful firewall
+    // treats it strictly as a 5-tuple outbound client flow (like DNS) and drops all
+    // unsolicited datagrams from any other IP:port.
+    sock.connect(remote).await.ok()?;
+
+    let (tx1, tx2, key_rand, peer_suffix): (u32, u32, u32, [u8; 12]) = {
+        use rand::RngExt;
+        let mut rng = rand::rng();
+        let mut suffix = [0u8; 12];
+        rng.fill(&mut suffix);
+        (rng.random(), rng.random(), rng.random(), suffix)
+    };
+
+    // BEP-15 Connect request (16 bytes).
+    let mut connect_req = [0u8; 16];
+    connect_req[0..8].copy_from_slice(&0x0417_2710_1980u64.to_be_bytes());
+    connect_req[8..12].copy_from_slice(&0u32.to_be_bytes());
+    connect_req[12..16].copy_from_slice(&tx1.to_be_bytes());
+    sock.send(&connect_req).await.ok()?;
+
+    let mut connect_resp = [0u8; 64];
+    let n = tokio::time::timeout(Duration::from_millis(1500), sock.recv(&mut connect_resp))
+        .await
+        .ok()?
+        .ok()?;
+    if n < 16 {
+        return None;
+    }
+    let action = u32::from_be_bytes(connect_resp[0..4].try_into().ok()?);
+    let rx_tx1 = u32::from_be_bytes(connect_resp[4..8].try_into().ok()?);
+    if action != 0 || rx_tx1 != tx1 {
+        return None;
+    }
+    let connection_id = u64::from_be_bytes(connect_resp[8..16].try_into().ok()?);
+
+    // BEP-15 Announce request (98 bytes).
+    let mut peer_id = [0u8; 20];
+    peer_id[0..8].copy_from_slice(b"-MS0001-");
+    peer_id[8..20].copy_from_slice(&peer_suffix);
+
+    let mut announce_req = [0u8; 98];
+    announce_req[0..8].copy_from_slice(&connection_id.to_be_bytes());
+    announce_req[8..12].copy_from_slice(&1u32.to_be_bytes());
+    announce_req[12..16].copy_from_slice(&tx2.to_be_bytes());
+    announce_req[16..36].copy_from_slice(&info_hash);
+    announce_req[36..56].copy_from_slice(&peer_id);
+    announce_req[56..64].copy_from_slice(&0u64.to_be_bytes()); // downloaded
+    announce_req[64..72].copy_from_slice(&left_bytes.to_be_bytes()); // left
+    announce_req[72..80].copy_from_slice(&0u64.to_be_bytes()); // uploaded
+    announce_req[80..84].copy_from_slice(&0u32.to_be_bytes()); // event = none
+    announce_req[84..88].copy_from_slice(&0u32.to_be_bytes()); // ip = default
+    announce_req[88..92].copy_from_slice(&key_rand.to_be_bytes());
+    announce_req[92..96].copy_from_slice(&50i32.to_be_bytes()); // num_want
+    announce_req[96..98].copy_from_slice(&0u16.to_be_bytes()); // outbound-only (no listen port)
+    sock.send(&announce_req).await.ok()?;
+
+    let mut announce_resp = [0u8; 2048];
+    let n2 = tokio::time::timeout(Duration::from_millis(1500), sock.recv(&mut announce_resp))
+        .await
+        .ok()?
+        .ok()?;
+    if n2 < 20 {
+        return None;
+    }
+    let action2 = u32::from_be_bytes(announce_resp[0..4].try_into().ok()?);
+    let rx_tx2 = u32::from_be_bytes(announce_resp[4..8].try_into().ok()?);
+    if action2 != 1 || rx_tx2 != tx2 {
+        return None;
+    }
+    let mut peers = Vec::new();
+    for chunk in announce_resp[20..n2].chunks_exact(6) {
+        let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
+        let p = u16::from_be_bytes([chunk[4], chunk[5]]);
+        if p > 0 && (is_global_ip(IpAddr::V4(ip)) || (allow_loopback && ip.is_loopback())) {
+            peers.push(SocketAddr::from((ip, p)));
+        }
+    }
+    Some(peers)
+}
+
+/// Discover peers from `udp://` trackers using connected ephemeral UDP sockets (BEP-15)
+/// so `librqbit` never needs to run DHT or open an unconnected UDP server socket.
+async fn announce_udp_trackers_connected(
+    all_trackers: &[String],
+    info_hash_hex: &str,
+    left_bytes: u64,
+) -> Vec<SocketAddr> {
+    let Some(info_hash) = decode_hex_20(info_hash_hex) else {
+        return Vec::new();
+    };
+    let allow_loopback = allow_loopback_p2p();
+    let udp_urls: Vec<String> = all_trackers
+        .iter()
+        .filter(|t| t.trim().to_ascii_lowercase().starts_with("udp://"))
+        .take(8)
+        .cloned()
+        .collect();
+    if udp_urls.is_empty() {
+        return Vec::new();
+    }
+    let tasks = udp_urls
+        .into_iter()
+        .map(|url| query_single_udp_tracker_connected(url, info_hash, left_bytes, allow_loopback));
+    let results = futures::future::join_all(tasks).await;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for list in results.into_iter().flatten() {
+        for addr in list {
+            if seen.insert(addr) {
+                out.push(addr);
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportTier {
+    ClearnetOutbound,
+    I2p,
+    Socks5,
+}
+
+impl TransportTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ClearnetOutbound => "clearnet_outbound",
+            Self::I2p => "i2p",
+            Self::Socks5 => "socks5",
+        }
+    }
+
+    fn from_token(token: &str) -> Option<Self> {
+        match token.trim().to_ascii_lowercase().as_str() {
+            "clearnet_outbound" | "clearnet" => Some(Self::ClearnetOutbound),
+            "i2p" => Some(Self::I2p),
+            "socks5" | "proxy" => Some(Self::Socks5),
+            _ => None,
+        }
+    }
+
+    fn base_cooldown_secs(self) -> u64 {
+        match self {
+            Self::ClearnetOutbound => 60,
+            Self::I2p => 120,
+            Self::Socks5 => 180,
+        }
+    }
+
+    fn untried_score(self) -> f64 {
+        match self {
+            // Cold-start encrypted torrents try zero-bootstrap clearnet_outbound first (12s window)
+            // for 80-200 MB/s k3s seeder throughput, failing over immediately to I2P -> SOCKS5.
+            Self::ClearnetOutbound => 35.0,
+            Self::I2p => 25.0,
+            Self::Socks5 => 15.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TierHealth {
+    #[serde(default = "default_tier_state")]
+    pub state: String,
+    #[serde(default)]
+    pub successes: u64,
+    #[serde(default)]
+    pub failures: u64,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    #[serde(default)]
+    pub cooldown_until: u64,
+    #[serde(default)]
+    pub ewma_throughput_bps: f64,
+    #[serde(default)]
+    pub ewma_connect_ms: f64,
+}
+
+fn default_tier_state() -> String {
+    "unknown".to_owned()
+}
+
+impl Default for TierHealth {
+    fn default() -> Self {
+        Self {
+            state: default_tier_state(),
+            successes: 0,
+            failures: 0,
+            consecutive_failures: 0,
+            cooldown_until: 0,
+            ewma_throughput_bps: 0.0,
+            ewma_connect_ms: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransportHealthFile {
+    pub schema: u32,
+    pub tiers: BTreeMap<String, TierHealth>,
+    #[serde(default)]
+    pub last_good_proxies: Vec<String>,
+}
+
+impl Default for TransportHealthFile {
+    fn default() -> Self {
+        let mut tiers = BTreeMap::new();
+        for tier in [
+            TransportTier::ClearnetOutbound,
+            TransportTier::I2p,
+            TransportTier::Socks5,
+        ] {
+            tiers.insert(tier.as_str().to_owned(), TierHealth::default());
+        }
+        Self {
+            schema: 1,
+            tiers,
+            last_good_proxies: Vec::new(),
+        }
+    }
+}
+
+fn epoch_secs_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn env_timeout_secs(name: &str, default_secs: u64) -> Duration {
+    let secs = std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(default_secs)
+        .clamp(1, 300);
+    Duration::from_secs(secs)
+}
+
+pub struct TransportHealthStore {
+    path: Option<PathBuf>,
+    data: Mutex<TransportHealthFile>,
+}
+
+impl TransportHealthStore {
+    pub fn open(cache_dir: Option<&Path>) -> Self {
+        let path = cache_dir.map(|d| d.join("transport-health.json"));
+        let loaded = path
+            .as_deref()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|bytes| serde_json::from_slice::<TransportHealthFile>(&bytes).ok())
+            .filter(|f| f.schema == 1)
+            .unwrap_or_default();
+        Self {
+            path,
+            data: Mutex::new(loaded),
+        }
+    }
+
+    fn persist_locked(&self, file: &TransportHealthFile) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(file) {
+            let _ = crate::recovery::atomic_write(path, &bytes);
+        }
+    }
+
+    fn score(tier: TransportTier, health: &TierHealth) -> f64 {
+        let total = health.successes.saturating_add(health.failures);
+        if total == 0 {
+            return tier.untried_score();
+        }
+        let success_rate = health.successes as f64 / total as f64;
+        let mbps = (health.ewma_throughput_bps / (1024.0 * 1024.0)).max(0.0);
+        let throughput_bonus = mbps.ln_1p() * 25.0;
+        let latency_penalty = (health.ewma_connect_ms / 1000.0).clamp(0.0, 20.0);
+        40.0 + success_rate * 80.0 + throughput_bonus - latency_penalty + tier.untried_score() * 0.1
+    }
+
+    pub fn plan_tiers(&self, is_encrypted: bool) -> Vec<TransportTier> {
+        let explicit_override = std::env::var("MODSYNC_P2P_TRANSPORT").ok().and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("auto")
+                || trimmed.eq_ignore_ascii_case("cascade")
+            {
+                return None;
+            }
+            let parsed: Vec<TransportTier> = trimmed
+                .split(',')
+                .filter_map(TransportTier::from_token)
+                .collect();
+            (!parsed.is_empty()).then_some(parsed)
+        });
+        let preserve_explicit_order = explicit_override.is_some();
+        let candidates = explicit_override.unwrap_or_else(|| {
+            vec![
+                TransportTier::ClearnetOutbound,
+                TransportTier::I2p,
+                TransportTier::Socks5,
+            ]
+        });
+        let eligible: Vec<TransportTier> = candidates
+            .into_iter()
+            .filter(|tier| match tier {
+                TransportTier::I2p => true,
+                TransportTier::Socks5 | TransportTier::ClearnetOutbound => is_encrypted,
+            })
+            .collect();
+        if eligible.is_empty() {
+            return Vec::new();
+        }
+
+        let now = epoch_secs_now();
+        let guard = self.data.lock().unwrap();
+        let mut active = Vec::new();
+        let mut cooling = Vec::new();
+        for tier in eligible {
+            let health = guard.tiers.get(tier.as_str()).cloned().unwrap_or_default();
+            if health.cooldown_until <= now {
+                active.push((tier, Self::score(tier, &health)));
+            } else {
+                cooling.push((tier, health.cooldown_until));
+            }
+        }
+        if !active.is_empty() {
+            if !preserve_explicit_order {
+                active.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            }
+            return active.into_iter().map(|(t, _)| t).collect();
+        }
+        // Half-open probe: when all eligible tiers are in cooldown, probe only
+        // the earliest-expiring tier before falling back to Origin.
+        cooling.sort_by_key(|(_, until)| *until);
+        cooling.into_iter().take(1).map(|(t, _)| t).collect()
+    }
+
+    pub fn last_good_proxies(&self) -> Vec<SocketAddr> {
+        let guard = self.data.lock().unwrap();
+        guard
+            .last_good_proxies
+            .iter()
+            .filter_map(|s| parse_proxy_line(s))
+            .collect()
+    }
+
+    pub fn record_success(
+        &self,
+        tier: TransportTier,
+        bytes: u64,
+        elapsed: Duration,
+        connect_ms: f64,
+        good_proxy: Option<SocketAddr>,
+    ) {
+        let mut guard = self.data.lock().unwrap();
+        let entry = guard.tiers.entry(tier.as_str().to_owned()).or_default();
+        entry.successes = entry.successes.saturating_add(1);
+        entry.consecutive_failures = 0;
+        entry.cooldown_until = 0;
+        entry.state = "healthy".to_owned();
+        let bps = bytes as f64 / elapsed.as_secs_f64().max(0.001);
+        entry.ewma_throughput_bps = if entry.ewma_throughput_bps <= 0.0 {
+            bps
+        } else {
+            0.35 * bps + 0.65 * entry.ewma_throughput_bps
+        };
+        entry.ewma_connect_ms = if entry.ewma_connect_ms <= 0.0 {
+            connect_ms
+        } else {
+            0.35 * connect_ms + 0.65 * entry.ewma_connect_ms
+        };
+        if let Some(proxy) = good_proxy {
+            let formatted = format!("socks5://{proxy}");
+            guard.last_good_proxies.retain(|p| p != &formatted);
+            guard.last_good_proxies.insert(0, formatted);
+            guard.last_good_proxies.truncate(8);
+        }
+        self.persist_locked(&guard);
+    }
+
+    pub fn record_failure(&self, tier: TransportTier) {
+        let now = epoch_secs_now();
+        let mut guard = self.data.lock().unwrap();
+        let entry = guard.tiers.entry(tier.as_str().to_owned()).or_default();
+        entry.failures = entry.failures.saturating_add(1);
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        let shift = entry.consecutive_failures.saturating_sub(1).min(6);
+        let cooldown = (tier.base_cooldown_secs() << shift).min(3600);
+        entry.cooldown_until = now.saturating_add(cooldown);
+        entry.state = "cooldown".to_owned();
+        self.persist_locked(&guard);
+    }
+}
+
+struct ActiveI2pTier {
+    _bridge: crate::overlay_transport::I2pLoopbackBridge,
+    trackers: Vec<String>,
+    session: Arc<Session>,
+}
+
+/// Adaptive 3-tier P2P session (`clearnet_outbound` <-> `i2p` <-> `socks5`)
+/// ordered dynamically by `TransportHealthStore` before falling back to Tier 4 (`Origin`).
+pub struct CascadePeerSession {
+    root: tempfile::TempDir,
+    seed_root: tempfile::TempDir,
+    runtime: tokio::runtime::Runtime,
+    fd_pool: Arc<ReadOnlyFdPool>,
+    health: TransportHealthStore,
+    cache_dir: Option<PathBuf>,
+    i2p: AsyncMutex<Option<ActiveI2pTier>>,
+    clearnet: AsyncMutex<Option<Arc<Session>>>,
+    enrolled: Mutex<HashSet<String>>,
+}
+
+use tokio::sync::Mutex as AsyncMutex;
+
+impl CascadePeerSession {
+    pub fn new(cache_dir: Option<PathBuf>) -> Result<Self> {
+        let root = tempfile::Builder::new()
+            .prefix(".modsync-cascade-dl-")
+            .tempdir()?;
+        let seed_root = tempfile::Builder::new()
+            .prefix(".modsync-cascade-seed-")
+            .tempdir()?;
+        let runtime = tokio::runtime::Runtime::new()?;
+        let health = TransportHealthStore::open(cache_dir.as_deref());
+        Ok(Self {
+            root,
+            seed_root,
+            runtime,
+            fd_pool: Arc::new(ReadOnlyFdPool::new(MAX_READ_ONLY_FDS)),
+            health,
+            cache_dir,
+            i2p: AsyncMutex::new(None),
+            clearnet: AsyncMutex::new(None),
+            enrolled: Mutex::new(HashSet::new()),
+        })
+    }
+
+    async fn get_or_start_i2p(&self, policy: &PeerPolicy) -> Result<(Arc<Session>, Vec<String>)> {
+        let mut guard = self.i2p.lock().await;
+        if let Some(active) = guard.as_ref() {
+            return Ok((active.session.clone(), active.trackers.clone()));
+        }
+        let netdb_dir = self
+            .cache_dir
+            .as_deref()
+            .and_then(|d| d.parent().map(|p| p.join("i2p-netdb")))
+            .or_else(|| policy.share_root.parent().map(|p| p.join("i2p-netdb")));
+        let bridge = crate::overlay_transport::I2pLoopbackBridge::start(netdb_dir).await?;
+        let trackers = bridge.local_trackers().to_vec();
+        let session = i2p_session_configured(
+            self.root.path().to_path_buf(),
+            policy.capped_upload(),
+            Some(i2p_download_peer_options()),
+            !policy.upload_while_downloading,
+            Some(16),
+            &bridge,
+        )
+        .await?;
+        let out = (session.clone(), trackers.clone());
+        *guard = Some(ActiveI2pTier {
+            _bridge: bridge,
+            trackers,
+            session,
+        });
+        Ok(out)
+    }
+
+    async fn get_or_start_clearnet(&self, policy: &PeerPolicy) -> Result<Arc<Session>> {
+        let mut guard = self.clearnet.lock().await;
+        if let Some(session) = guard.as_ref() {
+            return Ok(session.clone());
+        }
+        let session = outbound_clearnet_session(
+            self.root.path().to_path_buf(),
+            &policy.trackers,
+            policy.capped_upload(),
+            !policy.upload_while_downloading,
+            Some(16),
+        )
+        .await?;
+        *guard = Some(session.clone());
+        Ok(session)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn fetch_authored(
+        &self,
+        authored: AuthoredTorrent<'_>,
+        destination: &Path,
+        sha256: &str,
+        policy: &PeerPolicy,
+        cancelled: &AtomicBool,
+        options: &crate::archive::Options,
+        mut on: impl FnMut(PeerProgress),
+    ) -> Result<String> {
+        let started = std::time::Instant::now();
+        let mut max_bytes = 0u64;
+        let result = self.fetch_authored_inner(
+            authored,
+            destination,
+            sha256,
+            policy,
+            cancelled,
+            options,
+            |update| {
+                if let PeerProgress::Transferring {
+                    bytes: observed, ..
+                } = &update
+                {
+                    max_bytes = max_bytes.max(*observed);
+                }
+                on(update);
+            },
+        );
+        let error = result.as_ref().err().map(|e| format!("{e:#}"));
+        crate::telemetry::global().record_download(
+            &destination
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy(),
+            result.is_ok(),
+            started.elapsed(),
+            max_bytes,
+            Some("peer"),
+            error.as_deref(),
+        );
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_authored_inner(
+        &self,
+        authored: AuthoredTorrent<'_>,
+        destination: &Path,
+        sha256: &str,
+        policy: &PeerPolicy,
+        cancelled: &AtomicBool,
+        options: &crate::archive::Options,
+        mut on: impl FnMut(PeerProgress),
+    ) -> Result<String> {
+        ensure!(!destination.exists(), "Download destination already exists");
+        ensure!(
+            sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+            "A 64-digit SHA-256 is required"
+        );
+        ensure!(!cancelled.load(Ordering::Relaxed), "Download cancelled");
+
+        let magnet = sanitize_magnet(authored.magnet, &policy.all_trackers)?;
+        let info = authored
+            .torrent_info
+            .map(|bytes| check_torrent_info(bytes, &magnet.info_hash))
+            .transpose()?;
+        let hint_name = info
+            .as_ref()
+            .map(|i| i.name.as_str())
+            .or(magnet.name.as_deref());
+        let cipher = resolve_stream_cipher(&magnet.info_hash, sha256, hint_name)?;
+        let is_encrypted = cipher.is_some();
+
+        let tiers = self.health.plan_tiers(is_encrypted);
+        if tiers.is_empty() {
+            return Err(PeerUnavailable::NoPeerSource.into());
+        }
+
+        let parent = destination
+            .parent()
+            .context("Choose a destination folder")?;
+        let mut last_error: Option<anyhow::Error> = None;
+
+        for tier in tiers {
+            if cancelled.load(Ordering::Relaxed) {
+                anyhow::bail!("Download cancelled");
+            }
+            let download_dir = self
+                .root
+                .path()
+                .join(uuid::Uuid::new_v4().simple().to_string());
+            std::fs::create_dir_all(&download_dir)?;
+            let _cleanup = TempDirGuard(&download_dir);
+
+            let tier_started = std::time::Instant::now();
+            let attempt = match tier {
+                TransportTier::ClearnetOutbound => self.try_clearnet_tier(
+                    authored,
+                    &magnet,
+                    info.as_ref(),
+                    parent,
+                    &download_dir,
+                    policy,
+                    cancelled,
+                    &mut on,
+                ),
+                TransportTier::I2p => self.try_i2p_tier(
+                    authored,
+                    &magnet,
+                    info.as_ref(),
+                    parent,
+                    &download_dir,
+                    policy,
+                    cancelled,
+                    &mut on,
+                ),
+                TransportTier::Socks5 => self.try_socks5_tier(
+                    authored,
+                    &magnet,
+                    info.as_ref(),
+                    &download_dir,
+                    policy,
+                    cancelled,
+                    &mut on,
+                ),
+            };
+
+            match attempt {
+                Ok((connect_ms, good_proxy)) => {
+                    on(PeerProgress::Verifying);
+                    let file = only_file(&download_dir)?;
+                    let torrent_name = info
+                        .as_ref()
+                        .map(|i| i.name.as_str())
+                        .or_else(|| file.file_name().and_then(|n| n.to_str()));
+                    let resolved_cipher =
+                        resolve_stream_cipher(&magnet.info_hash, sha256, torrent_name)?;
+                    if matches!(
+                        tier,
+                        TransportTier::ClearnetOutbound | TransportTier::Socks5
+                    ) {
+                        ensure!(
+                            resolved_cipher.is_some(),
+                            "Refusing unencrypted payload over clearnet/proxy default cascade"
+                        );
+                    }
+                    let file_len = std::fs::metadata(&file)?.len();
+                    publish_with_cipher(
+                        &file,
+                        destination,
+                        sha256,
+                        resolved_cipher,
+                        cancelled,
+                        options,
+                    )?;
+                    self.health.record_success(
+                        tier,
+                        file_len,
+                        tier_started.elapsed(),
+                        connect_ms,
+                        good_proxy,
+                    );
+                    if policy.upload_while_downloading || policy.keep_sharing {
+                        self.enroll_seed(destination, authored, sha256, &magnet.all_trackers);
+                    }
+                    return Ok(sha256.to_ascii_lowercase());
+                }
+                Err(error) => {
+                    if cancelled.load(Ordering::Relaxed) {
+                        return Err(error);
+                    }
+                    self.health.record_failure(tier);
+                    last_error = Some(error);
+                }
+            }
+        }
+
+        Err(last_error.unwrap_or_else(|| PeerUnavailable::Stalled.into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_clearnet_tier(
+        &self,
+        authored: AuthoredTorrent<'_>,
+        magnet: &SanitizedMagnet,
+        info: Option<&CheckedInfo>,
+        parent: &Path,
+        download_dir: &Path,
+        policy: &PeerPolicy,
+        cancelled: &AtomicBool,
+        on: &mut dyn FnMut(PeerProgress),
+    ) -> Result<(f64, Option<SocketAddr>)> {
+        let zero_peer_timeout = env_timeout_secs("MODSYNC_CLEARNET_ZERO_PEER_TIMEOUT_SECS", 12);
+        let stall_timeout = Duration::from_secs(60);
+        let http_trk = http_trackers(magnet.all_trackers.iter().cloned());
+        let all_trk = magnet.all_trackers.clone();
+        let info_hash = magnet.info_hash.clone();
+        let left_bytes = info.map_or(1024 * 1024, |i| i.length);
+
+        self.runtime.block_on(async {
+            let connect_start = std::time::Instant::now();
+            let session = self.get_or_start_clearnet(policy).await?;
+            let udp_peers = announce_udp_trackers_connected(&all_trk, &info_hash, left_bytes).await;
+            if http_trk.is_empty() && udp_peers.is_empty() {
+                return Err(PeerUnavailable::NoPeerSource.into());
+            }
+            let connect_ms = connect_start.elapsed().as_secs_f64() * 1000.0;
+            run_session_download(
+                &session,
+                authored,
+                info,
+                &info_hash,
+                parent,
+                download_dir,
+                &http_trk,
+                &udp_peers,
+                zero_peer_timeout,
+                stall_timeout,
+                SocketAddr::from(([127, 0, 0, 1], 0)),
+                cancelled,
+                on,
+            )
+            .await?;
+            Ok((connect_ms, None))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_i2p_tier(
+        &self,
+        authored: AuthoredTorrent<'_>,
+        magnet: &SanitizedMagnet,
+        info: Option<&CheckedInfo>,
+        parent: &Path,
+        download_dir: &Path,
+        policy: &PeerPolicy,
+        cancelled: &AtomicBool,
+        on: &mut dyn FnMut(PeerProgress),
+    ) -> Result<(f64, Option<SocketAddr>)> {
+        let zero_peer_timeout = env_timeout_secs("MODSYNC_I2P_ZERO_PEER_TIMEOUT_SECS", 25);
+        let stall_timeout = Duration::from_secs(120);
+        let info_hash = magnet.info_hash.clone();
+
+        self.runtime.block_on(async {
+            let connect_start = std::time::Instant::now();
+            let (session, i2p_trackers) = self.get_or_start_i2p(policy).await?;
+            let connect_ms = connect_start.elapsed().as_secs_f64() * 1000.0;
+            let reported = session
+                .listen_addr()
+                .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
+            run_session_download(
+                &session,
+                authored,
+                info,
+                &info_hash,
+                parent,
+                download_dir,
+                &i2p_trackers,
+                &[],
+                zero_peer_timeout,
+                stall_timeout,
+                reported,
+                cancelled,
+                on,
+            )
+            .await?;
+            Ok((connect_ms, None))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_socks5_tier(
+        &self,
+        authored: AuthoredTorrent<'_>,
+        magnet: &SanitizedMagnet,
+        info: Option<&CheckedInfo>,
+        download_dir: &Path,
+        policy: &PeerPolicy,
+        cancelled: &AtomicBool,
+        on: &mut dyn FnMut(PeerProgress),
+    ) -> Result<(f64, Option<SocketAddr>)> {
+        let http_trk = http_trackers(magnet.trackers.iter().cloned());
+        let targets = HealthTarget::from_sources(&http_trk, &[]);
+        if targets.is_empty() {
+            return Err(PeerUnavailable::NoPeerSource.into());
+        }
+        let list_url = std::env::var("MODSYNC_SOCKS5_LIST_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| Some(DEFAULT_PROXY_LIST_URL.to_owned()));
+        let mut pool = ProxyPool::new(
+            self.health.last_good_proxies(),
+            list_url,
+            self.cache_dir.clone(),
+        );
+        pool.max_attempts = 4;
+        pool.connect_timeout = Duration::from_secs(3);
+
+        let zero_peer_timeout = env_timeout_secs("MODSYNC_SOCKS5_ZERO_PEER_TIMEOUT_SECS", 25);
+        let stall_timeout = Duration::from_secs(60);
+
+        let connect_start = std::time::Instant::now();
+        let Some(proxy) = pool.next_healthy_cancelled(&targets, cancelled) else {
+            return Err(PeerUnavailable::NoWorkingProxy.into());
+        };
+        let connect_ms = connect_start.elapsed().as_secs_f64() * 1000.0;
+
+        self.runtime.block_on(async {
+            let session = proxied_session(
+                download_dir.to_path_buf(),
+                proxy,
+                &http_trk,
+                policy.capped_upload(),
+                !policy.upload_while_downloading,
+            )
+            .await?;
+            let res = run_session_download(
+                &session,
+                authored,
+                info,
+                &magnet.info_hash,
+                download_dir,
+                download_dir,
+                &http_trk,
+                &[],
+                zero_peer_timeout,
+                stall_timeout,
+                proxy.address(),
+                cancelled,
+                on,
+            )
+            .await;
+            session.stop().await;
+            res?;
+            Ok((connect_ms, Some(proxy.address())))
+        })
+    }
+
+    pub fn enroll_seed(
+        &self,
+        path: &Path,
+        authored: AuthoredTorrent<'_>,
+        sha256: &str,
+        extra_trackers: &[String],
+    ) {
+        if !path.is_file() {
+            return;
+        }
+        let Ok(magnet) = sanitize_magnet(authored.magnet, extra_trackers) else {
+            return;
+        };
+        if !self
+            .enrolled
+            .lock()
+            .unwrap()
+            .insert(magnet.info_hash.clone())
+        {
+            return;
+        }
+        let Some(info_bytes) = authored
+            .torrent_info
+            .map(|b| b.to_vec())
+            .or_else(|| rebuild_encrypted_single_info(path, sha256, &AtomicBool::new(false)).ok())
+        else {
+            return;
+        };
+        let Ok(checked) = check_torrent_info(&info_bytes, &magnet.info_hash) else {
+            return;
+        };
+        let Ok(cipher) = resolve_stream_cipher(&magnet.info_hash, sha256, Some(&checked.name))
+        else {
+            return;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if !meta.file_type().is_file() || meta.len() != checked.length {
+            return;
+        }
+        let path_owned = path.to_path_buf();
+        let fd_pool = self.fd_pool.clone();
+        let seed_folder = self.seed_root.path().to_string_lossy().into_owned();
+        let http_trk = http_trackers(magnet.all_trackers.iter().cloned());
+
+        let _ = self.runtime.block_on(async {
+            if let Some(i2p) = self.i2p.lock().await.as_ref() {
+                let storage = ReadOnlyFileStorageFactory::new(
+                    path_owned.clone(),
+                    checked.length,
+                    cipher,
+                    fd_pool.clone(),
+                );
+                let _ = i2p
+                    .session
+                    .add_torrent(
+                        AddTorrent::from_bytes(checked.torrent.clone()),
+                        Some(librqbit::AddTorrentOptions {
+                            paused: false,
+                            overwrite: true,
+                            output_folder: Some(seed_folder.clone()),
+                            trackers: (!i2p.trackers.is_empty()).then(|| i2p.trackers.clone()),
+                            storage_factory: Some(librqbit::storage::StorageFactoryExt::boxed(
+                                storage,
+                            )),
+                            ..Default::default()
+                        }),
+                    )
+                    .await;
+            }
+            if cipher.is_some()
+                && let Some(clearnet) = self.clearnet.lock().await.as_ref()
+            {
+                let storage =
+                    ReadOnlyFileStorageFactory::new(path_owned, checked.length, cipher, fd_pool);
+                let _ = clearnet
+                    .add_torrent(
+                        AddTorrent::from_bytes(checked.torrent),
+                        Some(librqbit::AddTorrentOptions {
+                            paused: false,
+                            overwrite: true,
+                            output_folder: Some(seed_folder),
+                            trackers: (!http_trk.is_empty()).then_some(http_trk),
+                            storage_factory: Some(librqbit::storage::StorageFactoryExt::boxed(
+                                storage,
+                            )),
+                            ..Default::default()
+                        }),
+                    )
+                    .await;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+    }
+}
+
+impl Drop for CascadePeerSession {
+    fn drop(&mut self) {
+        self.runtime.block_on(async {
+            if let Some(clearnet) = self.clearnet.lock().await.take() {
+                clearnet.stop().await;
+            }
+            if let Some(i2p) = self.i2p.lock().await.take() {
+                i2p.session.stop().await;
+            }
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_session_download(
+    session: &Arc<Session>,
+    authored: AuthoredTorrent<'_>,
+    info: Option<&CheckedInfo>,
+    info_hash: &str,
+    space_check_dir: &Path,
+    download_dir: &Path,
+    trackers: &[String],
+    initial_peers: &[SocketAddr],
+    zero_peer_timeout: Duration,
+    stall_timeout: Duration,
+    reported_addr: SocketAddr,
+    cancelled: &AtomicBool,
+    on: &mut dyn FnMut(PeerProgress),
+) -> Result<()> {
+    let download_folder = download_dir.to_string_lossy().into_owned();
+    let add_opts = || librqbit::AddTorrentOptions {
+        overwrite: true,
+        output_folder: Some(download_folder.clone()),
+        trackers: (!trackers.is_empty()).then(|| trackers.to_vec()),
+        initial_peers: (!initial_peers.is_empty()).then(|| initial_peers.to_vec()),
+        ..Default::default()
+    };
+    let add_fut = async {
+        let bytes = match info {
+            Some(checked) => checked.torrent.clone(),
+            None => {
+                resolve_checked_info(
+                    session,
+                    AddTorrent::from_url(authored.magnet),
+                    add_opts(),
+                    info_hash,
+                    space_check_dir,
+                )
+                .await?
+                .torrent
+            }
+        };
+        session
+            .add_torrent(AddTorrent::from_bytes(bytes), Some(add_opts()))
+            .await
+    };
+    let handle = tokio::select! {
+        added = add_fut => added?.into_handle().context("Torrent did not start")?,
+        _ = wait_for_cancel(cancelled) => anyhow::bail!("Download cancelled"),
+        _ = tokio::time::sleep(zero_peer_timeout) => {
+            return Err(PeerUnavailable::Stalled.into());
+        }
+    };
+
+    type ProgressSnapshot = (u64, Option<u64>, Option<u32>);
+    let started = std::time::Instant::now();
+    let mut ever_connected = false;
+    let mut last_activity = u64::MAX;
+    let mut last_change = std::time::Instant::now();
+    let mut last_reported: Option<(ProgressSnapshot, std::time::Instant)> = None;
+
+    let res: Result<()> = loop {
+        let stats = handle.stats();
+        if let Some(error) = &stats.error {
+            break Err(anyhow::anyhow!("Torrent failed: {error}"));
+        }
+        let total = (stats.total_bytes > 0).then_some(stats.total_bytes);
+        let peers = stats.live.as_ref().map(|l| l.snapshot.peer_stats.live);
+        if peers.unwrap_or(0) > 0 {
+            ever_connected = true;
+        }
+        let snapshot = (stats.progress_bytes, total, peers);
+        let should_emit = match &last_reported {
+            Some((prev, prev_at)) => {
+                *prev != snapshot || prev_at.elapsed() >= Duration::from_secs(5)
+            }
+            None => true,
+        };
+        if should_emit {
+            on(PeerProgress::Transferring {
+                bytes: stats.progress_bytes,
+                total,
+                peers,
+                proxy: reported_addr,
+            });
+            last_reported = Some((snapshot, std::time::Instant::now()));
+        }
+        if stats.finished {
+            break Ok(());
+        }
+        let fetched = stats
+            .live
+            .as_ref()
+            .map_or(0, |live| live.snapshot.fetched_bytes);
+        let activity = stats.progress_bytes.max(fetched);
+        if activity > 0 {
+            ever_connected = true;
+        }
+        if activity != last_activity {
+            last_activity = activity;
+            last_change = std::time::Instant::now();
+        } else if (!ever_connected && started.elapsed() >= zero_peer_timeout)
+            || last_change.elapsed() >= stall_timeout
+        {
+            break Err(PeerUnavailable::Stalled.into());
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(pause()) => {}
+            _ = wait_for_cancel(cancelled) => break Err(anyhow::anyhow!("Download cancelled")),
+        }
+    };
+    let _ = session.delete(handle.id().into(), false).await;
+    res
+}
+
+/// Persistent concurrent zero-copy background seeder owned by `peer_sharing::Controller`.
+/// Serves up to `MAX_READ_ONLY_FDS` verified archives concurrently on one shared Tokio
+/// runtime + one shared `librqbit::Session` without duplicating any archive bytes on disk.
+pub(crate) struct SeedEngine {
+    runtime: tokio::runtime::Runtime,
+    session_root: tempfile::TempDir,
+    _i2p: Option<crate::overlay_transport::I2pLoopbackBridge>,
+    session: Arc<Session>,
+    fd_pool: Arc<ReadOnlyFdPool>,
+    trackers: Vec<String>,
+    all_trackers: Vec<String>,
+    encrypted_only: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct SeedHandle {
+    handle: Arc<librqbit::ManagedTorrent>,
+}
+
+impl SeedHandle {
+    pub(crate) fn uploaded_bytes(&self) -> u64 {
+        self.handle.stats().uploaded_bytes
+    }
+
+    pub(crate) fn has_error(&self) -> bool {
+        self.handle.stats().error.is_some()
+    }
+}
+
+impl SeedEngine {
+    pub(crate) fn start(
+        policy: &PeerPolicy,
+        cache_dir: &Path,
+        cancelled: &AtomicBool,
+    ) -> Result<Self> {
+        ensure!(
+            !cancelled.load(Ordering::Acquire),
+            "Sharing startup cancelled"
+        );
+        let session_root = tempfile::Builder::new()
+            .prefix(".modsync-concurrent-seed-")
+            .tempdir()?;
+        let fd_pool = Arc::new(ReadOnlyFdPool::new(MAX_READ_ONLY_FDS));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+
+        if !policy.is_direct() {
+            let targets = HealthTarget::from_sources(&policy.trackers, &policy.extra_peers);
+            if targets.is_empty() {
+                return Err(PeerUnavailable::NoPeerSource.into());
+            }
+            let Some(proxy) = policy.proxy.next_healthy_cancelled(&targets, cancelled) else {
+                return Err(PeerUnavailable::NoWorkingProxy.into());
+            };
+            let folder = session_root.path().to_path_buf();
+            let session = runtime.block_on(proxied_session(
+                folder,
+                proxy,
+                &policy.trackers,
+                policy.capped_upload(),
+                false,
+            ))?;
+            return Ok(Self {
+                runtime,
+                session_root,
+                _i2p: None,
+                session,
+                fd_pool,
+                trackers: policy.trackers.clone(),
+                all_trackers: policy.trackers.clone(),
+                encrypted_only: false,
+            });
+        }
+
+        let folder = session_root.path().to_path_buf();
+        if use_i2p_transport(&policy.extra_peers) {
+            let netdb_dir = cache_dir.parent().map(|p| p.join("i2p-netdb"));
+            let started = runtime.block_on(async {
+                match crate::overlay_transport::I2pLoopbackBridge::start(netdb_dir).await {
+                    Ok(bridge) => {
+                        let trk = bridge.local_trackers().to_vec();
+                        let sess = i2p_session_configured(
+                            folder.clone(),
+                            policy.capped_upload(),
+                            Some(sharing_peer_options()),
+                            false,
+                            Some(16),
+                            &bridge,
+                        )
+                        .await?;
+                        Ok::<_, anyhow::Error>((Some(bridge), sess, trk, false))
+                    }
+                    Err(_) => {
+                        let http_trk = http_trackers(policy.all_trackers.iter().cloned());
+                        let sess = outbound_clearnet_session(
+                            folder,
+                            &http_trk,
+                            policy.capped_upload(),
+                            false,
+                            Some(16),
+                        )
+                        .await?;
+                        Ok((None, sess, http_trk, true))
+                    }
+                }
+            })?;
+            return Ok(Self {
+                runtime,
+                session_root,
+                _i2p: started.0,
+                session: started.1,
+                fd_pool,
+                trackers: started.2,
+                all_trackers: policy.all_trackers.clone(),
+                encrypted_only: started.3,
+            });
+        }
+
+        let session = runtime.block_on(direct_session_configured(
+            folder,
+            0,
+            policy.capped_upload(),
+            Some(sharing_peer_options()),
+            false,
+            &policy.all_trackers,
+            Some(16),
+        ))?;
+        Ok(Self {
+            runtime,
+            session_root,
+            _i2p: None,
+            session,
+            fd_pool,
+            trackers: policy.all_trackers.clone(),
+            all_trackers: policy.all_trackers.clone(),
+            encrypted_only: false,
+        })
+    }
+
+    pub(crate) fn add_verified(
+        &self,
+        archive_path: PathBuf,
+        info_hash: &str,
+        sha256: &str,
+        checked: CheckedInfo,
+        extra_peers: &[SocketAddr],
+        cancelled: &AtomicBool,
+    ) -> Result<Option<SeedHandle>> {
+        let cipher = resolve_stream_cipher(info_hash, sha256, Some(&checked.name))?;
+        if self.encrypted_only && cipher.is_none() {
+            return Ok(None);
+        }
+        let storage = librqbit::storage::StorageFactoryExt::boxed(ReadOnlyFileStorageFactory::new(
+            archive_path,
+            checked.length,
+            cipher,
+            self.fd_pool.clone(),
+        ));
+        let folder = self.session_root.path().to_string_lossy().into_owned();
+        let trackers = self.trackers.clone();
+        let all_trk = self.all_trackers.clone();
+        let ih_owned = info_hash.to_owned();
+        let encrypted_clearnet = self.encrypted_only;
+        let peers_owned = extra_peers.to_vec();
+
+        let handle = self.runtime.block_on(async {
+            let mut init_peers = peers_owned;
+            if encrypted_clearnet {
+                let udp = announce_udp_trackers_connected(&all_trk, &ih_owned, 0).await;
+                init_peers.extend(udp);
+            }
+            let added = self
+                .session
+                .add_torrent(
+                    AddTorrent::from_bytes(checked.torrent),
+                    Some(librqbit::AddTorrentOptions {
+                        paused: true,
+                        overwrite: true,
+                        output_folder: Some(folder),
+                        trackers: (!trackers.is_empty()).then_some(trackers),
+                        storage_factory: Some(storage),
+                        initial_peers: (!init_peers.is_empty()).then_some(init_peers),
+                        ..Default::default()
+                    }),
+                )
+                .await?
+                .into_handle()
+                .context("Torrent did not start")?;
+            loop {
+                let stats = added.stats();
+                if let Some(error) = &stats.error {
+                    let _ = self.session.delete(added.id().into(), false).await;
+                    anyhow::bail!("Torrent failed: {error}");
+                }
+                if !matches!(
+                    stats.state,
+                    librqbit::TorrentStatsState::Initializing { .. }
+                ) {
+                    if !stats.finished || stats.progress_bytes != stats.total_bytes {
+                        let _ = self.session.delete(added.id().into(), false).await;
+                        anyhow::bail!("The archive does not match the authored torrent pieces");
+                    }
+                    break;
+                }
+                if cancelled.load(Ordering::Acquire) {
+                    let _ = self.session.delete(added.id().into(), false).await;
+                    anyhow::bail!("Sharing preparation cancelled");
+                }
+                tokio::time::sleep(pause()).await;
+            }
+            self.session.unpause(&added).await?;
+            Ok::<_, anyhow::Error>(added)
+        })?;
+        Ok(Some(SeedHandle { handle }))
+    }
+
+    pub(crate) fn remove(&self, seed: &SeedHandle) {
+        let id = seed.handle.id();
+        let _ = self.runtime.block_on(self.session.delete(id.into(), false));
+    }
+
+    pub(crate) fn stop(&self) {
+        self.runtime.block_on(self.session.stop());
+    }
+}
+
+pub(crate) fn resolve_checked_info_for_seed(
+    archive: &Path,
+    magnet_raw: &str,
+    torrent_info: Option<&[u8]>,
+    sha256: &str,
+    cancelled: &AtomicBool,
+) -> Result<CheckedInfo> {
+    let magnet = sanitize_magnet(magnet_raw, &[])?;
+    if let Some(bytes) = torrent_info {
+        return check_torrent_info(bytes, &magnet.info_hash);
+    }
+    let local_name = archive
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("Share archive needs a UTF-8 file name")?;
+    let name = magnet.name.as_deref().unwrap_or(local_name);
+    ensure!(safe_file_name(name), "Unsafe archive name: {name}");
+    if resolve_stream_cipher(&magnet.info_hash, sha256, Some(name))?.is_some()
+        || magnet.name.is_none()
+    {
+        let rebuilt = rebuild_encrypted_single_info(archive, sha256, cancelled)?;
+        if let Ok(checked) = check_torrent_info(&rebuilt, &magnet.info_hash) {
+            return Ok(checked);
+        }
+    }
+    let rebuilt = rebuild_single_info(archive, name, cancelled)?;
+    check_torrent_info(&rebuilt, &magnet.info_hash)
 }
 
 #[cfg(test)]

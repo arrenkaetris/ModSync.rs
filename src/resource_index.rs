@@ -28,6 +28,12 @@ pub struct CatalogEntry {
     pub primary: bool,
     #[serde(default)]
     pub encrypted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uploaded_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -219,16 +225,22 @@ fn sha256_hex(input: &str) -> String {
     format!("{:x}", Sha256::digest(input.as_bytes()))
 }
 
+fn has_explicit_version_selector(parsed: &reqwest::Url) -> bool {
+    parsed.query_pairs().any(|(k, v)| {
+        !v.trim().is_empty()
+            && (k.eq_ignore_ascii_case("r")
+                || k.eq_ignore_ascii_case("changelog")
+                || k.eq_ignore_ascii_case("file_id"))
+    })
+}
+
 fn deadlystream_file_id(url: &str) -> Option<String> {
     let parsed = reqwest::Url::parse(url.trim()).ok()?;
     let host = parsed.host_str()?.to_ascii_lowercase();
     if host != "deadlystream.com" && !host.ends_with(".deadlystream.com") {
         return None;
     }
-    if parsed
-        .query_pairs()
-        .any(|(k, _)| k.eq_ignore_ascii_case("r"))
-    {
+    if has_explicit_version_selector(&parsed) {
         return None;
     }
     let segments: Vec<&str> = parsed.path_segments()?.collect();
@@ -507,6 +519,18 @@ fn merge_entry_metadata(existing: &mut CatalogEntry, incoming: &CatalogEntry) ->
     }
     if incoming.primary && !existing.primary {
         existing.primary = true;
+        changed = true;
+    }
+    if existing.version.is_none() && incoming.version.is_some() {
+        existing.version.clone_from(&incoming.version);
+        changed = true;
+    }
+    if existing.file_id.is_none() && incoming.file_id.is_some() {
+        existing.file_id.clone_from(&incoming.file_id);
+        changed = true;
+    }
+    if existing.uploaded_at.is_none() && incoming.uploaded_at.is_some() {
+        existing.uploaded_at.clone_from(&incoming.uploaded_at);
         changed = true;
     }
     changed

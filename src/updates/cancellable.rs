@@ -45,11 +45,15 @@ pub(super) fn get_url(
                 let mut request = transport
                     .get(url.clone())
                     .header("Application-Name", "ModSync")
-                    .header("Application-Version", "2.0.0a1")
+                    .header("Application-Version", env!("CARGO_PKG_VERSION"))
                     .header(reqwest::header::ACCEPT, "application/json")
                     .header(
                         reqwest::header::USER_AGENT,
-                        "ModSync/2.0.0a1 (https://github.com/bodencrouch/ModSync.rs)",
+                        concat!(
+                            "ModSync/",
+                            env!("CARGO_PKG_VERSION"),
+                            " (https://github.com/bodencrouch/ModSync.rs)"
+                        ),
                     );
                 if let Some(key) = client
                     .api_key

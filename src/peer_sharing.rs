@@ -1024,9 +1024,10 @@ pub fn restart_decision(record: &Record) -> Result<(), String> {
 }
 
 const TOTAL_ACTIVE: Duration = Duration::from_secs(24 * 60 * 60);
-const QUANTUM: Duration = Duration::from_secs(5 * 60);
-const IDLE: Duration = Duration::from_secs(60);
+const MAX_CONCURRENT_SEEDS: usize = 128;
 const PREPARATION: Duration = Duration::from_secs(120);
+const TRANSPORT_RETRY: Duration = Duration::from_secs(30);
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PauseReason {
@@ -1259,29 +1260,55 @@ impl Drop for SharingOwner {
     }
 }
 
-#[derive(Default)]
-struct Observed {
-    started: bool,
-    active: Duration,
-    uploaded: u64,
-}
-struct Transfer {
+struct ActiveSeed {
     record: Record,
-    cancelled: Arc<AtomicBool>,
-    observed: Arc<Mutex<Observed>>,
-    join: JoinHandle<TransferResult>,
-    preparing_since: Instant,
-    last_change: Instant,
-    last_uploaded: u64,
-    transition: Option<&'static str>,
-    transport_seen: bool,
+    handle: p2p::SeedHandle,
+    started_at: Instant,
     last_checkpoint: Instant,
     guide_stamp: Option<(u64, SystemTime)>,
+    archive_stamp: Option<(u64, SystemTime)>,
+    total_bytes: u64,
 }
-struct TransferResult {
-    outcome: Result<p2p::ShareOutcome>,
-    policy: Option<Arc<p2p::PeerPolicy>>,
+
+impl ActiveSeed {
+    fn live_uploaded(&self) -> u64 {
+        self.record
+            .uploaded_bytes
+            .saturating_add(self.handle.uploaded_bytes())
+    }
+
+    fn live_active_millis(&self) -> u64 {
+        self.record
+            .active_millis
+            .saturating_add(self.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64)
+    }
 }
+
+enum PrepOutcome {
+    Started {
+        handle: p2p::SeedHandle,
+        total_bytes: u64,
+        archive_stamp: Option<(u64, SystemTime)>,
+        engine: Arc<p2p::SeedEngine>,
+        policy: Arc<p2p::PeerPolicy>,
+    },
+    BudgetExhausted,
+    SharingOff,
+    SkippedUnsupportedPlaintext,
+    Cancelled,
+    TransportUnavailable(String),
+    InvalidRecord(String),
+}
+
+struct PrepJob {
+    record: Record,
+    cancelled: Arc<AtomicBool>,
+    join: JoinHandle<PrepOutcome>,
+    preparing_since: Instant,
+    transition: Option<&'static str>,
+    guide_stamp: Option<(u64, SystemTime)>,
+}
+
 struct Controller {
     settings: SettingsFile,
     catalog: Catalog,
@@ -1289,7 +1316,11 @@ struct Controller {
     active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     interrupted: Arc<AtomicBool>,
     snapshot: Arc<Mutex<SharingSnapshot>>,
-    active: Option<Transfer>,
+    prep: Option<PrepJob>,
+    engine: Option<Arc<p2p::SeedEngine>>,
+    engine_cancel: Arc<AtomicBool>,
+    active_seeds: BTreeMap<String, ActiveSeed>,
+    transport_retry_at: Option<Instant>,
     policy: Option<Arc<p2p::PeerPolicy>>,
     guide: Option<Arc<Guide>>,
     session: String,
@@ -1314,7 +1345,11 @@ impl Controller {
             active_cancel,
             interrupted,
             snapshot,
-            active: None,
+            prep: None,
+            engine: None,
+            engine_cancel: Arc::new(AtomicBool::new(false)),
+            active_seeds: BTreeMap::new(),
+            transport_retry_at: None,
             policy: None,
             guide: None,
             session,
@@ -1324,19 +1359,69 @@ impl Controller {
         }
     }
 
-    fn cancel_transfer(&self) {
-        if let Some(active) = &self.active {
-            active.cancelled.store(true, Ordering::Release);
+    fn sync_cancel_slot(&self) {
+        let mut slot = self.active_cancel.lock().unwrap();
+        if let Some(prep) = &self.prep {
+            *slot = Some(prep.cancelled.clone());
+        } else if !self.active_seeds.is_empty() {
+            *slot = Some(self.engine_cancel.clone());
+        } else {
+            *slot = None;
         }
     }
 
-    // Called only while unwinding a controller error: keep in_flight durable,
-    // so incomplete final accounting cannot be mistaken for a clean stop.
+    fn cancel_transfer(&self) {
+        if let Some(prep) = &self.prep {
+            prep.cancelled.store(true, Ordering::Release);
+        }
+        if !self.active_seeds.is_empty() {
+            self.engine_cancel.store(true, Ordering::Release);
+        }
+    }
+
+    // Called only while unwinding a controller error or Drop: keep in_flight durable
+    // on disk if not cleanly drained first, so incomplete final accounting cannot be
+    // mistaken for a clean stop.
     fn join_transfer(&mut self) {
-        if let Some(active) = self.active.take() {
-            let _ = active.join.join();
+        if let Some(prep) = self.prep.take() {
+            let _ = prep.join.join();
+        }
+        self.active_seeds.clear();
+        if let Some(engine) = self.engine.take() {
+            engine.stop();
         }
         *self.active_cancel.lock().unwrap() = None;
+    }
+
+    fn drain_active_seeds_cleanly(&mut self) -> Result<()> {
+        let seeds = std::mem::take(&mut self.active_seeds);
+        let engine = self.engine.take();
+        if let Some(eng) = &engine {
+            eng.stop();
+        }
+        let mut last_record = None;
+        for (_, mut seed) in seeds {
+            seed.record.uploaded_bytes = seed.live_uploaded();
+            seed.record.active_millis = seed.live_active_millis();
+            seed.record.in_flight = false;
+            if seed.record.active_millis >= TOTAL_ACTIVE.as_millis() as u64
+                || (seed.total_bytes > 0 && seed.record.uploaded_bytes >= seed.total_bytes)
+            {
+                seed.record.state = State::Finished;
+                seed.record.reason = Some("Cumulative sharing budget exhausted".into());
+            } else {
+                seed.record.state = State::Queued;
+                seed.record.reason = None;
+            }
+            self.catalog.update(&seed.record)?;
+            last_record = Some(seed.record);
+        }
+        self.engine_cancel = Arc::new(AtomicBool::new(false));
+        self.sync_cancel_slot();
+        if let Some(record) = &last_record {
+            self.publish(record);
+        }
+        Ok(())
     }
 
     fn publish(&self, record: &Record) {
@@ -1444,10 +1529,16 @@ impl Controller {
             false
         })?;
         let mut last_poll = Instant::now() - Duration::from_secs(1);
+        let mut force_schedule = false;
         let mut pending = None;
         loop {
             if pending.is_none() {
-                match self.commands.recv_timeout(Duration::from_millis(100)) {
+                let wait = if force_schedule {
+                    Duration::from_millis(10)
+                } else {
+                    Duration::from_millis(100)
+                };
+                match self.commands.recv_timeout(wait) {
                     Ok(command) => {
                         self.cancel_transfer();
                         pending = Some(command);
@@ -1459,19 +1550,22 @@ impl Controller {
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
             } else {
-                thread::sleep(Duration::from_millis(100));
+                thread::sleep(Duration::from_millis(50));
             }
             self.observe()?;
             if self
-                .active
+                .prep
                 .as_ref()
-                .is_some_and(|active| active.join.is_finished())
+                .is_some_and(|prep| prep.join.is_finished())
+                && self.finish_prep()?
             {
-                self.finish()?;
+                force_schedule = true;
             }
-            if self.active.is_none()
+            if self.prep.is_none()
                 && let Some(command) = pending.take()
             {
+                self.drain_active_seeds_cleanly()?;
+                force_schedule = false;
                 match command {
                     Command::Shutdown => {
                         return Ok(());
@@ -1488,6 +1582,7 @@ impl Controller {
                         };
                         self.paused = Some(effective.clone());
                         self.policy = None;
+                        self.transport_retry_at = None;
                         let result = self.consume().and_then(|_| self.pause_records(&effective));
                         if result.is_ok() {
                             self.snapshot.lock().unwrap().state = State::Paused;
@@ -1518,12 +1613,15 @@ impl Controller {
                         {
                             self.policy = None;
                             self.paused = None;
+                            self.transport_retry_at = None;
                             self.interrupted.store(false, Ordering::Release);
+                            force_schedule = true;
                         }
                         let _ = reply.send(result.map_err(|error| format!("{error:#}")));
                     }
                     Command::Resume(reply) => {
                         self.policy = None;
+                        self.transport_retry_at = None;
                         let result = self.catalog.consume_page().and_then(|_| {
                             self.visit(|record| {
                                 if record.state == State::Finished
@@ -1541,6 +1639,7 @@ impl Controller {
                         if result.is_ok() {
                             self.paused = None;
                             self.interrupted.store(false, Ordering::Release);
+                            force_schedule = true;
                         }
                         let _ = reply.send(result.map_err(|error| format!("{error:#}")));
                     }
@@ -1550,33 +1649,42 @@ impl Controller {
                             self.authorize(&identities, guide_path.as_deref(), current_only);
                         if result.is_ok() && self.paused.is_none() {
                             self.interrupted.store(false, Ordering::Release);
+                            force_schedule = true;
                         }
                         let _ = reply.send(result.map_err(|error| format!("{error:#}")));
                     }
                 }
             }
-            if last_poll.elapsed() >= Duration::from_secs(1) {
+            if force_schedule || last_poll.elapsed() >= Duration::from_secs(1) {
+                force_schedule = false;
                 last_poll = Instant::now();
                 let settings = match self.settings.load() {
                     Ok(value) => p2p::PeerSettings::from_settings(&value),
                     Err(error) => {
                         self.paused = Some(format!("Sharing settings unavailable: {error:#}"));
                         self.cancel_transfer();
+                        if self.prep.is_none() {
+                            self.drain_active_seeds_cleanly()?;
+                        }
                         self.snapshot.lock().unwrap().reason = self.paused.clone();
                         let _ = self.consume();
                         continue;
                     }
                 };
                 let signature = sha256(format!("{settings:?}").as_bytes());
-                if self
+                let signature_changed = self
                     .settings_signature
                     .as_ref()
-                    .is_some_and(|old| old != &signature)
-                {
+                    .is_some_and(|old| old != &signature);
+                if signature_changed {
                     self.cancel_transfer();
                     self.policy = None;
+                    self.transport_retry_at = None;
+                    if self.prep.is_none() {
+                        self.drain_active_seeds_cleanly()?;
+                    }
                 }
-                if self.active.is_none() {
+                if self.prep.is_none() && self.active_seeds.is_empty() {
                     self.settings_signature = Some(signature);
                 }
                 if !settings.sharing
@@ -1586,6 +1694,9 @@ impl Controller {
                     self.paused = Some(PauseReason::Settings.text().into());
                     self.cancel_transfer();
                     self.policy = None;
+                    if self.prep.is_none() {
+                        self.drain_active_seeds_cleanly()?;
+                    }
                 }
                 // Storage failures stay visible and pending files remain recoverable.
                 if let Err(error) = self.consume() {
@@ -1593,10 +1704,20 @@ impl Controller {
                         "Sharing storage unavailable: {error:#}; Resume after repair"
                     ));
                     self.cancel_transfer();
+                    if self.prep.is_none() {
+                        let _ = self.drain_active_seeds_cleanly();
+                    }
                     self.snapshot.lock().unwrap().reason = self.paused.clone();
                     continue;
                 }
-                if self.active.is_none() && pending.is_none() && self.paused.is_none() {
+                if self.prep.is_none()
+                    && self.active_seeds.len() < MAX_CONCURRENT_SEEDS
+                    && pending.is_none()
+                    && self.paused.is_none()
+                    && self
+                        .transport_retry_at
+                        .is_none_or(|retry_at| Instant::now() >= retry_at)
+                {
                     self.schedule(settings)?;
                 }
             }
@@ -1674,252 +1795,412 @@ impl Controller {
     }
 
     fn schedule(&mut self, settings: p2p::PeerSettings) -> Result<()> {
-        if self.interrupted.load(Ordering::Acquire) {
+        if self.interrupted.load(Ordering::Acquire)
+            || self.prep.is_some()
+            || self.active_seeds.len() >= MAX_CONCURRENT_SEEDS
+        {
             return Ok(());
         }
-        let mut page = self.catalog.page(self.cursor.as_deref())?;
-        if page.is_empty() {
-            self.cursor = None;
-            page = self.catalog.page(None)?;
-        }
-        for mut record in page {
-            self.cursor = Some(record.identity.clone());
-            durable_write(
-                &self.catalog.root.join("cursor.json"),
-                &serde_json::to_vec(&self.cursor)?,
-            )?;
-            if record.in_flight
-                || record.requires_context_approval
-                || matches!(
-                    record.state,
-                    State::Paused | State::Finished | State::Failed
-                )
-                || record.deferred_until > epoch_seconds()
-            {
+        let mut wrapped = false;
+        let start_cursor = self.cursor.clone();
+        loop {
+            let page = self.catalog.page(self.cursor.as_deref())?;
+            if page.is_empty() {
+                if wrapped || start_cursor.is_none() {
+                    self.cursor = None;
+                    break;
+                }
+                wrapped = true;
+                self.cursor = None;
                 continue;
             }
-            if record.active_millis >= TOTAL_ACTIVE.as_millis() as u64
-                || record
-                    .verified_length
-                    .is_some_and(|total| total > 0 && record.uploaded_bytes >= total)
-            {
-                record.state = State::Finished;
-                record.reason = Some("Cumulative sharing budget exhausted".into());
-                self.catalog.update(&record)?;
-                self.publish(&record);
-                continue;
-            }
-            record.state = State::Verifying;
-            record.reason = None;
-            record.in_flight = true;
-            self.catalog.update(&record)?;
-            self.publish(&record);
-            let cancelled = Arc::new(AtomicBool::new(false));
-            *self.active_cancel.lock().unwrap() = Some(cancelled.clone());
-            if self.interrupted.load(Ordering::Acquire) {
-                cancelled.store(true, Ordering::Release);
-            }
-            let observed = Arc::new(Mutex::new(Observed::default()));
-            let guide_stamp = record
-                .provenance
-                .guide_path
-                .as_deref()
-                .and_then(source_stamp);
-            let candidate = record.clone();
-            let worker_cancel = cancelled.clone();
-            let worker_observed = observed.clone();
-            let guide = self.guide.clone();
-            let session = self.session.clone();
-            let policy = self.policy.clone();
-            let cache = self.settings.directory.join("peer-cache");
-            let join = thread::Builder::new()
-                .name("finished-share-transfer".into())
-                .spawn(move || {
-                    run_transfer(
-                        candidate,
-                        guide,
-                        &session,
-                        settings,
-                        cache,
-                        policy,
-                        worker_cancel,
-                        worker_observed,
+            for mut record in page {
+                let reached_start = wrapped
+                    && start_cursor
+                        .as_deref()
+                        .is_some_and(|start| record.identity.as_str() > start);
+                self.cursor = Some(record.identity.clone());
+                durable_write(
+                    &self.catalog.root.join("cursor.json"),
+                    &serde_json::to_vec(&self.cursor)?,
+                )?;
+                if self.active_seeds.contains_key(&record.identity)
+                    || record.in_flight
+                    || record.requires_context_approval
+                    || matches!(
+                        record.state,
+                        State::Paused | State::Finished | State::Failed
                     )
-                })?;
-            self.active = Some(Transfer {
-                record,
-                cancelled,
-                observed,
-                join,
-                preparing_since: Instant::now(),
-                last_change: Instant::now(),
-                last_uploaded: 0,
-                transition: None,
-                transport_seen: false,
-                last_checkpoint: Instant::now(),
-                guide_stamp,
-            });
-            break;
+                    || record.deferred_until > epoch_seconds()
+                {
+                    if reached_start {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                if record.active_millis >= TOTAL_ACTIVE.as_millis() as u64
+                    || record
+                        .verified_length
+                        .is_some_and(|total| total > 0 && record.uploaded_bytes >= total)
+                {
+                    record.state = State::Finished;
+                    record.reason = Some("Cumulative sharing budget exhausted".into());
+                    self.catalog.update(&record)?;
+                    if self.active_seeds.is_empty() {
+                        self.publish(&record);
+                    }
+                    if reached_start {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                record.state = State::Verifying;
+                record.reason = None;
+                record.in_flight = true;
+                self.catalog.update(&record)?;
+                if self.active_seeds.is_empty() {
+                    self.publish(&record);
+                }
+                let cancelled = Arc::new(AtomicBool::new(false));
+                if self.interrupted.load(Ordering::Acquire) {
+                    cancelled.store(true, Ordering::Release);
+                }
+                let guide_stamp = record
+                    .provenance
+                    .guide_path
+                    .as_deref()
+                    .and_then(source_stamp);
+                let candidate = record.clone();
+                let worker_cancel = cancelled.clone();
+                let guide = self.guide.clone();
+                let session = self.session.clone();
+                let policy = self.policy.clone();
+                let engine = self.engine.clone();
+                let cache = self.settings.directory.join("peer-cache");
+                let join = thread::Builder::new()
+                    .name("finished-share-prep".into())
+                    .spawn(move || {
+                        prepare_seed(
+                            candidate,
+                            guide,
+                            &session,
+                            settings,
+                            cache,
+                            policy,
+                            engine,
+                            worker_cancel,
+                        )
+                    })?;
+                self.prep = Some(PrepJob {
+                    record,
+                    cancelled,
+                    join,
+                    preparing_since: Instant::now(),
+                    transition: None,
+                    guide_stamp,
+                });
+                self.sync_cancel_slot();
+                return Ok(());
+            }
+            if wrapped {
+                break;
+            }
         }
         Ok(())
     }
 
     fn observe(&mut self) -> Result<()> {
-        let Some(active) = &mut self.active else {
-            return Ok(());
-        };
-        let observed = active.observed.lock().unwrap();
-        if active
-            .record
-            .provenance
-            .guide_path
-            .as_deref()
-            .and_then(source_stamp)
-            != active.guide_stamp
-        {
-            active.transition = Some("Saved guide changed; revalidation and Resume required");
-            active.cancelled.store(true, Ordering::Release);
-        }
-        if observed.started && !active.transport_seen {
-            active.transport_seen = true;
-            active.last_change = Instant::now();
-        }
-        if observed.uploaded > active.last_uploaded {
-            active.last_uploaded = observed.uploaded;
-            active.last_change = Instant::now();
-        }
-        if !observed.started && active.preparing_since.elapsed() >= PREPARATION {
-            active.transition = Some("Preparation timed out; Resume required");
-            active.cancelled.store(true, Ordering::Release);
-        }
-        if observed.started {
-            if observed.active >= QUANTUM {
-                active.transition = Some("quantum");
-                active.cancelled.store(true, Ordering::Release);
-            } else if active.last_change.elapsed() >= IDLE {
-                active.transition = Some("idle");
-                active.cancelled.store(true, Ordering::Release);
+        if let Some(prep) = &mut self.prep {
+            if prep
+                .record
+                .provenance
+                .guide_path
+                .as_deref()
+                .and_then(source_stamp)
+                != prep.guide_stamp
+            {
+                prep.transition = Some("Saved guide changed; revalidation and Resume required");
+                prep.cancelled.store(true, Ordering::Release);
+            } else if prep.preparing_since.elapsed() >= PREPARATION {
+                prep.transition = Some("Preparation timed out; Resume required");
+                prep.cancelled.store(true, Ordering::Release);
             }
         }
-        if active.last_checkpoint.elapsed() >= Duration::from_secs(1) {
-            let mut checkpoint = active.record.clone();
-            checkpoint.active_millis = checkpoint
-                .active_millis
-                .saturating_add(observed.active.as_millis().min(u64::MAX as u128) as u64);
-            checkpoint.uploaded_bytes = checkpoint.uploaded_bytes.saturating_add(observed.uploaded);
-            checkpoint.state = if observed.started {
-                State::Sharing
-            } else {
-                State::Verifying
-            };
-            self.catalog.update(&checkpoint)?;
-            active.last_checkpoint = Instant::now();
+
+        if self.prep.is_none() && self.active_seeds.is_empty() {
+            return Ok(());
+        }
+
+        let mut completed_or_invalid: Vec<(String, State, Option<String>)> = Vec::new();
+        for (id, seed) in &mut self.active_seeds {
+            if seed
+                .record
+                .provenance
+                .guide_path
+                .as_deref()
+                .and_then(source_stamp)
+                != seed.guide_stamp
+            {
+                completed_or_invalid.push((
+                    id.clone(),
+                    State::Failed,
+                    Some("Saved guide changed; revalidation and Resume required".into()),
+                ));
+                continue;
+            }
+            if source_stamp(&seed.record.path) != seed.archive_stamp {
+                completed_or_invalid.push((
+                    id.clone(),
+                    State::Failed,
+                    Some("Source archive changed during sharing; revalidation required".into()),
+                ));
+                continue;
+            }
+            if seed.handle.has_error() {
+                completed_or_invalid.push((
+                    id.clone(),
+                    State::Failed,
+                    Some("Sharing transport reported torrent error; revalidate and Resume".into()),
+                ));
+                continue;
+            }
+            let uploaded = seed.live_uploaded();
+            let active_ms = seed.live_active_millis();
+            if active_ms >= TOTAL_ACTIVE.as_millis() as u64
+                || (seed.total_bytes > 0 && uploaded >= seed.total_bytes)
+            {
+                completed_or_invalid.push((
+                    id.clone(),
+                    State::Finished,
+                    Some("Cumulative sharing budget exhausted".into()),
+                ));
+                continue;
+            }
+            if seed.last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL {
+                let mut checkpoint = seed.record.clone();
+                checkpoint.uploaded_bytes = uploaded;
+                checkpoint.active_millis = active_ms;
+                checkpoint.state = State::Sharing;
+                checkpoint.in_flight = true;
+                self.catalog.update(&checkpoint)?;
+                seed.last_checkpoint = Instant::now();
+            }
+        }
+
+        let mut last_finalized = None;
+        for (id, new_state, reason) in completed_or_invalid {
+            if let Some(mut seed) = self.active_seeds.remove(&id) {
+                if let Some(engine) = &self.engine {
+                    engine.remove(&seed.handle);
+                }
+                seed.record.uploaded_bytes = seed.live_uploaded();
+                seed.record.active_millis = seed.live_active_millis();
+                seed.record.in_flight = false;
+                seed.record.state = new_state;
+                seed.record.reason = reason;
+                self.catalog.update(&seed.record)?;
+                last_finalized = Some(seed.record);
+            }
+        }
+
+        if self.active_seeds.is_empty() && self.prep.is_none() {
+            if let Some(engine) = self.engine.take() {
+                engine.stop();
+            }
+            self.engine_cancel = Arc::new(AtomicBool::new(false));
+            self.sync_cancel_slot();
+            if let Some(record) = &last_finalized {
+                self.publish(record);
+            }
+            return Ok(());
+        }
+
+        self.sync_cancel_slot();
+        let stopping = self.engine_cancel.load(Ordering::Acquire)
+            || self
+                .prep
+                .as_ref()
+                .is_some_and(|p| p.cancelled.load(Ordering::Acquire));
+        let mut total_uploaded = 0u64;
+        let mut max_active_millis = 0u64;
+        let mut primary_id = None;
+        for (id, seed) in &self.active_seeds {
+            if primary_id.is_none() {
+                primary_id = Some(id.clone());
+            }
+            total_uploaded = total_uploaded.saturating_add(seed.live_uploaded());
+            max_active_millis = max_active_millis.max(seed.live_active_millis());
+        }
+        if self.active_seeds.is_empty()
+            && let Some(prep) = &self.prep
+        {
+            primary_id = Some(prep.record.identity.clone());
+            total_uploaded = prep.record.uploaded_bytes;
+            max_active_millis = prep.record.active_millis;
         }
         let mut snapshot = self.snapshot.lock().unwrap();
-        snapshot.state = if active.cancelled.load(Ordering::Acquire) {
+        snapshot.identity = primary_id;
+        snapshot.state = if stopping {
             State::Stopping
-        } else if observed.started {
+        } else if !self.active_seeds.is_empty() {
             State::Sharing
         } else {
             State::Verifying
         };
-        snapshot.uploaded_bytes = active
-            .record
-            .uploaded_bytes
-            .saturating_add(observed.uploaded);
-        snapshot.active_millis = active
-            .record
-            .active_millis
-            .saturating_add(observed.active.as_millis().min(u64::MAX as u128) as u64);
+        if !stopping && !self.active_seeds.is_empty() {
+            snapshot.reason = None;
+        }
+        snapshot.uploaded_bytes = total_uploaded;
+        snapshot.active_millis = max_active_millis;
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<()> {
-        let active = self.active.take().context("Missing sharing worker")?;
-        let result = active
+    fn finish_prep(&mut self) -> Result<bool> {
+        let prep = self.prep.take().context("Missing sharing prep worker")?;
+        let outcome = prep
             .join
             .join()
-            .map_err(|_| anyhow::anyhow!("Sharing transfer panicked"))?;
-        *self.active_cancel.lock().unwrap() = None;
-        let observed = active.observed.lock().unwrap();
-        let mut record = active.record;
-        record.uploaded_bytes = record.uploaded_bytes.saturating_add(observed.uploaded);
-        record.active_millis = record
-            .active_millis
-            .saturating_add(observed.active.as_millis().min(u64::MAX as u128) as u64);
-        record.in_flight = false;
-        self.policy = result.policy;
-        match result.outcome {
-            Ok(p2p::ShareOutcome::Stopped {
-                reason: p2p::ShareStop::Ratio | p2p::ShareStop::Duration,
-                ..
-            }) => {
-                record.state = State::Finished;
-                record.reason = Some("Cumulative sharing budget exhausted".into());
-            }
-            Ok(p2p::ShareOutcome::Stopped {
-                reason: p2p::ShareStop::Cancelled,
-                ..
-            })
-            | Err(_)
-                if active.cancelled.load(Ordering::Acquire) =>
-            {
-                match active.transition {
-                    Some("quantum") => {
-                        record.state = State::Queued;
-                        record.reason = None;
+            .map_err(|_| anyhow::anyhow!("Sharing preparation panicked"))?;
+        let was_cancelled = prep.cancelled.load(Ordering::Acquire);
+        let mut record = prep.record;
+
+        let mut enrolled = false;
+        match outcome {
+            PrepOutcome::Started {
+                handle,
+                total_bytes,
+                archive_stamp,
+                engine,
+                policy,
+            } => {
+                if was_cancelled || self.interrupted.load(Ordering::Acquire) {
+                    engine.remove(&handle);
+                    if self.active_seeds.is_empty() && self.engine.is_none() {
+                        engine.stop();
                     }
-                    Some("idle") => {
-                        record.state = State::Queued;
-                        record.reason =
-                            Some("Waiting for reachable peers; deferred for five minutes".into());
-                        record.deferred_until = epoch_seconds().saturating_add(300);
-                    }
-                    Some(reason) => {
+                    record.in_flight = false;
+                    if let Some(reason) = prep.transition {
                         record.state = State::Failed;
                         record.reason = Some(reason.into());
-                    }
-                    None => {
+                    } else {
                         record.state = State::Queued;
                         record.reason = None;
                     }
+                    self.catalog.update(&record)?;
+                    if self.active_seeds.is_empty() {
+                        self.publish(&record);
+                    }
+                } else {
+                    self.policy = Some(policy);
+                    self.engine = Some(engine);
+                    self.transport_retry_at = None;
+                    record.state = State::Sharing;
+                    record.reason = None;
+                    record.in_flight = true;
+                    record.verified_length = Some(total_bytes);
+                    self.catalog.update(&record)?;
+                    let now = Instant::now();
+                    let identity = record.identity.clone();
+                    self.active_seeds.insert(
+                        identity,
+                        ActiveSeed {
+                            record,
+                            handle,
+                            started_at: now,
+                            last_checkpoint: now,
+                            guide_stamp: prep.guide_stamp,
+                            archive_stamp,
+                            total_bytes,
+                        },
+                    );
+                    enrolled = true;
                 }
             }
-            Ok(p2p::ShareOutcome::SharingOff) => {
+            PrepOutcome::BudgetExhausted => {
+                record.in_flight = false;
+                record.state = State::Finished;
+                record.reason = Some("Cumulative sharing budget exhausted".into());
+                self.catalog.update(&record)?;
+                if self.active_seeds.is_empty() {
+                    self.publish(&record);
+                }
+                enrolled = true;
+            }
+            PrepOutcome::SharingOff => {
+                record.in_flight = false;
                 record.state = State::Paused;
                 record.reason = Some(PauseReason::Settings.text().into());
+                self.catalog.update(&record)?;
+                if self.active_seeds.is_empty() {
+                    self.publish(&record);
+                }
             }
-            Ok(p2p::ShareOutcome::Stopped {
-                reason: p2p::ShareStop::NoWorkingProxy,
-                ..
-            }) => {
-                record.state = State::Failed;
+            PrepOutcome::SkippedUnsupportedPlaintext => {
+                record.in_flight = false;
+                record.state = State::Queued;
                 record.reason =
-                    Some("No working proxy; explicit Resume or restart required".into());
-                self.paused = record.reason.clone();
+                    Some("Waiting for overlay transport before sharing unencrypted torrent".into());
+                record.deferred_until = epoch_seconds().saturating_add(300);
+                self.catalog.update(&record)?;
+                if self.active_seeds.is_empty() {
+                    self.publish(&record);
+                }
+                enrolled = true;
+            }
+            PrepOutcome::Cancelled => {
+                record.in_flight = false;
+                if let Some(reason) = prep.transition {
+                    record.state = State::Failed;
+                    record.reason = Some(reason.into());
+                } else {
+                    record.state = State::Queued;
+                    record.reason = None;
+                }
+                self.catalog.update(&record)?;
+                if self.active_seeds.is_empty() {
+                    self.publish(&record);
+                }
+            }
+            PrepOutcome::TransportUnavailable(message) => {
+                record.in_flight = false;
+                record.state = State::Queued;
+                record.reason = None;
+                self.catalog.update(&record)?;
                 self.policy = None;
+                self.transport_retry_at = Some(Instant::now() + TRANSPORT_RETRY);
+                if self.active_seeds.is_empty() {
+                    let mut snapshot = self.snapshot.lock().unwrap();
+                    snapshot.state = State::Queued;
+                    snapshot.reason = Some(format!(
+                        "Peer transport temporarily unavailable ({message}); retrying automatically"
+                    ));
+                }
             }
-            Err(error) if error.downcast_ref::<p2p::PeerUnavailable>().is_some() => {
-                record.state = State::Failed;
-                record.reason = Some(error.to_string());
-                self.paused = Some("Peer transport unavailable; Resume or restart required".into());
-                self.policy = None;
-            }
-            Ok(_) => {
-                record.state = State::Failed;
-                record.reason = Some(
-                    "Archive or authored torrent identity changed; revalidation required".into(),
-                );
-            }
-            Err(_) => {
-                record.state = State::Failed;
-                record.reason =
-                    Some("Sharing preparation or transport failed; revalidate and Resume".into());
+            PrepOutcome::InvalidRecord(reason) => {
+                if was_cancelled {
+                    record.in_flight = false;
+                    if let Some(tr) = prep.transition {
+                        record.state = State::Failed;
+                        record.reason = Some(tr.into());
+                    } else {
+                        record.state = State::Queued;
+                        record.reason = None;
+                    }
+                } else {
+                    record.in_flight = false;
+                    record.state = State::Failed;
+                    record.reason = Some(reason);
+                }
+                self.catalog.update(&record)?;
+                if self.active_seeds.is_empty() {
+                    self.publish(&record);
+                }
+                enrolled = !was_cancelled;
             }
         }
-        self.catalog.update(&record)?;
-        self.publish(&record);
-        Ok(())
+        self.sync_cancel_slot();
+        self.observe()?;
+        Ok(enrolled)
     }
 }
 impl Drop for Controller {
@@ -1960,21 +2241,21 @@ fn check_provenance(record: &Record, guide: &Guide) -> Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_transfer(
+fn prepare_seed(
     record: Record,
     session_guide: Option<Arc<Guide>>,
     session: &str,
     settings: p2p::PeerSettings,
     cache: PathBuf,
     mut policy: Option<Arc<p2p::PeerPolicy>>,
+    mut engine: Option<Arc<p2p::SeedEngine>>,
     cancelled: Arc<AtomicBool>,
-    observed: Arc<Mutex<Observed>>,
-) -> TransferResult {
-    let outcome = (|| -> Result<p2p::ShareOutcome> {
-        ensure!(
-            !cancelled.load(Ordering::Acquire),
-            "Sharing preparation cancelled"
-        );
+) -> PrepOutcome {
+    if cancelled.load(Ordering::Acquire) {
+        return PrepOutcome::Cancelled;
+    }
+    type VerifiedSeed = (PathBuf, u64, Option<(u64, SystemTime)>, p2p::CheckedInfo);
+    let verified = (|| -> Result<VerifiedSeed> {
         let guide = match &record.provenance.guide_path {
             Some(path) => Arc::new(Guide::load_preserving_selection(path)?),
             None => {
@@ -1992,6 +2273,7 @@ fn run_transfer(
             path == record.path && root == record.root && path.parent() == Some(root.as_path()),
             "Sharing source moved outside captured root"
         );
+        let stamp_before = source_stamp(&path);
         let mut file = crate::paths::open_regular_read(&path)?;
         let total = file.metadata()?.len();
         ensure!(
@@ -2019,66 +2301,76 @@ fn run_transfer(
             archive::verify(&path, &path, &record.archive_options(), &cancelled)?;
         }
         let info = record.decoded_info()?;
-        if let Some(info) = &info {
-            p2p::check_torrent_info(info, &record.info_hash)?;
-        } else if let Ok(expected_opaque) = p2p::opaque_torrent_name(&record.authored_sha256)
-            && p2p::sanitize_magnet(&record.magnet, &[])
-                .is_ok_and(|m| m.name.as_deref() == Some(expected_opaque.as_str()))
-        {
-            let rebuilt =
-                p2p::rebuild_encrypted_single_info(&path, &record.authored_sha256, &cancelled)?;
-            p2p::check_torrent_info(&rebuilt, &record.info_hash)?;
-        }
-        if record.uploaded_bytes >= total.max(1)
-            || record.active_millis >= TOTAL_ACTIVE.as_millis() as u64
-        {
-            return Ok(p2p::ShareOutcome::Stopped {
-                reason: if record.uploaded_bytes >= total.max(1) {
-                    p2p::ShareStop::Ratio
-                } else {
-                    p2p::ShareStop::Duration
-                },
-                info_hash: record.info_hash.clone(),
-                uploaded_bytes: 0,
-                seconds: 0,
-            });
-        }
-        if policy.is_none() {
-            policy = settings.sharing_policy(cache, &cancelled)?.map(Arc::new);
-        }
-        let Some(policy) = &policy else {
-            return Ok(p2p::ShareOutcome::SharingOff);
-        };
-        let total = total.max(1);
-        p2p::share_verified_authored_observed(
+        let checked = p2p::resolve_checked_info_for_seed(
             &path,
-            p2p::AuthoredTorrent {
-                magnet: &record.magnet,
-                torrent_info: info.as_deref(),
-            },
+            &record.magnet,
+            info.as_deref(),
             &record.authored_sha256,
-            policy,
-            p2p::ShareUntil {
-                max_duration: Some(
-                    TOTAL_ACTIVE.saturating_sub(Duration::from_millis(record.active_millis)),
-                ),
-                max_ratio: Some(total.saturating_sub(record.uploaded_bytes) as f64 / total as f64),
-            },
             &cancelled,
-            |event| {
-                let mut observed = observed.lock().unwrap();
-                match event {
-                    p2p::ShareEvent::Started { .. } => observed.started = true,
-                    p2p::ShareEvent::Progress {
-                        uploaded_bytes,
-                        active,
-                    } => {
-                        observed.uploaded = observed.uploaded.max(uploaded_bytes);
-                        observed.active = observed.active.max(active);
-                    }
-                }
-            },
-        )
+        )?;
+        ensure!(
+            source_stamp(&path) == stamp_before,
+            "Source archive changed during verification"
+        );
+        Ok((path, total, stamp_before, checked))
     })();
-    TransferResult { outcome, policy }
+
+    let (path, total, archive_stamp, checked) = match verified {
+        Ok(v) => v,
+        Err(_) if cancelled.load(Ordering::Acquire) => return PrepOutcome::Cancelled,
+        Err(_) => {
+            return PrepOutcome::InvalidRecord(
+                "Archive or authored torrent identity changed; revalidation required".into(),
+            );
+        }
+    };
+
+    if record.uploaded_bytes >= total.max(1)
+        || record.active_millis >= TOTAL_ACTIVE.as_millis() as u64
+    {
+        return PrepOutcome::BudgetExhausted;
+    }
+
+    if policy.is_none() {
+        match settings.sharing_policy(cache.clone(), &cancelled) {
+            Ok(Some(p)) => policy = Some(Arc::new(p)),
+            Ok(None) => return PrepOutcome::SharingOff,
+            Err(_) if cancelled.load(Ordering::Acquire) => return PrepOutcome::Cancelled,
+            Err(error) => return PrepOutcome::TransportUnavailable(error.to_string()),
+        }
+    }
+    let Some(policy) = policy else {
+        return PrepOutcome::SharingOff;
+    };
+
+    if engine.is_none() {
+        match p2p::SeedEngine::start(&policy, &cache, &cancelled) {
+            Ok(started) => engine = Some(Arc::new(started)),
+            Err(_) if cancelled.load(Ordering::Acquire) => return PrepOutcome::Cancelled,
+            Err(error) => return PrepOutcome::TransportUnavailable(error.to_string()),
+        }
+    }
+    let engine = engine.expect("SeedEngine initialized");
+
+    match engine.add_verified(
+        path,
+        &record.info_hash,
+        &record.authored_sha256,
+        checked,
+        &policy.extra_peers,
+        &cancelled,
+    ) {
+        Ok(Some(handle)) => PrepOutcome::Started {
+            handle,
+            total_bytes: total.max(1),
+            archive_stamp,
+            engine,
+            policy,
+        },
+        Ok(None) => PrepOutcome::SkippedUnsupportedPlaintext,
+        Err(_) if cancelled.load(Ordering::Acquire) => PrepOutcome::Cancelled,
+        Err(error) => PrepOutcome::InvalidRecord(format!(
+            "Sharing preparation or transport failed ({error}); revalidate and Resume"
+        )),
+    }
 }

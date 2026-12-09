@@ -705,3 +705,32 @@ fn update(
             .or_insert_with(|| value.clone());
     }
 }
+
+/// Merge optional inner guide provenance keys (`guideVersion`, `guideDate`,
+/// `guideTag`, `guideRepository`) from `source` into `target` without auto-injecting
+/// a `metadata` block when neither guide carries provenance.
+pub fn merge_guide_metadata(
+    target: &mut crate::Guide,
+    source: &crate::Guide,
+    prefer_existing: bool,
+) {
+    let Some(source_prov) = source
+        .metadata
+        .get("metadata")
+        .and_then(crate::model::extract_provenance_map)
+    else {
+        return;
+    };
+    let meta = target
+        .metadata
+        .entry("metadata".into())
+        .or_insert_with(|| serde_json::json!({}));
+    if let Some(obj) = meta.as_object_mut() {
+        for (k, v) in source_prov {
+            if prefer_existing && obj.contains_key(&k) {
+                continue;
+            }
+            obj.insert(k, v);
+        }
+    }
+}

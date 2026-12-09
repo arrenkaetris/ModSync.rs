@@ -836,6 +836,468 @@ class CliLinkIdentityAndLoopback(unittest.TestCase):
         finally:
             self._stop_seeder(seeder)
 
+    def test_guide_provenance_roundtrip_and_zero_metadata_parity(self):
+        # 1. Zero-metadata guide: JSON stays a bare component array, XML has no <Metadata>,
+        #    and Markdown has no <!-- modsync:metadata --> comment.
+        bare_toml = self.root / "bare.toml"
+        bare_toml.write_text(
+            '[[thisMod]]\nGuid = "comp-bare-1"\nName = "Bare Mod"\nAuthor = "Tester"\n'
+            'Category = ["Fixes"]\nTier = "1"\nDescription = "No provenance."\n'
+            'Directions = "Install normally."\n',
+            encoding="utf-8",
+        )
+        bare_json = self.root / "bare.json"
+        bare_xml = self.root / "bare.xml"
+        bare_md = self.root / "bare.md"
+        self.run_cli("convert", str(bare_toml), str(bare_json), "--format", "json")
+        self.run_cli("convert", str(bare_toml), str(bare_xml), "--format", "xml")
+        self.run_cli("convert", str(bare_toml), str(bare_md), "--format", "md")
+        self.assertIsInstance(json.loads(bare_json.read_text(encoding="utf-8")), list)
+        self.assertNotIn("<Metadata>", bare_xml.read_text(encoding="utf-8"))
+        self.assertNotIn("modsync:metadata", bare_md.read_text(encoding="utf-8"))
+
+        # 2. Provenance-bearing guide round-trips losslessly across TOML -> JSON -> YAML -> XML -> MD -> TOML.
+        prov_toml = self.root / "prov_in.toml"
+        prov_toml.write_text(
+            '[metadata]\n'
+            'guideVersion = "4.2.0"\n'
+            'guideDate = "2025-11-15"\n'
+            'guideTag = "v4.2.0"\n'
+            'guideRepository = "https://github.com/KOTORCommunityPatches/Vanilla_KOTOR_Script_Source"\n\n'
+            '[[thisMod]]\nGuid = "comp-prov-1"\nName = "Provenance Mod"\nAuthor = "Tester"\n'
+            'Category = ["Fixes"]\nTier = "1"\nDescription = "Has provenance."\n'
+            'Directions = "Install normally."\n',
+            encoding="utf-8",
+        )
+        p_json = self.root / "prov.json"
+        p_yaml = self.root / "prov.yaml"
+        p_xml = self.root / "prov.xml"
+        p_md = self.root / "prov.md"
+        p_out_toml = self.root / "prov_out.toml"
+        p_out_json = self.root / "prov_final.json"
+
+        self.run_cli("convert", str(prov_toml), str(p_json), "--format", "json")
+        parsed_json = json.loads(p_json.read_text(encoding="utf-8"))
+        self.assertEqual(parsed_json["metadata"]["guideVersion"], "4.2.0")
+        self.assertEqual(parsed_json["metadata"]["guideDate"], "2025-11-15")
+        self.assertEqual(parsed_json["metadata"]["guideTag"], "v4.2.0")
+        self.assertIn("KOTORCommunityPatches", parsed_json["metadata"]["guideRepository"])
+
+        self.run_cli("convert", str(p_json), str(p_yaml), "--format", "yaml")
+        self.run_cli("convert", str(p_yaml), str(p_xml), "--format", "xml")
+        self.assertIn("<Metadata>", p_xml.read_text(encoding="utf-8"))
+        self.run_cli("convert", str(p_xml), str(p_md), "--format", "md")
+        self.assertTrue(p_md.read_text(encoding="utf-8").startswith("<!-- modsync:metadata "))
+        self.run_cli("convert", str(p_md), str(p_out_toml), "--format", "toml")
+        self.run_cli("convert", str(p_out_toml), str(p_out_json), "--format", "json")
+
+        final_json = json.loads(p_out_json.read_text(encoding="utf-8"))
+        self.assertEqual(final_json["metadata"], parsed_json["metadata"])
+
+    def test_deadlystream_version_selector_and_nexus_guidedate_disambiguation(self):
+        ca_pem, srv_pem, srv_key = _make_loopback_ca(self.root)
+        v1_bytes = stored_zip(4096, member=b"rev101.bin")
+        v2_bytes = stored_zip(4096 + 256, member=b"rev102.bin")
+
+        state = {
+            "active_r": "101",
+            "active_ver": "1.0",
+            "active_date": "2025-10-01",
+            "revisions": {
+                "101": v1_bytes,
+                "102": v2_bytes,
+            },
+        }
+        https_port_holder = {}
+
+        class VersionHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def send_bytes(self, status, body, content_type, headers=None):
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                if headers:
+                    for k, v in headers.items():
+                        self.send_header(k, v)
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(body)
+
+            def do_HEAD(self):
+                self.do_GET()
+
+            def do_GET(self):
+                parsed = urllib.parse.urlsplit(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
+                if parsed.path.startswith("/files/file/296-rev-mod"):
+                    if qs.get("do") == ["download"] and "r" in qs:
+                        rev = qs["r"][0]
+                        if rev not in state["revisions"]:
+                            self.send_bytes(404, b"unknown revision", "text/plain")
+                            return
+                        self.send_bytes(
+                            200,
+                            state["revisions"][rev],
+                            "application/zip",
+                            {"Content-Disposition": 'attachment; filename="rev_mod.zip"'},
+                        )
+                        return
+                    if qs.get("do") == ["download"] and qs.get("csrfKey") == ["csrf_v"]:
+                        rel = state["active_r"]
+                        html = (
+                            '<html><body><h1>Download your files</h1>'
+                            f'<a href="/files/file/296-rev-mod/?do=download&r={rel}&confirm=1&csrfKey=csrf_v" '
+                            'data-action="download">Download</a></body></html>'
+                        ).encode("utf-8")
+                        self.send_bytes(200, html, "text/html; charset=utf-8")
+                        return
+                    html = (
+                        '<html><body><input type="hidden" name="csrfKey" value="csrf_v">'
+                        f'<span itemprop="version">{state["active_ver"]}</span>'
+                        f'<time datetime="{state["active_date"]}T12:00:00Z">{state["active_date"]}</time>'
+                        '<a href="/files/file/296-rev-mod/?do=download&csrfKey=csrf_v">Download</a>'
+                        "</body></html>"
+                    ).encode("utf-8")
+                    self.send_bytes(200, html, "text/html; charset=utf-8")
+                    return
+                if parsed.path == "/v1/users/validate.json":
+                    self.send_bytes(200, json.dumps({"is_premium": True, "name": "ci"}).encode(), "application/json")
+                    return
+                if parsed.path == "/v1/games/kotor/mods/7777/files.json":
+                    # Two MAIN files with identical file_name across two dates/versions.
+                    body = {
+                        "files": [
+                            {
+                                "file_id": 501,
+                                "file_name": "same_name.zip",
+                                "version": "1.0",
+                                "category_name": "MAIN",
+                                "uploaded_timestamp": 1760054400,  # 2025-10-10T00:00:00Z
+                            },
+                            {
+                                "file_id": 502,
+                                "file_name": "same_name.zip",
+                                "version": "2.0",
+                                "category_name": "MAIN",
+                                "uploaded_timestamp": 1764547200,  # 2025-12-01T00:00:00Z
+                            },
+                        ]
+                    }
+                    self.send_bytes(200, json.dumps(body).encode(), "application/json")
+                    return
+                if parsed.path == "/v1/games/kotor/mods/7777/files/501.json":
+                    body = {"file_id": 501, "file_name": "same_name.zip", "version": "1.0", "category_name": "MAIN"}
+                    self.send_bytes(200, json.dumps(body).encode(), "application/json")
+                    return
+                if parsed.path == "/v1/games/kotor/mods/7777/files/501/download_link.json":
+                    port = https_port_holder["port"]
+                    body = [{"URI": f"https://127.0.0.1:{port}/cdn/501/same_name.zip"}]
+                    self.send_bytes(200, json.dumps(body).encode(), "application/json")
+                    return
+                if parsed.path == "/v1/games/kotor/mods/7777/files/502/download_link.json":
+                    port = https_port_holder["port"]
+                    body = [{"URI": f"https://127.0.0.1:{port}/cdn/502/same_name.zip"}]
+                    self.send_bytes(200, json.dumps(body).encode(), "application/json")
+                    return
+                if parsed.path == "/cdn/501/same_name.zip":
+                    self.send_bytes(200, v1_bytes, "application/zip")
+                    return
+                if parsed.path == "/cdn/502/same_name.zip":
+                    self.send_bytes(200, v2_bytes, "application/zip")
+                    return
+                self.send_bytes(404, b"not found", "text/plain")
+
+        https_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), VersionHandler)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(certfile=str(srv_pem), keyfile=str(srv_key))
+        https_srv.socket = ctx.wrap_socket(https_srv.socket, server_side=True)
+        https_port = https_srv.server_address[1]
+        https_port_holder["port"] = https_port
+
+        http_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), VersionHandler)
+        http_port = http_srv.server_address[1]
+
+        threading.Thread(target=https_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=http_srv.serve_forever, daemon=True).start()
+        self.addCleanup(https_srv.shutdown)
+        self.addCleanup(https_srv.server_close)
+        self.addCleanup(http_srv.shutdown)
+        self.addCleanup(http_srv.server_close)
+
+        https_base = f"https://127.0.0.1:{https_port}"
+        nexus_api_base = f"http://127.0.0.1:{http_port}/v1"
+        settings_dir = self.root / "ver_settings"
+
+        # Derive r=101, then update live page to r=102 and derive r=102.
+        d101 = json.loads(self.run_cli(
+            "torrent-derive", "--url", "https://deadlystream.com/files/file/296-rev-mod/",
+            "--deadlystream-base", https_base, "--extra-ca-file", str(ca_pem),
+            "--settings-dir", str(settings_dir),
+        ).stdout)
+        state["active_r"] = "102"
+        state["active_ver"] = "2.0"
+        state["active_date"] = "2025-11-20"
+        d102 = json.loads(self.run_cli(
+            "torrent-derive", "--url", "https://deadlystream.com/files/file/296-rev-mod/",
+            "--deadlystream-base", https_base, "--extra-ca-file", str(ca_pem),
+            "--settings-dir", str(settings_dir),
+        ).stdout)
+        self.assertNotEqual(d101["info_hash"], d102["info_hash"])
+        self.assertEqual(d101.get("file_id"), "101")
+        self.assertEqual(d101.get("version"), "1.0")
+        self.assertEqual(d101.get("uploaded_at"), "2025-10-01")
+        self.assertEqual(d102.get("file_id"), "102")
+        self.assertEqual(d102.get("version"), "2.0")
+        self.assertTrue(any("r=101" in u for u in d101["urls"]))
+        self.assertTrue(any("r=102" in u for u in d102["urls"]))
+
+        # Even though live page now advertises r=102, explicit ?do=download&r=101 fetches v1_bytes!
+        g_r101 = self.root / "guide_r101.toml"
+        g_r101.write_text(
+            '[[thisMod]]\nGuid = "ds-101"\nName = "DS 101"\nIsSelected = true\n'
+            '[thisMod.ResourceRegistry."https://deadlystream.com/files/file/296-rev-mod/?do=download&r=101"]\n'
+            'Files = { "rev_mod.zip" = true }\n',
+            encoding="utf-8",
+        )
+        src_r101 = self.root / "src_r101"
+        src_r101.mkdir(parents=True, exist_ok=True)
+        self.run_cli(
+            "fetch-downloads", "--input", str(g_r101), "--source-dir", str(src_r101),
+            "--peer-mode", "off", "--deadlystream-base", https_base,
+            "--extra-ca-file", str(ca_pem),
+        )
+        self.assertEqual((src_r101 / "rev_mod.zip").read_bytes(), v1_bytes)
+
+        # Unknown revision r=999 fails closed instead of returning r=102.
+        g_r999 = self.root / "guide_r999.toml"
+        g_r999.write_text(
+            '[[thisMod]]\nGuid = "ds-999"\nName = "DS 999"\nIsSelected = true\n'
+            '[thisMod.ResourceRegistry."https://deadlystream.com/files/file/296-rev-mod/?do=download&r=999"]\n'
+            'Files = { "rev_mod.zip" = true }\n',
+            encoding="utf-8",
+        )
+        src_r999 = self.root / "src_r999"
+        src_r999.mkdir(parents=True, exist_ok=True)
+        bad_run = subprocess.run(
+            [
+                str(self.binary), "fetch-downloads", "--input", str(g_r999),
+                "--source-dir", str(src_r999), "--peer-mode", "off",
+                "--deadlystream-base", https_base, "--extra-ca-file", str(ca_pem),
+            ],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertNotIn(bad_run.returncode, (0, 2), bad_run.stderr)
+        self.assertFalse((src_r999 / "rev_mod.zip").exists())
+
+        # Nexus bare page with two MAIN files named same_name.zip:
+        # without guideDate fails closed; with guideDate = "2025-11-15" selects file_id=501 (v1_bytes).
+        g_nx_ambig = self.root / "guide_nx_ambig.toml"
+        g_nx_ambig.write_text(
+            '[[thisMod]]\nGuid = "nx-ambig"\nName = "NX Ambig"\nIsSelected = true\n'
+            '[thisMod.ResourceRegistry."https://www.nexusmods.com/kotor/mods/7777"]\n'
+            'Files = { "same_name.zip" = true }\n',
+            encoding="utf-8",
+        )
+        src_nx_ambig = self.root / "src_nx_ambig"
+        src_nx_ambig.mkdir(parents=True, exist_ok=True)
+        ambig_run = subprocess.run(
+            [
+                str(self.binary), "fetch-downloads", "--input", str(g_nx_ambig),
+                "--source-dir", str(src_nx_ambig), "--peer-mode", "off",
+                "--nexus-api-base", nexus_api_base, "--nexus-mods-api-key", "test-key",
+                "--extra-ca-file", str(ca_pem),
+            ],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertNotIn(ambig_run.returncode, (0, 2), ambig_run.stderr)
+
+        g_nx_dated = self.root / "guide_nx_dated.toml"
+        g_nx_dated.write_text(
+            '[metadata]\nguideDate = "2025-11-15"\n\n'
+            '[[thisMod]]\nGuid = "nx-dated"\nName = "NX Dated"\nIsSelected = true\n'
+            '[thisMod.ResourceRegistry."https://www.nexusmods.com/kotor/mods/7777"]\n'
+            'Files = { "same_name.zip" = true }\n',
+            encoding="utf-8",
+        )
+        src_nx_dated = self.root / "src_nx_dated"
+        src_nx_dated.mkdir(parents=True, exist_ok=True)
+        self.run_cli(
+            "fetch-downloads", "--input", str(g_nx_dated), "--source-dir", str(src_nx_dated),
+            "--peer-mode", "off", "--nexus-api-base", nexus_api_base,
+            "--nexus-mods-api-key", "test-key", "--extra-ca-file", str(ca_pem),
+        )
+        self.assertEqual((src_nx_dated / "same_name.zip").read_bytes(), v1_bytes)
+
+    def test_adaptive_cascade_failover_and_transport_health_persistence(self):
+        import socket as pysocket
+
+        # Verify fetch-downloads --help also contains zero P2P jargon.
+        fd_help = self.run_cli("fetch-downloads", "--help")
+        combined_help = (fd_help.stdout + "\n" + fd_help.stderr).lower()
+        for word in ("torrent", "p2p", "bittorrent", "magnet", "kolto"):
+            self.assertNotIn(word, combined_help)
+
+        payload = stored_zip(64 * 1024, member=b"cascade_loopback.bin")
+        seed_src = self.root / "CascadeMod.zip"
+        seed_src.write_bytes(payload)
+
+        settings_dir = self.root / "cascade_settings"
+        settings_dir.mkdir(parents=True, exist_ok=True)
+        settings_dir.chmod(0o700)
+        # Unreachable origin URL that matches our local catalog entry so only P2P can succeed.
+        dead_origin_url = "https://127.0.0.1:1/unreachable/CascadeMod.zip"
+
+        derived = json.loads(
+            self.run_cli("torrent-derive", "--archive", str(seed_src), "--settings-dir", str(settings_dir)).stdout
+        )
+        # Attach dead_origin_url to resource_index_local.json so bare URL resolves to this encrypted torrent.
+        idx_path = settings_dir / "resource_index_local.json"
+        idx_doc = json.loads(idx_path.read_text(encoding="utf-8"))
+        idx_doc["entries"][0]["urls"].append(dead_origin_url)
+        idx_path.write_text(json.dumps(idx_doc, indent=2), encoding="utf-8")
+
+        seeder = subprocess.Popen(
+            [str(self.binary), "torrent-seed", "--no-proxy", "--peer-proxy-list-url", "", str(seed_src)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            seed_info = self._read_seeder_startup(seeder, "Cascade seeder")
+            _, peer_port_s = seed_info["peer"].rsplit(":", 1)
+            peer_compact = pysocket.inet_aton("127.0.0.1") + struct.pack(">H", int(peer_port_s))
+
+            # Minimal loopback BEP-15 UDP tracker + HTTP dead-proxy list server.
+            udp_sock = pysocket.socket(pysocket.AF_INET, pysocket.SOCK_DGRAM)
+            udp_sock.bind(("127.0.0.1", 0))
+            udp_port = udp_sock.getsockname()[1]
+            stop_udp = threading.Event()
+
+            def udp_tracker_loop():
+                udp_sock.settimeout(0.2)
+                conn_id = 0x1122334455667788
+                while not stop_udp.is_set():
+                    try:
+                        data, addr = udp_sock.recvfrom(2048)
+                    except OSError:
+                        continue
+                    if len(data) >= 16:
+                        action = struct.unpack(">I", data[8:12])[0]
+                        tx_id = struct.unpack(">I", data[12:16])[0]
+                        if action == 0:
+                            resp = struct.pack(">IIQ", 0, tx_id, conn_id)
+                            udp_sock.sendto(resp, addr)
+                        elif action == 1 and len(data) >= 98:
+                            resp = struct.pack(">IIIII", 1, tx_id, 60, 0, 1) + peer_compact
+                            udp_sock.sendto(resp, addr)
+
+            udp_thread = threading.Thread(target=udp_tracker_loop, daemon=True)
+            udp_thread.start()
+            self.addCleanup(udp_sock.close)
+            self.addCleanup(stop_udp.set)
+
+            class ProxyListHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, format, *args):
+                    pass
+
+                def do_GET(self):
+                    if self.path.startswith("/dead-proxies.txt"):
+                        body = b"127.0.0.1:1\n"
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/plain")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    # HTTP tracker endpoint (used as health target for socks5 tier).
+                    body = b"d8:intervali60e5:peers6:" + peer_compact + b"e"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            http_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ProxyListHandler)
+            http_port = http_srv.server_address[1]
+            threading.Thread(target=http_srv.serve_forever, daemon=True).start()
+            self.addCleanup(http_srv.shutdown)
+            self.addCleanup(http_srv.server_close)
+
+            (settings_dir / "settings.json").write_text(
+                json.dumps({
+                    "peerSharing": True,
+                    "peerKeepSharing": False,
+                    "peerUploadWhileDownloading": False,
+                    "peerTrackerListUrl": None,
+                    "peerTrackers": [
+                        f"udp://127.0.0.1:{udp_port}/announce",
+                        f"http://127.0.0.1:{http_port}/announce",
+                    ],
+                }),
+                encoding="utf-8",
+            )
+
+            guide_path = self.root / "cascade_guide.toml"
+            guide_path.write_text(
+                '[[thisMod]]\nGuid = "cascade-mod-1"\nName = "Cascade Mod"\nIsSelected = true\n'
+                f'[thisMod.ResourceRegistry."{dead_origin_url}"]\n'
+                'Files = { "CascadeMod.zip" = true }\n'
+                f'ContentHashSHA256 = "{derived["sha256"]}"\n',
+                encoding="utf-8",
+            )
+
+            # Force socks5 first (fails on dead proxy list) -> fails over to clearnet_outbound!
+            out_dir_1 = self.root / "cascade_out_1"
+            out_dir_1.mkdir(parents=True, exist_ok=True)
+            env = dict(os.environ)
+            env["NO_PROXY"] = "127.0.0.1,localhost"
+            env["no_proxy"] = "127.0.0.1,localhost"
+            env["MODSYNC_ALLOW_LOOPBACK_P2P"] = "1"
+            env["MODSYNC_P2P_TRANSPORT"] = "socks5,clearnet_outbound"
+            env["MODSYNC_SOCKS5_LIST_URL"] = f"http://127.0.0.1:{http_port}/dead-proxies.txt"
+            subprocess.run(
+                [
+                    str(self.binary), "fetch-downloads", "--input", str(guide_path),
+                    "--source-dir", str(out_dir_1), "--settings-dir", str(settings_dir),
+                ],
+                env=env, capture_output=True, text=True, timeout=45, check=True,
+            )
+            self.assertEqual((out_dir_1 / "CascadeMod.zip").read_bytes(), payload)
+
+            health_path = settings_dir / "peer-cache" / "transport-health.json"
+            self.assertTrue(health_path.is_file())
+            health = json.loads(health_path.read_text(encoding="utf-8"))
+            self.assertEqual(health["schema"], 1)
+            self.assertGreaterEqual(health["tiers"]["socks5"]["failures"], 1)
+            self.assertGreater(health["tiers"]["socks5"]["cooldownUntil"], 0)
+            self.assertEqual(health["tiers"]["clearnet_outbound"]["state"], "healthy")
+            self.assertGreaterEqual(health["tiers"]["clearnet_outbound"]["successes"], 1)
+            self.assertGreater(health["tiers"]["clearnet_outbound"]["ewmaThroughputBps"], 0.0)
+
+            # Second run with DEFAULT cascade (no MODSYNC_P2P_TRANSPORT override):
+            # clearnet_outbound is #1 both on cold-start and by throughput health score!
+            out_dir_2 = self.root / "cascade_out_2"
+            out_dir_2.mkdir(parents=True, exist_ok=True)
+            env_default = dict(os.environ)
+            env_default["NO_PROXY"] = "127.0.0.1,localhost"
+            env_default["no_proxy"] = "127.0.0.1,localhost"
+            env_default["MODSYNC_ALLOW_LOOPBACK_P2P"] = "1"
+            env_default.pop("MODSYNC_P2P_TRANSPORT", None)
+            subprocess.run(
+                [
+                    str(self.binary), "fetch-downloads", "--input", str(guide_path),
+                    "--source-dir", str(out_dir_2), "--settings-dir", str(settings_dir),
+                ],
+                env=env_default, capture_output=True, text=True, timeout=45, check=True,
+            )
+            self.assertEqual((out_dir_2 / "CascadeMod.zip").read_bytes(), payload)
+            health_after = json.loads(health_path.read_text(encoding="utf-8"))
+            self.assertGreaterEqual(health_after["tiers"]["clearnet_outbound"]["successes"], 2)
+        finally:
+            self._stop_seeder(seeder)
+
 
 if __name__ == "__main__":
     unittest.main()

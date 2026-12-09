@@ -84,6 +84,12 @@ pub struct File {
     pub referer: String,
     /// The session cookies at the end of resolution, for the archive endpoint only.
     pub cookie: Option<String>,
+    /// The DeadlyStream per-file/revision download id (`?r=<id>` or `/files/download/<id>`).
+    pub download_id: Option<String>,
+    /// The version string parsed from the resource page (`itemprop="version"`), if present.
+    pub version: Option<String>,
+    /// The `YYYY-MM-DD` update timestamp parsed from the resource page (`<time datetime=...>`).
+    pub updated: Option<String>,
 }
 
 /// A URL without its query and fragment: the query can carry the session `csrfKey`.
@@ -98,6 +104,9 @@ impl fmt::Debug for File {
             .field("url", &redact(&self.url))
             .field("referer", &redact(&self.referer))
             .field("cookie", &self.cookie.as_ref().map(|_| "<redacted>"))
+            .field("download_id", &self.download_id)
+            .field("version", &self.version)
+            .field("updated", &self.updated)
             .finish()
     }
 }
@@ -533,14 +542,59 @@ impl Session<'_> {
         let name = file_name(&reply).context("DeadlyStream did not name a download")?;
         download::one_component(&name)
             .with_context(|| format!("DeadlyStream lists an unsafe file name {name:?}"))?;
+        let download_id =
+            extract_link_download_id(link).or_else(|| extract_link_download_id(&reply.url));
         out.push(File {
             name,
             url: link.to_string(),
             referer: referer.to_string(),
             cookie: None,
+            download_id,
+            version: None,
+            updated: None,
         });
         Ok(())
     }
+}
+
+fn extract_link_download_id(url: &Url) -> Option<String> {
+    if let Some((_, r_val)) = url.query_pairs().find(|(k, v)| {
+        (k.eq_ignore_ascii_case("r") || k.eq_ignore_ascii_case("file_id"))
+            && !v.is_empty()
+            && v.bytes().all(|b| b.is_ascii_digit())
+    }) {
+        return Some(r_val.into_owned());
+    }
+    static DOWNLOAD_PATH: OnceLock<Regex> = OnceLock::new();
+    let dl = DOWNLOAD_PATH.get_or_init(|| Regex::new(r"(?i)/files/download/(\d+)").unwrap());
+    dl.captures(url.path()).map(|c| c[1].to_owned())
+}
+
+fn extract_page_version(html: &str) -> Option<String> {
+    static VERSION_RE: OnceLock<Regex> = OnceLock::new();
+    static TAGS_RE: OnceLock<Regex> = OnceLock::new();
+    let version = VERSION_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<span\b[^>]*\bitemprop\s*=\s*["']version["'][^>]*>(.*?)</span>"#)
+            .unwrap()
+    });
+    let tags = TAGS_RE.get_or_init(|| Regex::new(r"<[^>]*>").unwrap());
+    let caps = version.captures(html)?;
+    let text = html_decode(&tags.replace_all(&caps[1], ""));
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn extract_page_updated(html: &str) -> Option<String> {
+    static TIME_RE: OnceLock<Regex> = OnceLock::new();
+    let time = TIME_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<time\b[^>]*\bdatetime\s*=\s*["']([^"']+)["']"#).unwrap()
+    });
+    let caps = time.captures(html)?;
+    let value = html_decode(&caps[1]);
+    let date = value
+        .get(..10)
+        .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())?;
+    Some(date.format("%Y-%m-%d").to_string())
 }
 
 /// Content-Disposition first, then the last path segment of the landing URL. The site
@@ -575,9 +629,33 @@ pub fn resolve(
     loopback_ca: Option<&LoopbackCa>,
     cancelled: &AtomicBool,
 ) -> Result<Vec<File>> {
+    let raw_parsed = Url::parse(page.trim())?;
+    let requested_r = raw_parsed
+        .query_pairs()
+        .find(|(k, v)| {
+            (k.eq_ignore_ascii_case("r") || k.eq_ignore_ascii_case("file_id"))
+                && !v.is_empty()
+                && v.bytes().all(|b| b.is_ascii_digit())
+        })
+        .map(|(_, v)| v.into_owned());
+    let requested_changelog = raw_parsed
+        .query_pairs()
+        .find(|(k, v)| {
+            k.eq_ignore_ascii_case("changelog")
+                && !v.is_empty()
+                && v.bytes().all(|b| b.is_ascii_digit())
+        })
+        .map(|(_, v)| v.into_owned());
+
     let logical = page_url(page)?;
+    let mut logical_start = logical.clone();
+    if let Some(cid) = &requested_changelog {
+        logical_start
+            .query_pairs_mut()
+            .append_pair("changelog", cid);
+    }
     let transport = Transport::new(&logical, base, loopback_ca)?;
-    let start = transport.admit(transport.locate(&logical))?;
+    let start = transport.admit(transport.locate(&logical_start))?;
     let client = download::page_client(loopback_ca, transport.fixture)?;
     let mut session = Session {
         client,
@@ -593,6 +671,17 @@ pub fn resolve(
         .as_deref()
         .context("DeadlyStream did not return a web page")?;
     let csrf = csrf_key(html);
+    let page_anchors = anchors(html);
+    let page_version = extract_page_version(html);
+    let page_updated = extract_page_updated(html);
+    let page_download_id = {
+        static DL_RE: OnceLock<Regex> = OnceLock::new();
+        let dl = DL_RE.get_or_init(|| Regex::new(r"(?i)/files/download/(\d+)").unwrap());
+        page_anchors
+            .iter()
+            .find_map(|a| dl.captures(&a.href).map(|c| c[1].to_owned()))
+    };
+
     // (download link, the page that offered it)
     let mut sources: Vec<(Url, Url)> = Vec::new();
     if let Some(key) = &csrf {
@@ -623,8 +712,41 @@ pub fn resolve(
         }
     }
     if sources.is_empty() {
-        let found = links(all_links(&anchors(html)), &first.url, &session.transport)?;
+        let found = links(all_links(&page_anchors), &first.url, &session.transport)?;
         sources.extend(found.into_iter().map(|link| (link, first.url.clone())));
+    }
+    let mut fallback_direct_r: Option<(Url, Url)> = None;
+    if let Some(target_r) = &requested_r {
+        sources.retain(|(link, _)| {
+            extract_link_download_id(link).as_deref() == Some(target_r.as_str())
+        });
+        if sources.is_empty() {
+            let mut base_dl = first.url.clone();
+            base_dl.set_query(None);
+            if let Some(key) = &csrf {
+                let mut confirmed_r = base_dl.clone();
+                confirmed_r
+                    .query_pairs_mut()
+                    .append_pair("do", "download")
+                    .append_pair("r", target_r)
+                    .append_pair("confirm", "1")
+                    .append_pair("csrfKey", key);
+                sources.push((confirmed_r, first.url.clone()));
+                let mut bare_r = base_dl;
+                bare_r
+                    .query_pairs_mut()
+                    .append_pair("do", "download")
+                    .append_pair("r", target_r)
+                    .append_pair("csrfKey", key);
+                fallback_direct_r = Some((bare_r, first.url.clone()));
+            } else {
+                base_dl
+                    .query_pairs_mut()
+                    .append_pair("do", "download")
+                    .append_pair("r", target_r);
+                sources.push((base_dl, first.url.clone()));
+            }
+        }
     }
     if sources.is_empty() {
         if csrf.is_none() {
@@ -652,6 +774,19 @@ pub fn resolve(
             }
         }
     }
+    if found.is_empty()
+        && let Some((link, referer)) = &fallback_direct_r
+    {
+        match session.probe(link, referer, 0, &mut found) {
+            Ok(()) => {}
+            Err(error) if download::classify(&error).is_some() || is_limit(&error) => {
+                return Err(error);
+            }
+            Err(error) => {
+                last_error = Some(error);
+            }
+        }
+    }
     if found.is_empty() {
         return Err(
             last_error.unwrap_or_else(|| anyhow::anyhow!("The DeadlyStream page lists no file"))
@@ -661,6 +796,11 @@ pub fn resolve(
     let cookie = (!cookie.is_empty()).then_some(cookie);
     let mut files: Vec<File> = Vec::new();
     for mut file in found {
+        if file.download_id.is_none() {
+            file.download_id = requested_r.clone().or_else(|| page_download_id.clone());
+        }
+        file.version.clone_from(&page_version);
+        file.updated.clone_from(&page_updated);
         let same_url = files
             .iter()
             .find(|other| other.name.eq_ignore_ascii_case(&file.name))

@@ -39,12 +39,54 @@ pub(crate) fn parse_with_selection_default(text: &str, default_selection: bool) 
     )
 }
 
+fn strip_provenance_comment(text: &str) -> Result<(Option<serde_json::Map<String, Value>>, &str)> {
+    const PREFIX: &str = "<!-- modsync:metadata ";
+    let trimmed = text.trim_start_matches([' ', '\t', '\n']);
+    let Some(after_prefix) = trimmed.strip_prefix(PREFIX) else {
+        return Ok((None, text));
+    };
+    let end_idx = after_prefix
+        .find("-->")
+        .context("Unclosed modsync:metadata comment in Markdown header")?;
+    let json_text = after_prefix[..end_idx].trim();
+    let parsed: Value = serde_json::from_str(json_text)
+        .context("Malformed JSON in Markdown modsync:metadata comment")?;
+    ensure!(
+        parsed.is_object(),
+        "Markdown modsync:metadata comment must contain a JSON object"
+    );
+    let prov = crate::model::extract_provenance_map(&parsed);
+    let mut rest = &after_prefix[end_idx + 3..];
+    if let Some(stripped) = rest.strip_prefix("\n\n") {
+        rest = stripped;
+    } else if let Some(stripped) = rest.strip_prefix('\n') {
+        rest = stripped;
+    }
+    Ok((prov, rest))
+}
+
+fn apply_header_provenance(guide: &mut Guide, prov: Option<serde_json::Map<String, Value>>) {
+    let Some(prov) = prov else {
+        return;
+    };
+    let meta = guide
+        .metadata
+        .entry("metadata".into())
+        .or_insert_with(|| json!({}));
+    if let Some(obj) = meta.as_object_mut() {
+        for (k, v) in prov {
+            obj.entry(k).or_insert(v);
+        }
+    }
+}
+
 pub(crate) fn parse_with_yaml_budget(
     text: &str,
     default_selection: bool,
     yaml_budget: &mut crate::model::yaml::Budget,
 ) -> Result<Guide> {
-    let text = text.replace("\r\n", "\n");
+    let normalized = text.replace("\r\n", "\n");
+    let (header_provenance, text) = strip_provenance_comment(&normalized)?;
     // Preserve guides wrapped in fenced blocks, including documents with decorative headings.
     // Reject mixed executable/prose input rather than silently dropping either set of components.
     let mut structured = Guide::default();
@@ -70,6 +112,7 @@ pub(crate) fn parse_with_yaml_budget(
                 && !outside.to_ascii_lowercase().contains("<!--<<modsync>>"),
             "Mixed prose components and fenced instruction guides need separate documents"
         );
+        apply_header_provenance(&mut structured, header_provenance);
         return Ok(structured);
     }
     let mut sections = Vec::new();
@@ -229,6 +272,7 @@ pub(crate) fn parse_with_yaml_budget(
             .metadata
             .insert("epilogueContent".into(), text[end..].trim_start().into());
     }
+    apply_header_provenance(&mut guide, header_provenance);
     Ok(guide)
 }
 
