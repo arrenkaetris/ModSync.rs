@@ -7,7 +7,7 @@ the guide and on the ModSync.ts ref the workflow builds (MODSYNC_TS_REF, default
 feat/physical-install), so a moved ref can make ports.py block with
 review_manifest_hash_mismatch. Regenerate with a freshly built checkout of that ref:
 
-  git clone --branch <MODSYNC_TS_REF> https://github.com/arrenkaetris/ModSync.ts.git ts-ci-ref
+  git clone --branch <MODSYNC_TS_REF> https://github.com/<owner>/ModSync.ts.git ts-ci-ref
   (cd ts-ci-ref && pnpm install --frozen-lockfile && pnpm build)
   python3 tools/modsync-ci/gen_ts_review.py --source ts-ci-ref            # both games
   python3 tools/modsync-ci/gen_ts_review.py --source ts-ci-ref --check    # exit 1 when stale

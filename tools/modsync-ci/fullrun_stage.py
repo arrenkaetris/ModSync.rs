@@ -18,6 +18,7 @@ import fullrun_contract as contract
 import gui_diag
 import k1_widescreen_inputs
 import live_output
+import repo_identity
 
 HERE = Path(__file__).resolve().parent
 
@@ -45,9 +46,11 @@ def production_build_capability(engine, mode, output):
     artifact through the acquiring helper, then ports rechecks its source/bytes.
     Legacy, external-source and non-CI callers keep their original local build.
     """
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
     if (os.name != "posix" or not Path("/proc/self/fd").is_dir()
             or os.environ.get("GITHUB_ACTIONS") != "true"
-            or os.environ.get("GITHUB_REPOSITORY") != "bodencrouch/ModSync.rs"
+            or not repo_identity.SLUG_RE.fullmatch(repo)
+            or repo != repo_identity.resolve_engine_repository()
             or not os.environ.get("GITHUB_TOKEN")):
         return None
     import production_build

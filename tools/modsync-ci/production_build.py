@@ -22,7 +22,9 @@ import urllib.request
 import zipfile
 from datetime import datetime, timezone
 
-REPOSITORY = "bodencrouch/ModSync.rs"
+import repo_identity
+
+REPOSITORY = repo_identity.resolve_engine_repository()
 REFS = {"refs/heads/fix/fullrun-ci-credentials", "refs/heads/feat/ci-fullruns-testing", "refs/heads/main"}
 WORKFLOW = ".github/workflows/production-build.yml"
 FULLRUN_WORKFLOW = ".github/workflows/fullrun.yml"
@@ -31,6 +33,16 @@ MAX_BINARY = 256 * 1024 * 1024
 MAX_ZIP = MAX_BINARY + 16 * 1024 * 1024
 MAX_JSON = 12 * 1024 * 1024
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def expected_repository(environ=None):
+    env = os.environ if environ is None else environ
+    try:
+        return repo_identity.resolve_engine_repository(environ=env, root=ROOT)
+    except ValueError:
+        if REPOSITORY:
+            return REPOSITORY
+        raise
 
 
 def require(value, message):
@@ -72,7 +84,7 @@ def identity():
 def fullrun_execution(ident):
     """Original caller execution fields survive the consumer's source selector normalization."""
     reference = os.environ.get("GITHUB_WORKFLOW_REF", "")
-    prefix = REPOSITORY + "/" + FULLRUN_WORKFLOW + "@"
+    prefix = expected_repository() + "/" + FULLRUN_WORKFLOW + "@"
     if not reference.startswith(prefix):
         return None
     event = os.environ.get("GITHUB_EVENT_NAME", "")
@@ -87,7 +99,7 @@ def fullrun_execution(ident):
 
 
 def source_admitted(ident):
-    if ident.get("repository") != REPOSITORY or not re.fullmatch(r"[0-9a-f]{40}", ident.get("head_sha", "")):
+    if ident.get("repository") != expected_repository() or not re.fullmatch(r"[0-9a-f]{40}", ident.get("head_sha", "")):
         return False
     if fullrun_execution(ident) is None:
         return ident.get("ref") in REFS
@@ -155,7 +167,7 @@ def produce(args):
     caller = fullrun_execution(ident)
     if caller is None:
         require(os.environ["GITHUB_WORKFLOW_SHA"] == ident["head_sha"]
-                and os.environ["GITHUB_WORKFLOW_REF"] == REPOSITORY + "/" + WORKFLOW + "@" + ident["ref"],
+                and os.environ["GITHUB_WORKFLOW_REF"] == expected_repository() + "/" + WORKFLOW + "@" + ident["ref"],
                 "Producer workflow identity differs")
     else:
         require(caller["workflow_sha"] == os.environ["GITHUB_SHA"],
@@ -257,10 +269,11 @@ class ProducerAbsent(Exception):
 
 
 class API:
-    def __init__(self):
+    def __init__(self, repository=None):
         self.token = os.environ.get("GITHUB_TOKEN", "")
         require(self.token, "Scoped built-in token required for production build discovery")
-        self.base = "https://api.github.com/repos/" + REPOSITORY
+        self.repository = repository or expected_repository()
+        self.base = "https://api.github.com/repos/" + self.repository
         self.deadline = None
         self.identities = {}
 
@@ -306,8 +319,9 @@ def fresh(artifact):
 
 
 def fetch_once(api, ident, expected, mode):
+    repo_slug = expected_repository()
     repo = api.get("")
-    require(repo["full_name"] == REPOSITORY and str(repo["id"]) == os.environ["GITHUB_REPOSITORY_ID"]
+    require(repo["full_name"] == repo_slug and str(repo["id"]) == os.environ["GITHUB_REPOSITORY_ID"]
             and str(repo["owner"]["id"]) == os.environ["GITHUB_REPOSITORY_OWNER_ID"], "Repository API identity differs")
     caller = fullrun_execution(ident)
     if caller:
@@ -348,7 +362,7 @@ def fetch_once(api, ident, expected, mode):
                 and current.get("head_repository", {}).get("id") == repo["id"]
                 and current.get("head_branch") == ident["ref"].removeprefix("refs/heads/"),
                 "Producer attempt repository/source differs")
-        producer_execution = caller or {"workflow_ref": REPOSITORY + "/" + WORKFLOW + "@" + ident["ref"],
+        producer_execution = caller or {"workflow_ref": repo_slug + "/" + WORKFLOW + "@" + ident["ref"],
                                         "workflow_sha": ident["head_sha"], "event": run["event"]}
         name = artifact_name(mode, ident["head_sha"], run["id"], attempt)
         jobs = api.get(f"/actions/runs/{run['id']}/attempts/{attempt}/jobs?per_page=100")

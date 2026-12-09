@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+import repo_identity
+
 SPEC = importlib.util.spec_from_file_location("fullrun_contract", Path(__file__).with_name("fullrun_contract.py"))
 ci = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ci)
@@ -15,8 +17,14 @@ OWN = "a" * 40
 OTHER = "b" * 40
 
 def config(role):
-    return {"schema_version": 1, "role": role, "repository": "bodencrouch/ModSync.rs" if role == "engine" else "kolto-labs/mod-builds",
-            "engine_repository": "bodencrouch/ModSync.rs", "guide_repository": "kolto-labs/mod-builds", "counterpart_sha": OTHER}
+    engine_repo = repo_identity.resolve_engine_repository()
+    guide_repo = repo_identity.resolve_sibling_repository("mod-builds")
+    return {"schema_version": 1, "role": role, "repository": engine_repo if role == "engine" else guide_repo,
+            "engine_repository": engine_repo, "guide_repository": guide_repo, "counterpart_sha": OTHER}
+
+def dynamic_config(role):
+    return {"schema_version": 1, "role": role,
+            "engine_repo_name": "ModSync.rs", "guide_repo_name": "mod-builds", "counterpart_sha": OTHER}
 
 def report(mode="cli"):
     value = {"status": "installed", "implementation": "rust", "mode": mode, "partial": False,
@@ -73,6 +81,26 @@ class Plans(unittest.TestCase):
         c = config("engine")
         self.assertEqual(ci.plan(c, c["repository"], OWN, operation="check")["claim"], "workflow-contract-only")
         self.assertEqual(ci.plan(c, c["repository"], OWN, operation="install")["operation"], "install")
+    def test_dynamic_repo_name_config_works_for_any_owner(self):
+        for owner in ("alice", "acme-org"):
+            engine_plan = ci.plan(dynamic_config("engine"), f"{owner}/ModSync.rs", OWN, operation="full", event="push")
+            self.assertEqual(engine_plan["owner_repository"], f"{owner}/ModSync.rs")
+            self.assertEqual(engine_plan["engine_repository"], f"{owner}/ModSync.rs")
+            self.assertEqual(engine_plan["guide_repository"], f"{owner}/mod-builds")
+            self.assertEqual((engine_plan["engine_sha"], engine_plan["guide_sha"]), (OWN, OTHER))
+            guide_plan = ci.plan(dynamic_config("guides"), f"{owner}/mod-builds", OWN)
+            self.assertEqual(guide_plan["owner_repository"], f"{owner}/mod-builds")
+            self.assertEqual(guide_plan["engine_repository"], f"{owner}/ModSync.rs")
+            self.assertEqual(guide_plan["guide_repository"], f"{owner}/mod-builds")
+            self.assertEqual((guide_plan["engine_sha"], guide_plan["guide_sha"]), (OTHER, OWN))
+    def test_dynamic_repo_name_config_rejects_mismatches_and_untrusted_forks(self):
+        with self.assertRaisesRegex(ValueError, "owning repository"):
+            ci.plan(dynamic_config("engine"), "alice/other-repo", OWN)
+        with self.assertRaisesRegex(ValueError, "owning repository"):
+            ci.plan(dynamic_config("guides"), "alice/ModSync.rs", OWN)
+        with self.assertRaises(ValueError):
+            ci.plan(dynamic_config("engine"), "alice/ModSync.rs", OWN, operation="full",
+                    event="pull_request", trusted_pull_request=False)
 
 def _dummy_age_recipient():
     alphabet = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"

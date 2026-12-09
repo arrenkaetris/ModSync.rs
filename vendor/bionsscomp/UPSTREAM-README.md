@@ -99,7 +99,7 @@ pinned to a tag:
 
 ```toml
 [dependencies]
-bionsscomp = { git = "https://github.com/kolto-labs/odynsscomp.git", tag = "v1.0.0" }
+bionsscomp = { git = "https://github.com/bodencrouch/ModSync.rs.git", tag = "v1.0.0" }
 ```
 
 Cargo has to authenticate to reach a private repository. Over HTTPS that means
@@ -114,7 +114,7 @@ Over SSH instead, if the account has a key loaded:
 
 ```toml
 [dependencies]
-bionsscomp = { git = "ssh://git@github.com/kolto-labs/odynsscomp.git", tag = "v1.0.0" }
+bionsscomp = { git = "ssh://git@github.com/bodencrouch/ModSync.rs.git", tag = "v1.0.0" }
 ```
 
 If Cargo's built-in SSH client cannot authenticate but `git clone` can, hand the
@@ -138,7 +138,7 @@ A `[patch]` entry keeps the git dependency in `Cargo.toml` while building
 against a local checkout:
 
 ```toml
-[patch."ssh://git@github.com/kolto-labs/odynsscomp.git"]
+[patch."ssh://git@github.com/bodencrouch/ModSync.rs.git"]
 bionsscomp = { path = "../bionsscomp/crates/bionsscomp" }
 ```
 

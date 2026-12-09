@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 import yaml
 import fullrun_contract
+import repo_identity
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -76,6 +77,11 @@ class WorkflowGraph(unittest.TestCase):
         config = json.loads((ROOT / ".github/fullrun.json").read_text())
         self.assertRegex(config["counterpart_sha"], r"^[0-9a-f]{40}$")
         self.assertIn(config["role"], ("engine", "guides"))
+        self.assertEqual(config["engine_repo_name"], "ModSync.rs")
+        self.assertEqual(config["guide_repo_name"], "mod-builds")
+        planned = fullrun_contract.plan(config, "example-org/ModSync.rs", "a" * 40)
+        self.assertEqual(planned["engine_repository"], "example-org/ModSync.rs")
+        self.assertEqual(planned["guide_repository"], "example-org/mod-builds")
     def test_event_defaults_bind_trusted_pr_heads_and_keep_pushes_quick(self):
         main = yaml.load((ROOT / ".github/workflows/fullrun.yml").read_text(), Loader=yaml.BaseLoader)
         step = next(s for s in main["jobs"]["plan"]["steps"] if s.get("id") == "request")
@@ -88,7 +94,7 @@ class WorkflowGraph(unittest.TestCase):
                 ("workflow_dispatch", "full", "feature", "full", "minimal"),
                 ("workflow_dispatch", "install", "feature", "install", "minimal"),
                 ("workflow_dispatch", "check", "feature", "check", "minimal")):
-            repository = "bodencrouch/ModSync.rs"
+            repository = repo_identity.resolve_engine_repository()
             context = {"github.event_name": event, "github.repository": repository,
                        "github.event.pull_request.head.repo.full_name": repository,
                        "inputs.operation": requested,
@@ -128,7 +134,7 @@ class WorkflowGraph(unittest.TestCase):
             self.assertEqual(policy["install_profile"], "exhaustive")
             self.assertTrue(policy["release_candidate"])
         with self.assertRaises(ValueError):
-            fullrun_contract.plan(config, config["repository"], "a" * 40, operation="full",
+            fullrun_contract.plan(config, repo_identity.resolve_engine_repository(), "a" * 40, operation="full",
                                   event="pull_request", trusted_pull_request=False)
 
     def test_quick_push_uses_one_runner_and_new_runs_cancel_prior_same_branch(self):

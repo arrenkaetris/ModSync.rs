@@ -1,8 +1,8 @@
 # Vendored bionsscomp production snapshot
 
-- Canonical repository: https://github.com/kolto-labs/odynsscomp
+- Canonical repository: https://github.com/bodencrouch/ModSync.rs
 - Original source pin: `00c53a90ba1c2ed9085f896e37d0c053b4fecc52`.
-- Reviewed snapshot inventory: `PROVENANCE.json`, SHA-256 `5832ae40762a74f46f091a08068f90f1e0da567d06e02cc81d1f268dc2b633da`.
+- Reviewed snapshot inventory: `PROVENANCE.json`, SHA-256 `55f47db7ef40a53409c980336b8ce48b8fcb652cdddc6bed7b9a58426254b0c3`.
 - Production Rust closure: 12 files; every reviewed-source and vendored-file SHA-256 is recorded in that inventory.
 
 This snapshot includes the locally reviewed strict virtual NSS compilation work. It permits one reproducible ModSync batch without publishing dependency revisions first. It does not claim the modified source is already published at the original pin.

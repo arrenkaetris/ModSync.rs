@@ -1,7 +1,7 @@
 # Full Markdown parser and synthetic engine proof
 
 `prove_synthetic_full_build.py` runs the production CLI against the actual public
-`kolto-labs/mod-builds` `content/k1/full.md` and `content/k2/full.md`. The three
+`bodencrouch/mod-builds` `content/k1/full.md` and `content/k2/full.md`. The three
 manual `synthetic-full-cli-{linux,windows,macos}.yml` workflows build only the
 production library and CLI, record both source commits, and retain evidence even
 on failure. No Rust tests or custom Rust harnesses are built or run.

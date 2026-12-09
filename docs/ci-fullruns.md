@@ -59,7 +59,7 @@ The stage workflows are reusable **inside this repository**. The operator entry 
 
 Every secret and variable used by these workflows is declared optional (`required: false` on every `workflow_call` secret) and may be defined at **Organization scope** (with the target repository allowed in the organization's access policy), **Repository scope**, or both. GitHub Actions resolves identical names natively as **Environment > Repository > Organization**, so a repository-specific definition always takes priority over an organization-wide definition.
 
-* Note that GitHub organization-level secrets and variables only exist on GitHub Organization accounts (such as `kolto-labs`), not personal user accounts (such as `bodencrouch`).
+* Note that GitHub organization-level secrets and variables only exist on GitHub Organization accounts, not personal user accounts (such as `bodencrouch`).
 * For dual-kind settings that workflows accept as either a variable or a secret (`DIAGNOSTICS_ENCRYPTION_RECIPIENT`, `MOD_CACHE_S3_ENDPOINT`, `MOD_CACHE_BUCKET`, `GAME_SEED_SHA256_K1/K2`), define overrides in the same store (both Variable or both Secret) across org and repo so repository scope always overrides organization scope cleanly.
 * `seed` deliberately runs inside the `mod-cache-seed` environment, which can hold environment-specific overrides over both repository and organization defaults.
 

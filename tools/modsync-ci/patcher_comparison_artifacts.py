@@ -26,7 +26,7 @@ import zipfile
 from artstore_client import ArtifactError, ArtifactsClient
 import evidence_receipt
 import patcher_comparison as comparison
-from production_build import API, REPOSITORY
+from production_build import API, REPOSITORY, expected_repository
 import seal
 
 
@@ -41,7 +41,8 @@ require = comparison.require
 
 
 def expected_identity(environment):
-    require(environment.get("GITHUB_REPOSITORY") == REPOSITORY, "Comparison requires its owning repository")
+    repo_slug = expected_repository(environment)
+    require(environment.get("GITHUB_REPOSITORY") == repo_slug, "Comparison requires its owning repository")
     require(environment.get("GITHUB_TOKEN"), "Built-in Actions token is required")
     key = environment.get("ARTIFACT_SEAL_KEY", "")
     if key:
@@ -54,15 +55,16 @@ def expected_identity(environment):
     require(all(re.fullmatch(r"[1-9][0-9]*", environment.get(field, "")) is not None
                 for field in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_REPOSITORY_ID",
                               "GITHUB_REPOSITORY_OWNER_ID")), "Missing Actions run/repository identity")
-    require(value["workflow_ref"] == REPOSITORY + "/" + WORKFLOW + "@" + value["ref"],
+    require(value["workflow_ref"] == repo_slug + "/" + WORKFLOW + "@" + value["ref"],
             "Unexpected workflow execution reference")
     value["job"] = "install"
     return value, source
 
 
 def validate_run(api, expected, source, environment):
+    repo_slug = expected_repository(environment)
     repository = api.get("")
-    require(repository.get("full_name") == REPOSITORY
+    require(repository.get("full_name") == repo_slug
             and str(repository.get("id")) == environment["GITHUB_REPOSITORY_ID"]
             and str((repository.get("owner") or {}).get("id")) == environment["GITHUB_REPOSITORY_OWNER_ID"],
             "Repository API identity differs")
@@ -386,7 +388,7 @@ def main():
         api = API()
         repository, _ = validate_run(api, expected, source, os.environ)
         artifacts = selected_artifacts(api, repository, expected, source, args.game, modes)
-        client = ArtifactsClient(REPOSITORY, os.environ["GITHUB_TOKEN"])
+        client = ArtifactsClient(expected_repository(os.environ), os.environ["GITHUB_TOKEN"])
         receipts, retained = [], []
         for backend, mode, artifact in artifacts:
             cell = work / f"{backend}-{mode}"

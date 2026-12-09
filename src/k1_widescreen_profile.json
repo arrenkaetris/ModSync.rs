@@ -1163,7 +1163,7 @@
   "uniws_vendor_output_equivalence_proven": true,
   "uniws_vendor_witness": {
     "scope": "exact-fixed-editable-input-and-1920x1080-1024-interface-movies-on-UniWS-stage-only",
-    "repository": "kolto-labs/ModSync.rs",
+    "repository": "bodencrouch/ModSync.rs",
     "workflow_run_id": 43673160202,
     "run_attempt": 1,
     "workflow_head": "b80dc4adaddb4af89bf59b83359c76075cc439f3",

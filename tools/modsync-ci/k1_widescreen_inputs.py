@@ -24,13 +24,14 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import cache
+import repo_identity
 
 PROFILE_SHA256 = "5828e338a0f06e65f5ff9b0a019f64221d7090ad40d6362f397f5905609ad2e4"
 GALAXY_PROFILE_SHA256 = "76794533372b440b9b804a3afac5a3909e1e323da3479bab165ffdfe664167b7"
 GUIDE_SHA256 = "44067788c6cb7a83b38d468817f273ce5cc901cd5e000c0f9ff65f8af15fc6ed"
 PLAN_SHA256 = "1b402ba085625c4863795069eaacaef0f53e8ea7179e56a5bd150d88eb9c0a74"
 PROFILE_ID = "k1-1920x1080-1024-interface-letterbox-off-movies-on-v1"
-REPOSITORY = "bodencrouch/ModSync.rs"
+REPOSITORY = repo_identity.resolve_engine_repository()
 MAX_INPUT = 8 * 1024 * 1024
 MAX_HTML = 2 * 1024 * 1024
 CHUNK = 65536

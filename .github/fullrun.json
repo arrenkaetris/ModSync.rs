@@ -1,12 +1,7 @@
 {
   "schema_version": 1,
-  "repository": "bodencrouch/ModSync.rs",
   "role": "engine",
-  "engine_repository": "bodencrouch/ModSync.rs",
-  "guide_repository": "kolto-labs/mod-builds",
-  "counterpart_sha": "67dc5fd8da6abde324c51d32eee3d04687070dd6",
-  "toolkit_origin": {
-    "repository": "kolto-labs/odyssey-ci",
-    "revision": "1bbca57afc74c102bce6075cd40da205f98959e3"
-  }
+  "engine_repo_name": "ModSync.rs",
+  "guide_repo_name": "mod-builds",
+  "counterpart_sha": "67dc5fd8da6abde324c51d32eee3d04687070dd6"
 }

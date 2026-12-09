@@ -1,10 +1,10 @@
 {
-  "repository": "https://github.com/kolto-labs/OdyPatcher",
+  "repository": "https://github.com/bodencrouch/ModSync.rs",
   "upstream_commit": "9b9ee8d1d25e2e97c87df4521a13965ced1e0b3f",
   "crate": "odypatcher",
   "policy_version": 1,
   "reviewed_manifest_sha256": "53198e17543a8cabcd3ddec51ed645aa8e74c927e1873d46c5526cbadf625771",
-  "vendored_manifest_sha256": "b4864e782f7f6e8d5907009f81f6434c9c456fa3a59dd4b330c13a0d5731d112",
+  "vendored_manifest_sha256": "4c4316469bf6bd6f7b955cd8878769f93c3ba13196ae4a7b6924d196b51152ac",
   "source_files": [
     {
       "path": "src/cli/direct.rs",
@@ -323,7 +323,7 @@
       "path": "src/ui/browse.rs",
       "upstream_sha256": "2e196afb3f4727acde2f9be2be0859f38e519195d1335b989edfcf3342de5676",
       "reviewed_sha256": "2e196afb3f4727acde2f9be2be0859f38e519195d1335b989edfcf3342de5676",
-      "vendored_sha256": "c7ecd90becb2a6557eefe388b851083b9591c151e0c283bab7af93fb1145d273",
+      "vendored_sha256": "7dfb8b0f3408fdb23336756a03acdbb03acc984ff32344fc2211e2e7873f7e77",
       "omitted_trailing_test_modules": 1,
       "production_eof_whitespace_normalized": true
     },
@@ -331,7 +331,7 @@
       "path": "src/ui/classic.rs",
       "upstream_sha256": "9b7faeb50ae33f79bb62833228983cffd547d720a5cb5b53540a59271506dac7",
       "reviewed_sha256": "9b7faeb50ae33f79bb62833228983cffd547d720a5cb5b53540a59271506dac7",
-      "vendored_sha256": "9b7faeb50ae33f79bb62833228983cffd547d720a5cb5b53540a59271506dac7",
+      "vendored_sha256": "ebebb46472e8bc2c7d71f5b21fb5ae45f939d1ce15d3318e246b8c1fa0031af4",
       "omitted_trailing_test_modules": 0
     },
     {

@@ -1,8 +1,8 @@
 # Vendored odypatcher production snapshot
 
-- Canonical repository: https://github.com/kolto-labs/OdyPatcher
+- Canonical repository: https://github.com/bodencrouch/ModSync.rs
 - Original source pin: `9b9ee8d1d25e2e97c87df4521a13965ced1e0b3f`.
-- Reviewed snapshot inventory: `PROVENANCE.json`, SHA-256 `6cb7c8645f3add0d51402938f4012173d0bd082f52fb2874d3b6c5ba9a7b3ed2`.
+- Reviewed snapshot inventory: `PROVENANCE.json`, SHA-256 `ae7f2593c842ffb51ac7be79685a8585845021fed87f32e18571e4eba1a73427`.
 - Production Rust closure: 43 files; every reviewed-source and vendored-file SHA-256 is recorded in that inventory.
 
 This snapshot includes the locally reviewed strict virtual NSS compilation work. It permits one reproducible ModSync batch without publishing dependency revisions first. It does not claim the modified source is already published at the original pin.

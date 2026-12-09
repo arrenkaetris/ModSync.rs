@@ -227,9 +227,7 @@ impl App {
                             |ui| {
                                 ui.vertical_centered(|ui| {
                                     if self.author_tag_shown {
-                                        ui.small(
-                                            egui::RichText::new("Maintained by Kolto Labs").weak(),
-                                        );
+                                        ui.small(egui::RichText::new("OdyPatcher").weak());
                                     }
                                     ui.small(
                                         egui::RichText::new(format!(

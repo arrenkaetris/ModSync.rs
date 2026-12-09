@@ -4033,7 +4033,7 @@ def consume_verified_build(fd, source, mode, private, report):
         "receipt_shape_differs")
     require(type(receipt["schema"]) is int and receipt["schema"] == 1
             and receipt["status"] == "verified" and receipt["mode"] == mode
-            and receipt["repository"] == production_build.REPOSITORY
+            and receipt["repository"] == production_build.expected_repository()
             and isinstance(receipt["head_sha"], str)
             and re.fullmatch(r"[0-9a-f]{40}", receipt["head_sha"]), "identity_differs")
     for key in ("binary_sha256", "artifact_zip_sha256"):

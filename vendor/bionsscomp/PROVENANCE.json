@@ -1,5 +1,5 @@
 {
-  "repository": "https://github.com/kolto-labs/odynsscomp",
+  "repository": "https://github.com/bodencrouch/ModSync.rs",
   "upstream_commit": "00c53a90ba1c2ed9085f896e37d0c053b4fecc52",
   "crate": "bionsscomp",
   "policy_version": 2,
@@ -103,7 +103,7 @@
   ],
   "license_files": {
     "LICENSE": "8486a10c4393cee1c25392769ddd3b2d6c242d6ec7928e1414efff7dfb2f07ef",
-    "NOTICE": "6073cdb81fcbad9bbda430cb9aab9af94342ca089584bc05653f009eb5d94d7b"
+    "NOTICE": "4febf6ab69ab51083732f46b7a6522fc947fc779ba77b54c2174d9a2a26b3d14"
   },
   "production_formatting": "Rustfmt edition 2021 after trailing cfg(test) module omission; formatting changes from the stripped production prefix are trailing EOF whitespace only.",
   "policy_v2_source_bound_basis": "Original pinned K1 source/include members are 100960 and 99789 bytes; per-member 128 KiB with unchanged 1 MiB total namespace. Expression segments allow 192 tokens; recursion remains 256. Other token, AST, work and output ceilings are unchanged.",

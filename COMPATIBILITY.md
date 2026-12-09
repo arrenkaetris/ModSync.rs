@@ -4840,7 +4840,7 @@ accept the reference's inert `--ignore-errors` flag; it does not relax install o
 validation safety gates. These changes passed independent source review.
 
 The [synthetic runner proof](tools/SYNTHETIC_FULL_BUILD.md) reads the pinned public
-`kolto-labs/mod-builds` K1/TSL `full.md` corpus, records parser/review gaps and
+`bodencrouch/mod-builds` K1/TSL `full.md` corpus, records parser/review gaps and
 projects supported action families onto original synthetic payloads. CLI and
 native GUI have separate manual workflows for Linux, Windows and macOS. Source
 corpus parsing, derived synthetic installs, and actual game/backend parity are
@@ -5518,7 +5518,7 @@ The comparison exporter verifies committed production Store boundaries and recor
 Checkpoint ancestry validation streams full documents into a compact authenticated index. Selected documents are freshly checked against their complete digest, session identity and unchanged HEAD. Per-document bounds and all ancestry, definition-prefix, backend, finalization and lineage checks remain enforced. The aggregate validation budget supports full-guide histories above the former 256 MiB ceiling. The production `checkpoint export-history` command authenticates all finalized lineage boundaries and verifies each distinct content object once, then publishes a bounded file-backed index after checking unchanged session and HEAD identities. Comparison export uses this command instead of launching repeated whole-inventory verification. Actual full-guide coverage remains subject to the hosted installation gate.
 ### OdyPatcher source boundary and explicit executable selection
 
-OdyPatcher is maintained in `kolto-labs/OdyPatcher` at revision
+OdyPatcher is vendored in `vendor/odypatcher` from revision
 `9b9ee8d1d25e2e97c87df4521a13965ced1e0b3f`. The build links the reviewed
 production snapshot of that revision in `vendor/odypatcher`, whose source hashes
 are recorded in its `PROVENANCE.json`. ModSync owns the shared engine adapter, payload preparation and validation
@@ -5549,4 +5549,4 @@ invalid executable format, denied process trust, nonzero child exit and absent
 fresh install logs were rejected. Source payload hashes remained intact.
 HoloPatcher/KPatcher argument adapters were exercised with the compatible pinned
 OdyPatcher CLI. Commands, output excerpts and production-check results accompany
-[PR #108](https://github.com/kolto-labs/ModSync.rs/pull/108).
+the OdyPatcher integration review.

@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "defaults": {
+    "normalize_all_top_level_dirs": true,
+    "canonical_dirs": [],
+    "archive_dirs": ["modules"],
+    "override_dirs": ["override"],
+    "data_dirs": ["data"],
+    "lowercased_trees": ["modules", "override"],
+    "protected_patterns": ["chitin.key", "dialog.tlk", "swkotor*.exe", "swkotor*.ini"],
+    "required_files": [],
+    "executable_patterns": [],
+    "inspect_files": ["chitin.key", "dialog.tlk"],
+    "strip_dirs": ["steamapps"],
+    "strip_extensions": [".bik"],
+    "module_archive_patterns": ["*.rim"],
+    "survey_buckets": [
+      {
+        "key": "rim",
+        "label": "modules *.rim (no _s)",
+        "role": "archive",
+        "include_patterns": ["*.rim"],
+        "exclude_patterns": ["*_s.rim"],
+        "recursive": false
+      },
+      {
+        "key": "rim_s",
+        "label": "modules *_s.rim",
+        "role": "archive",
+        "include_patterns": ["*_s.rim"],
+        "exclude_patterns": [],
+        "recursive": false
+      },
+      {
+        "key": "mod",
+        "label": "modules *.mod",
+        "role": "archive",
+        "include_patterns": ["*.mod"],
+        "exclude_patterns": [],
+        "recursive": false
+      },
+      {
+        "key": "dlg_erf",
+        "label": "modules *_dlg.erf",
+        "role": "archive",
+        "include_patterns": ["*_dlg.erf"],
+        "exclude_patterns": [],
+        "recursive": false
+      },
+      {
+        "key": "modules_all",
+        "label": "modules all files",
+        "role": "archive",
+        "include_patterns": ["*"],
+        "exclude_patterns": [],
+        "recursive": false
+      },
+      {
+        "key": "override_files",
+        "label": "override files (recursive)",
+        "role": "override",
+        "include_patterns": ["*"],
+        "exclude_patterns": [],
+        "recursive": true
+      },
+      {
+        "key": "bif",
+        "label": "data *.bif",
+        "role": "data",
+        "include_patterns": ["*.bif"],
+        "exclude_patterns": [],
+        "recursive": false
+      }
+    ],
+    "launcher_manifest": {
+      "dir": "steamapps",
+      "glob": "appmanifest_*.acf",
+      "fields": ["StateFlags", "buildid", "SizeOnDisk"]
+    },
+    "cache_prefix": "baseline"
+  },
+  "games": {
+    "k1": {
+      "executable_patterns": ["swkotor.exe"],
+      "required_files": ["chitin.key", "dialog.tlk", "swkotor.exe"]
+    },
+    "k2": {
+      "executable_patterns": ["swkotor2.exe"],
+      "required_files": ["chitin.key", "dialog.tlk", "swkotor2.exe"]
+    }
+  }
+}

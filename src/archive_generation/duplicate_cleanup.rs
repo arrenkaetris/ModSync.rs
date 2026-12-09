@@ -116,7 +116,7 @@ fn pending(original: Component) -> Result<Component> {
         BINDING.into(),
         json!({"Schema":1,"Policy":POLICY,
         "OriginalComponent":provenance,"SourceKind":"compiled-original-guide-directions",
-        "ScriptSourceRepository":"kolto-labs/mod-builds","ScriptSourceRevision":"67dc5fd8da6abde324c51d32eee3d04687070dd6",
+        "ScriptSourceRepository":"bodencrouch/mod-builds","ScriptSourceRevision":"67dc5fd8da6abde324c51d32eee3d04687070dd6",
         "OriginalScriptSha256":if result.guid == K1 {"45f64de636afb66da699d706a0885f070f80d4690d87f3198192f3f4508027b5"} else {"2ad21e47a0b193ca5b8b0dde8f5ddc23799d6459be7ab2aae644e78abff8fc52"},
         "Semantics":"guide-authorized deletion; recursive same-directory matches; Windows case-insensitive resource names; recovery through component checkpoint",
         "Execution":"in-process-VFS-and-checkpoint-delete-only-no-external-script"}),

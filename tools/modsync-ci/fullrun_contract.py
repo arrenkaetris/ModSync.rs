@@ -37,13 +37,25 @@ def plan(config, execution_repository, own_sha, counterpart_sha="", operation="c
          game="both", mode="both", write_cache=False, event="workflow_dispatch", trusted_pull_request=False):
     if config.get("schema_version") != 1 or config.get("role") not in ("engine", "guides"):
         raise ValueError("unsupported repository-owned CI configuration")
-    owner = repository(config["repository"])
-    if repository(execution_repository).lower() != owner.lower():
-        raise ValueError("this CI variant must execute in its owning repository")
+    exec_repo = repository(execution_repository)
+    exec_owner, exec_name = exec_repo.split("/", 1)
+    if "repository" in config:
+        owner = repository(config["repository"])
+        if exec_repo.lower() != owner.lower():
+            raise ValueError("this CI variant must execute in its owning repository")
+    else:
+        if "engine_repo_name" not in config or "guide_repo_name" not in config:
+            raise ValueError("unsupported repository-owned CI configuration")
+        expected_own_name = config["engine_repo_name"] if config["role"] == "engine" else config["guide_repo_name"]
+        if not isinstance(expected_own_name, str) or exec_name.lower() != expected_own_name.lower():
+            raise ValueError("this CI variant must execute in its owning repository")
+        owner = exec_repo
     own_sha = exact_sha(own_sha)
     counterpart_sha = exact_sha(counterpart_sha or config["counterpart_sha"])
-    engine_repo = repository(config["engine_repository"])
-    guide_repo = repository(config["guide_repository"])
+    engine_repo = (repository(config["engine_repository"]) if "engine_repository" in config
+                   else repository(f"{exec_owner}/{config['engine_repo_name']}"))
+    guide_repo = (repository(config["guide_repository"]) if "guide_repository" in config
+                  else repository(f"{exec_owner}/{config['guide_repo_name']}"))
     if operation not in OPERATIONS or game not in ("both", "k1", "k2") or mode not in ("both", "cli", "gui"):
         raise ValueError("unsupported operation, game or mode")
     if type(write_cache) is not bool:
