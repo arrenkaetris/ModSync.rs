@@ -244,6 +244,7 @@ impl App {
         self.wizard = (!guide.components.is_empty()).then(|| modsync::wizard::Wizard::new(&guide));
         self.utility = false;
         self.guide = Some(guide);
+        self.guide_digest_cache = None;
         self.selected = 0;
         self.page = 0;
         self.start_pending_nxm_if_ready();

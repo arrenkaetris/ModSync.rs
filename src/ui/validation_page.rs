@@ -68,6 +68,12 @@ impl State {
     pub fn accepts(&self, run: u64) -> bool {
         self.run == run && self.active
     }
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+    pub fn status_text(&self) -> &str {
+        &self.view.status
+    }
     pub fn invalidate(&mut self) {
         let run = self.run;
         *self = Self {
@@ -277,12 +283,14 @@ impl App {
             ui.add_enabled_ui(!busy, |ui| self.external_program_trust_control(ui));
             let compact = width < 560.0;
             ui.horizontal_wrapped(|ui| {
+                use super::automation::ResponseExt as _;
                 ui.spacing_mut().button_padding = egui::vec2(16.0, 10.0);
                 run = ui
                     .add_enabled(
                         !busy && selected > 0,
                         egui::Button::new("🔍 Run Validation"),
                     )
+                    .auto_id("validation.run", "Run Validation")
                     .on_disabled_hover_text(if busy {
                         "Wait for the active operation or FOMOD prompt to finish."
                     } else {
@@ -297,6 +305,7 @@ impl App {
                         !busy && selected > 0 && self.install_review_ready(),
                         egui::Button::new("Install selected mods"),
                     )
+                    .auto_id("validation.install_selected", "Install selected mods")
                     .on_disabled_hover_text(
                         "Finish downloads and FOMOD choices, then run successful validation before installing.",
                     )

@@ -146,6 +146,7 @@ impl App {
         self.selection_panel.auto = auto;
         self.selection_panel.cancelled_on_leave = false;
         let cancelled = self.selection_panel.cancelled.clone();
+        let repaint = self.repaint.clone();
         self.selection_panel.status = "Checking local archives and required dependencies…".into();
         self.selection_panel.worker = Some(std::thread::spawn(move || {
             let result = std::panic::catch_unwind(|| -> Result<_> {
@@ -190,6 +191,9 @@ impl App {
                     "Archive selection inspection stopped unexpectedly"
                 ))
             });
+            if let Some(ctx) = repaint {
+                ctx.request_repaint();
+            }
             Finished { stamp, result }
         }));
     }

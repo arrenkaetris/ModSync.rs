@@ -41,7 +41,9 @@ define_class!(
                 if value.length() > 8192 { return false; }
                 let text = value.to_string();
                 if text.is_empty() || text.len() > 8192 || crate::protocol::parse(&text).is_err() { return false; }
-                self.ivars().sender.try_send(text).is_ok()
+                let accepted = self.ivars().sender.try_send(text).is_ok();
+                if accepted { crate::single_instance::wake_delivery(); }
+                accepted
             })).unwrap_or(false);
             let error = NSAppleEventDescriptor::descriptorWithInt32(if accepted { 0 } else { -1708 });
             // Acknowledgement means validated and queued, not downloaded/installed.

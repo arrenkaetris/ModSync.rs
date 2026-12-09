@@ -16,6 +16,7 @@ use std::{
 #[derive(Default)]
 pub(super) struct State {
     open: bool,
+    shown: bool,
     permissions: bool,
     mods: bool,
     subtree: String,
@@ -107,6 +108,7 @@ impl App {
         }
         self.maintenance.permissions = permissions;
         self.maintenance.open = true;
+        self.maintenance.shown = false;
         self.maintenance.focus_cancel = true;
         self.maintenance.check_status = true;
     }
@@ -411,64 +413,76 @@ impl App {
             || self.sharing_continuation.is_some()
             || self.sharing.closing
             || self.fomod_pending();
+        let was_shown = self.maintenance.shown;
         let mut work = None;
         let mut close = false;
-        egui::Modal::new(egui::Id::new("maintenance_dialog")).show(ctx, |ui| {
-            ui.set_max_width(760.0);
-            ui.heading(if self.maintenance.permissions { "Fix file/folder permissions" } else { "Fix filesystem case sensitivity" });
-            ui.label(if self.maintenance.permissions {
-                "Make the selected subtree usable by its current owner. Ownership takeover and unsupported ACL repairs are refused; no Everyone Full Control or chmod 777 is applied."
-            } else {
-                "Preview ASCII lowercase names inside the selected subtree. Collisions stop the operation; the selected root's own name stays unchanged."
-            });
-            ui.label(format!("Game root: {}\nMod root: {}", self.game, self.mods));
-            ui.add_enabled_ui(!busy, |ui| {
-                let mut changed = false;
-                ui.horizontal(|ui| {
-                    changed |= ui.selectable_value(&mut self.maintenance.mods, false, "Game directory").changed();
-                    changed |= ui.selectable_value(&mut self.maintenance.mods, true, "Mod directory").changed();
+        let response = super::automation::with_modal("maintenance_dialog", || {
+            use super::automation::ResponseExt as _;
+            egui::Modal::new(egui::Id::new("maintenance_dialog")).show(ctx, |ui| {
+                ui.set_max_width(760.0);
+                ui.heading(if self.maintenance.permissions { "Fix file/folder permissions" } else { "Fix filesystem case sensitivity" });
+                ui.label(if self.maintenance.permissions {
+                    "Make the selected subtree usable by its current owner. Ownership takeover and unsupported ACL repairs are refused; no Everyone Full Control or chmod 777 is applied."
+                } else {
+                    "Preview ASCII lowercase names inside the selected subtree. Collisions stop the operation; the selected root's own name stays unchanged."
                 });
-                ui.label("Relative subtree (empty selects the configured root):");
-                changed |= ui.text_edit_singleline(&mut self.maintenance.subtree).changed();
-                if changed { self.maintenance.preview = None; }
-            });
-            ui.label("Create and inspect a preview before applying. These tools do not create installation receipts.");
-            if !self.maintenance.error.is_empty() { ui.colored_label(egui::Color32::RED, &self.maintenance.error); }
-            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| { ui.monospace(&self.maintenance.text); });
-            ui.horizontal(|ui| {
-                let cancel = ui.button(if busy { "Cancel operation" } else { "Cancel" });
-                if self.maintenance.focus_cancel { cancel.request_focus(); self.maintenance.focus_cancel = false; }
-                if cancel.clicked() {
-                    if let Some(flag) = &self.maintenance.cancelled { flag.store(true, Ordering::Release); }
-                    else if matches!(self.sharing_continuation, Some(SharingContinuation::Maintenance(_))) {
-                        self.sharing_continuation = None;
-                        self.maintenance.error = "Maintenance cancelled before mutation. Sharing remains paused.".into();
-                    } else if !busy { close = true; }
-                }
-                if ui.add_enabled(!busy, egui::Button::new("Refresh status")).clicked() { work = Some(Work::Status); }
-                if ui.add_enabled(!busy && !self.maintenance.recovery_pending(), egui::Button::new("Create preview")).clicked() { work = Some(Work::Preview); }
-                let ready = !busy && !self.maintenance.recovery_pending()
-                    && self.maintenance.preview_context == self.input_stamp
-                    && self.maintenance.preview.is_some()
-                    && self.maintenance.status_context == self.input_stamp
-                    && self.maintenance.status.is_some();
-                if ui.add_enabled(ready, egui::Button::new("Apply reviewed preview")).clicked()
-                    && let Some(preview) = &self.maintenance.preview {
-                    work = Some(Work::Apply(preview.digest.clone()));
-                }
-            });
-            if let Some(status) = &self.maintenance.status
-                && status.pending {
-                    ui.colored_label(egui::Color32::RED, "Pending maintenance fences further writes. Recover this operation first.");
-                    if ui.add_enabled(!busy && self.maintenance.status_context == self.input_stamp && status.digest.is_some(), egui::Button::new("Recover pending operation")).clicked()
-                        && let Some(digest) = &status.digest {
-                        work = Some(Work::Recover(digest.clone()));
+                ui.label(format!("Game root: {}\nMod root: {}", self.game, self.mods));
+                ui.add_enabled_ui(!busy, |ui| {
+                    let mut changed = false;
+                    ui.horizontal_wrapped(|ui| {
+                        changed |= ui.selectable_value(&mut self.maintenance.mods, false, "Game directory").changed();
+                        changed |= ui.selectable_value(&mut self.maintenance.mods, true, "Mod directory").changed();
+                    });
+                    ui.label("Relative subtree (empty selects the configured root):");
+                    changed |= ui.text_edit_singleline(&mut self.maintenance.subtree).changed();
+                    if changed { self.maintenance.preview = None; }
+                });
+                ui.label("Create and inspect a preview before applying. These tools do not create installation receipts.");
+                if !self.maintenance.error.is_empty() { ui.colored_label(egui::Color32::RED, &self.maintenance.error); }
+                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| { ui.monospace(&self.maintenance.text); });
+                ui.horizontal_wrapped(|ui| {
+                    let cancel_label = if busy { "Cancel operation" } else { "Cancel" };
+                    let cancel = ui
+                        .button(cancel_label)
+                        .auto_id("modal.maintenance.cancel", cancel_label);
+                    if self.maintenance.focus_cancel { cancel.request_focus(); self.maintenance.focus_cancel = false; }
+                    if cancel.clicked() {
+                        if let Some(flag) = &self.maintenance.cancelled { flag.store(true, Ordering::Release); }
+                        else if matches!(self.sharing_continuation, Some(SharingContinuation::Maintenance(_))) {
+                            self.sharing_continuation = None;
+                            self.maintenance.error = "Maintenance cancelled before mutation. Sharing remains paused.".into();
+                        } else if !busy { close = true; }
                     }
-            }
-            if busy { ui.spinner(); ui.label("The owned worker finishes cleanup before another action or window close."); }
+                    if ui.add_enabled(!busy, egui::Button::new("Refresh status")).auto_id("modal.maintenance.refresh", "Refresh status").clicked() { work = Some(Work::Status); }
+                    if ui.add_enabled(!busy && !self.maintenance.recovery_pending(), egui::Button::new("Create preview")).auto_id("modal.maintenance.preview", "Create preview").clicked() { work = Some(Work::Preview); }
+                    let ready = !busy && !self.maintenance.recovery_pending()
+                        && self.maintenance.preview_context == self.input_stamp
+                        && self.maintenance.preview.is_some()
+                        && self.maintenance.status_context == self.input_stamp
+                        && self.maintenance.status.is_some();
+                    if ui.add_enabled(ready, egui::Button::new("Apply reviewed preview")).auto_id("modal.maintenance.apply", "Apply reviewed preview").clicked()
+                        && let Some(preview) = &self.maintenance.preview {
+                        work = Some(Work::Apply(preview.digest.clone()));
+                    }
+                });
+                if let Some(status) = &self.maintenance.status
+                    && status.pending {
+                        ui.colored_label(egui::Color32::RED, "Pending maintenance fences further writes. Recover this operation first.");
+                        if ui.add_enabled(!busy && self.maintenance.status_context == self.input_stamp && status.digest.is_some(), egui::Button::new("Recover pending operation")).clicked()
+                            && let Some(digest) = &status.digest {
+                            work = Some(Work::Recover(digest.clone()));
+                        }
+                }
+                if busy { ui.spinner(); ui.label("The owned worker finishes cleanup before another action or window close."); }
+            })
         });
+        self.maintenance.shown = true;
+        if !busy && was_shown && response.should_close() {
+            close = true;
+        }
         if close {
             self.maintenance.open = false;
+            self.maintenance.shown = false;
         }
         if !busy && self.maintenance.check_status {
             self.maintenance.check_status = false;
