@@ -4357,8 +4357,8 @@ fn clearnet_peer_options() -> librqbit::PeerConnectionOptions {
 }
 
 /// Outbound-only clearnet BitTorrent session: `listen: None`, `dht: None`, and
-/// `disable_local_service_discovery: true` so ZERO `0.0.0.0` or `[::]` wildcard
-/// listeners are bound (never triggers Windows Defender or macOS Firewall popups).
+/// `disable_local_service_discovery: true` disable inbound peer listeners.
+/// librqbit 9.0.1 still binds its UDP tracker socket unconditionally.
 async fn outbound_clearnet_session(
     root: PathBuf,
     http_trackers: &[String],
@@ -5410,7 +5410,19 @@ async fn run_session_download(
             None => {
                 resolve_checked_info(
                     session,
-                    AddTorrent::from_url(authored.magnet),
+                    AddTorrent::from_url({
+                        let mut magnet =
+                            reqwest::Url::parse(&sanitize_magnet(authored.magnet, &[])?.uri)?;
+                        // Only the selected transport's trackers may enter metadata discovery.
+                        magnet
+                            .query_pairs_mut()
+                            .clear()
+                            .append_pair("xt", &format!("urn:btih:{info_hash}"));
+                        for tracker in trackers {
+                            magnet.query_pairs_mut().append_pair("tr", tracker);
+                        }
+                        magnet.to_string()
+                    }),
                     add_opts(),
                     info_hash,
                     space_check_dir,
@@ -5504,16 +5516,37 @@ pub(crate) struct SeedEngine {
     trackers: Vec<String>,
     all_trackers: Vec<String>,
     encrypted_only: bool,
+    active: Mutex<BTreeMap<String, ActiveSeedTorrent>>,
+}
+
+struct ActiveSeedTorrent {
+    seed: SeedHandle,
+    leases: Vec<Arc<Mutex<u64>>>,
+}
+
+struct SeedUploadAccounting {
+    observed: u64,
+    owner: Arc<Mutex<u64>>,
 }
 
 #[derive(Clone)]
 pub(crate) struct SeedHandle {
     handle: Arc<librqbit::ManagedTorrent>,
+    info_hash: String,
+    accounting: Arc<Mutex<SeedUploadAccounting>>,
+    credited: Arc<Mutex<u64>>,
 }
 
 impl SeedHandle {
     pub(crate) fn uploaded_bytes(&self) -> u64 {
-        self.handle.stats().uploaded_bytes
+        let mut accounted = self.accounting.lock().unwrap();
+        let now = self.handle.stats().uploaded_bytes;
+        {
+            let mut owner = accounted.owner.lock().unwrap();
+            *owner = owner.saturating_add(now.saturating_sub(accounted.observed));
+        }
+        accounted.observed = now;
+        *self.credited.lock().unwrap()
     }
 
     pub(crate) fn has_error(&self) -> bool {
@@ -5565,6 +5598,7 @@ impl SeedEngine {
                 trackers: policy.trackers.clone(),
                 all_trackers: policy.trackers.clone(),
                 encrypted_only: false,
+                active: Mutex::new(BTreeMap::new()),
             });
         }
 
@@ -5609,6 +5643,7 @@ impl SeedEngine {
                 trackers: started.2,
                 all_trackers: policy.all_trackers.clone(),
                 encrypted_only: started.3,
+                active: Mutex::new(BTreeMap::new()),
             });
         }
 
@@ -5630,6 +5665,7 @@ impl SeedEngine {
             trackers: policy.all_trackers.clone(),
             all_trackers: policy.all_trackers.clone(),
             encrypted_only: false,
+            active: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -5642,6 +5678,14 @@ impl SeedEngine {
         extra_peers: &[SocketAddr],
         cancelled: &AtomicBool,
     ) -> Result<Option<SeedHandle>> {
+        let mut active = self.active.lock().unwrap();
+        let identity = info_hash.to_ascii_lowercase();
+        if let Some(existing) = active.get_mut(&identity) {
+            let mut lease = existing.seed.clone();
+            lease.credited = Arc::new(Mutex::new(0));
+            existing.leases.push(lease.credited.clone());
+            return Ok(Some(lease));
+        }
         let cipher = resolve_stream_cipher(info_hash, sha256, Some(&checked.name))?;
         if self.encrypted_only && cipher.is_none() {
             return Ok(None);
@@ -5679,9 +5723,14 @@ impl SeedEngine {
                         ..Default::default()
                     }),
                 )
-                .await?
-                .into_handle()
-                .context("Torrent did not start")?;
+                .await?;
+            let added = match added {
+                librqbit::AddTorrentResponse::Added(_, handle) => handle,
+                librqbit::AddTorrentResponse::AlreadyManaged(_, _) => {
+                    anyhow::bail!("Torrent is managed without a sharing ownership record")
+                }
+                librqbit::AddTorrentResponse::ListOnly(_) => anyhow::bail!("Torrent did not start"),
+            };
             loop {
                 let stats = added.stats();
                 if let Some(error) = &stats.error {
@@ -5707,12 +5756,51 @@ impl SeedEngine {
             self.session.unpause(&added).await?;
             Ok::<_, anyhow::Error>(added)
         })?;
-        Ok(Some(SeedHandle { handle }))
+        let credited = Arc::new(Mutex::new(0));
+        let seed = SeedHandle {
+            handle,
+            info_hash: identity.clone(),
+            accounting: Arc::new(Mutex::new(SeedUploadAccounting {
+                observed: 0,
+                owner: credited.clone(),
+            })),
+            credited,
+        };
+        active.insert(
+            identity,
+            ActiveSeedTorrent {
+                seed: seed.clone(),
+                leases: vec![seed.credited.clone()],
+            },
+        );
+        Ok(Some(seed))
     }
 
     pub(crate) fn remove(&self, seed: &SeedHandle) {
-        let id = seed.handle.id();
-        let _ = self.runtime.block_on(self.session.delete(id.into(), false));
+        let mut active = self.active.lock().unwrap();
+        let Some(entry) = active.get_mut(&seed.info_hash) else {
+            return;
+        };
+        let Some(index) = entry
+            .leases
+            .iter()
+            .position(|lease| Arc::ptr_eq(lease, &seed.credited))
+        else {
+            return;
+        };
+        // Settle all bytes against the current owner before transferring ownership.
+        seed.uploaded_bytes();
+        entry.leases.remove(index);
+        if let Some(next) = entry.leases.first() {
+            let mut accounting = seed.accounting.lock().unwrap();
+            if Arc::ptr_eq(&accounting.owner, &seed.credited) {
+                accounting.owner = next.clone();
+            }
+        } else {
+            active.remove(&seed.info_hash);
+            let id = seed.handle.id();
+            let _ = self.runtime.block_on(self.session.delete(id.into(), false));
+        }
     }
 
     pub(crate) fn stop(&self) {

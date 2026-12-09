@@ -3237,9 +3237,7 @@ fn select_eligible_nexus_files<'a>(
 
     if let Some(fid) = pinned_file_id {
         let exact: Vec<_> = files.iter().filter(|f| f.file_id == fid).collect();
-        if !exact.is_empty() {
-            return exact;
-        }
+        return exact;
     }
     if let Some(ver) = pinned_version.as_deref() {
         let live_ver: Vec<_> = live
@@ -3254,30 +3252,28 @@ fn select_eligible_nexus_files<'a>(
             .iter()
             .filter(|f| f.version.trim().eq_ignore_ascii_case(ver))
             .collect();
-        if !all_ver.is_empty() {
-            return dedup_nexus_by_latest_timestamp(all_ver);
-        }
+        return dedup_nexus_by_latest_timestamp(all_ver);
     }
-    if let Some(cutoff) = guide_cutoff_epoch
-        && files
-            .iter()
-            .any(|f| f.uploaded_timestamp.is_some_and(|ts| ts > 0))
-    {
+    if let Some(cutoff) = guide_cutoff_epoch {
         let live_before: Vec<_> = live
             .iter()
             .copied()
-            .filter(|f| f.uploaded_timestamp.is_none_or(|ts| ts <= cutoff))
+            .filter(|f| {
+                f.uploaded_timestamp
+                    .is_some_and(|ts| ts > 0 && ts <= cutoff)
+            })
             .collect();
         if !live_before.is_empty() {
             return dedup_nexus_by_latest_timestamp(live_before);
         }
         let all_before: Vec<_> = files
             .iter()
-            .filter(|f| f.uploaded_timestamp.is_none_or(|ts| ts <= cutoff))
+            .filter(|f| {
+                f.uploaded_timestamp
+                    .is_some_and(|ts| ts > 0 && ts <= cutoff)
+            })
             .collect();
-        if !all_before.is_empty() {
-            return dedup_nexus_by_latest_timestamp(all_before);
-        }
+        return dedup_nexus_by_latest_timestamp(all_before);
     }
     live
 }
@@ -3347,10 +3343,8 @@ fn nexus_link(
             let cutoff_epoch = guide.and_then(Guide::guide_date_epoch);
 
             let disambiguated = (|| -> Option<&crate::updates::NexusModFile> {
-                if let Some(fid) = pinned_file_id
-                    && let Some(found) = matching.iter().copied().find(|f| f.file_id == fid)
-                {
-                    return Some(found);
+                if let Some(fid) = pinned_file_id {
+                    return matching.iter().copied().find(|f| f.file_id == fid);
                 }
                 if let Some(ver) = pinned_version.as_deref() {
                     let ver_matches: Vec<_> = matching
@@ -3366,12 +3360,9 @@ fn nexus_link(
                             .into_iter()
                             .max_by_key(|f| (f.uploaded_timestamp.unwrap_or(0), f.file_id));
                     }
+                    return None;
                 }
-                if let Some(cutoff) = cutoff_epoch
-                    && matching
-                        .iter()
-                        .any(|f| f.uploaded_timestamp.is_some_and(|ts| ts > 0))
-                {
+                if let Some(cutoff) = cutoff_epoch {
                     let pool = if !eligible.is_empty() {
                         &eligible
                     } else {
@@ -3380,7 +3371,10 @@ fn nexus_link(
                     if let Some(best) = pool
                         .iter()
                         .copied()
-                        .filter(|f| f.uploaded_timestamp.is_none_or(|ts| ts <= cutoff))
+                        .filter(|f| {
+                            f.uploaded_timestamp
+                                .is_some_and(|ts| ts > 0 && ts <= cutoff)
+                        })
                         .max_by_key(|f| (f.uploaded_timestamp.unwrap_or(0), f.file_id))
                     {
                         return Some(best);
@@ -3392,6 +3386,15 @@ fn nexus_link(
             let file = match (matching.as_slice(), eligible.as_slice(), disambiguated) {
                 ([], _, _) => bail!("Nexus mod {mod_id} lists no file named {name}"),
                 (_, _, Some(chosen)) => chosen,
+                (_, _, None)
+                    if pinned_file_id.is_some()
+                        || pinned_version.is_some()
+                        || cutoff_epoch.is_some() =>
+                {
+                    bail!(
+                        "Nexus mod {mod_id} has no file named {name} matching the requested pin or guide date"
+                    )
+                }
                 ([only], _, None) | (_, [only], None) => *only,
                 _ => bail!(
                     "Nexus mod {mod_id} lists more than one file named {name}; add a file_id to the URL"

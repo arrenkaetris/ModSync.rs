@@ -351,6 +351,7 @@ struct Session<'a> {
     manual_url: String,
     cancelled: &'a AtomicBool,
     requests: usize,
+    requested_r: Option<String>,
 }
 
 impl Session<'_> {
@@ -508,6 +509,12 @@ impl Session<'_> {
         depth: usize,
         out: &mut Vec<File>,
     ) -> Result<()> {
+        if let Some(requested) = &self.requested_r {
+            ensure!(
+                extract_link_download_id(link).as_ref() == Some(requested),
+                "DeadlyStream link does not match the requested revision"
+            );
+        }
         let head = self.send(Method::HEAD, link, Some(referer))?;
         let reply = if head.status.is_success() && !head.is_html() {
             head
@@ -535,6 +542,11 @@ impl Session<'_> {
                 bail!("A DeadlyStream selection page lists no download link");
             }
             for next in &inner {
+                if self.requested_r.as_ref().is_some_and(|requested| {
+                    extract_link_download_id(next).as_ref() != Some(requested)
+                }) {
+                    continue;
+                }
                 self.probe(next, &reply.url, depth + 1, out)?;
             }
             return Ok(());
@@ -544,6 +556,18 @@ impl Session<'_> {
             .with_context(|| format!("DeadlyStream lists an unsafe file name {name:?}"))?;
         let download_id =
             extract_link_download_id(link).or_else(|| extract_link_download_id(&reply.url));
+        if let Some(requested) = &self.requested_r {
+            ensure!(
+                download_id.as_ref() == Some(requested),
+                "DeadlyStream download does not match the requested revision"
+            );
+            if let Some(final_id) = extract_link_download_id(&reply.url) {
+                ensure!(
+                    &final_id == requested,
+                    "DeadlyStream redirected to another revision"
+                );
+            }
+        }
         out.push(File {
             name,
             url: link.to_string(),
@@ -664,6 +688,7 @@ pub fn resolve(
         manual_url: logical.to_string(),
         cancelled,
         requests: 0,
+        requested_r: requested_r.clone(),
     };
     let first = session.page(&start, None)?;
     let html = first
@@ -687,6 +712,9 @@ pub fn resolve(
     if let Some(key) = &csrf {
         let mut select = first.url.clone();
         select.set_query(None);
+        if let Some(cid) = &requested_changelog {
+            select.query_pairs_mut().append_pair("changelog", cid);
+        }
         select
             .query_pairs_mut()
             .append_pair("do", "download")
@@ -799,8 +827,17 @@ pub fn resolve(
         if file.download_id.is_none() {
             file.download_id = requested_r.clone().or_else(|| page_download_id.clone());
         }
-        file.version.clone_from(&page_version);
-        file.updated.clone_from(&page_updated);
+        // Revision downloads and changelog selections need revision-specific metadata;
+        // the landing page describes the current release.
+        if requested_r.is_none()
+            && requested_changelog.is_none()
+            && !Url::parse(&file.url)?.query_pairs().any(|(key, _)| {
+                key.eq_ignore_ascii_case("r") || key.eq_ignore_ascii_case("file_id")
+            })
+        {
+            file.version.clone_from(&page_version);
+            file.updated.clone_from(&page_updated);
+        }
         let same_url = files
             .iter()
             .find(|other| other.name.eq_ignore_ascii_case(&file.name))
@@ -1023,6 +1060,7 @@ pub fn metadata(
         manual_url: logical.to_string(),
         cancelled,
         requests: 0,
+        requested_r: None,
     };
     let reply = session.page(&start, None)?;
     let html = reply

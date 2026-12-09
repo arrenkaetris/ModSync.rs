@@ -1,5 +1,19 @@
 # Compatibility and proof boundaries
 
+## Acquisition identity and sharing fixes — 2026-12-08
+
+Metadata discovery uses only the selected transport's trackers. Nexus file/version
+pins and guide-date selection fail closed; unknown upload dates do not qualify.
+DeadlyStream preserves changelog selection and checks revision IDs through nested
+discovery; historical downloads omit unverified current-release version/date.
+Concurrent sharing records reference one torrent per infohash. Upload bytes accrue
+to its owning record; ownership transfers when that record releases its reference,
+and only the final release deletes the torrent.
+
+The upstream librqbit 9.0.1 session still unconditionally binds a UDP tracker socket.
+Disabled listeners, DHT, local discovery and UPnP do not eliminate that bind;
+this does not establish full firewall parity. No dependency fork is included.
+
 ## Fallback acquisition — 2026-12-08
 
 Download acquisition defaults to automatic fallback across configured sources before prompting for manual browser downloads, verifying SHA-256 checksums and archive integrity prior to publishing to the mod directory.
