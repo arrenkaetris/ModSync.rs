@@ -2,7 +2,7 @@
 
 These files are unchanged copies of the existing ModSync application icons. This is local source packaging preparation, not publication or a native package acceptance receipt.
 
-Source repository: https://github.com/arrenkaetris/ModSync.rs
+Source repository: https://github.com/bodencrouch/ModSync.rs
 
 Pinned source commit: `d31ccbd3bfcddb4705917eafa6483715c166de3b`.
 

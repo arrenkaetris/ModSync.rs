@@ -88,7 +88,7 @@ class WorkflowGraph(unittest.TestCase):
                 ("workflow_dispatch", "full", "feature", "full", "minimal"),
                 ("workflow_dispatch", "install", "feature", "install", "minimal"),
                 ("workflow_dispatch", "check", "feature", "check", "minimal")):
-            repository = "arrenkaetris/ModSync.rs"
+            repository = "bodencrouch/ModSync.rs"
             context = {"github.event_name": event, "github.repository": repository,
                        "github.event.pull_request.head.repo.full_name": repository,
                        "inputs.operation": requested,

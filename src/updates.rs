@@ -877,7 +877,7 @@ impl NexusClient {
             .header(reqwest::header::ACCEPT, "application/json")
             .header(
                 reqwest::header::USER_AGENT,
-                "ModSync/2.0.0a1 (https://github.com/arrenkaetris/ModSync.rs)",
+                "ModSync/2.0.0a1 (https://github.com/bodencrouch/ModSync.rs)",
             );
         if let Some(key) = self.api_key.as_deref().filter(|key| !key.trim().is_empty()) {
             request = request.header("apikey", key);

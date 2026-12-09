@@ -31,13 +31,41 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Refuse a site with a missing entry page or broken local links
         run: python3 tools/modsync-ci/site_check.py site
+      - name: Stage site for repository
+        env:
+          TARGET_REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import os, re, shutil
+          from pathlib import Path
+
+          dst = Path("_site")
+          if dst.exists():
+              shutil.rmtree(dst)
+          shutil.copytree("site", dst)
+
+          site_js = dst / "assets" / "site.js"
+          match = re.search(r"const DEFAULT_REPO = '([^']+)';", site_js.read_text(encoding="utf-8"))
+          if not match:
+              raise SystemExit("DEFAULT_REPO marker missing from site/assets/site.js")
+          source_repo = match.group(1)
+          target_repo = os.environ["TARGET_REPO"].strip()
+          if target_repo and target_repo != source_repo:
+              old_b = source_repo.encode("utf-8")
+              new_b = target_repo.encode("utf-8")
+              for path in [site_js, *sorted(dst.rglob("*.html"))]:
+                  data = path.read_bytes()
+                  if old_b in data:
+                      path.write_bytes(data.replace(old_b, new_b))
+          PY
+          python3 tools/modsync-ci/site_check.py _site
       - name: Configure Pages
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
       - name: Upload site
         id: upload
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
         with:
-          path: site
+          path: _site
 
   deploy:
     needs: build

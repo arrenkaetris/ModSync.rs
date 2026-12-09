@@ -15,8 +15,8 @@ OWN = "a" * 40
 OTHER = "b" * 40
 
 def config(role):
-    return {"schema_version": 1, "role": role, "repository": "arrenkaetris/ModSync.rs" if role == "engine" else "kolto-labs/mod-builds",
-            "engine_repository": "arrenkaetris/ModSync.rs", "guide_repository": "kolto-labs/mod-builds", "counterpart_sha": OTHER}
+    return {"schema_version": 1, "role": role, "repository": "bodencrouch/ModSync.rs" if role == "engine" else "kolto-labs/mod-builds",
+            "engine_repository": "bodencrouch/ModSync.rs", "guide_repository": "kolto-labs/mod-builds", "counterpart_sha": OTHER}
 
 def report(mode="cli"):
     value = {"status": "installed", "implementation": "rust", "mode": mode, "partial": False,

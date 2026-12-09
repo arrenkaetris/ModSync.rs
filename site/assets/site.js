@@ -1,10 +1,22 @@
 // Shared behaviour for every page of the site. Plain JavaScript, no build step.
 
 // The GitHub repository this site points at (download, source, issues, clone commands).
-// To move the site to another repository, change this one value. The pages also carry the
-// same slug as a no-JavaScript fallback in their href attributes; this script rewrites
-// every link marked with data-repo and every element marked with data-repo-url at load.
-const REPO = 'arrenkaetris/ModSync.rs';
+// When hosted on GitHub Pages (<owner>.github.io/<repo>/...), the repository slug is
+// derived from the live host and base path automatically; DEFAULT_REPO is used as the
+// fallback for local previews or custom domains.
+const DEFAULT_REPO = 'bodencrouch/ModSync.rs';
+function detectRepo() {
+  const host = (location.hostname || '').toLowerCase();
+  if (host.endsWith('.github.io')) {
+    const owner = host.slice(0, -'.github.io'.length);
+    const seg = (location.pathname || '').split('/').filter(Boolean)[0];
+    if (owner && seg && !/\.html?$/i.test(seg)) {
+      return owner + '/' + seg;
+    }
+  }
+  return DEFAULT_REPO;
+}
+const REPO = detectRepo();
 const REPO_URL = 'https://github.com/' + REPO;
 
 for (const link of document.querySelectorAll('a[data-repo]')) {
@@ -12,6 +24,9 @@ for (const link of document.querySelectorAll('a[data-repo]')) {
 }
 for (const node of document.querySelectorAll('[data-repo-url]')) {
   node.textContent = REPO_URL + (node.dataset.repoUrl || '');
+}
+for (const node of document.querySelectorAll('[data-repo-slug]')) {
+  node.textContent = REPO;
 }
 
 // Appearance: dark by default; remember an explicit reading-mode choice.

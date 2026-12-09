@@ -415,7 +415,7 @@ impl App {
                     if ui.add_enabled(available, egui::Button::new("Fix file/folder permissions")).clicked() { self.maintenance_open(true); ui.close(); }
                 });
                 ui.menu_button("Help", |ui| {
-                    ui.hyperlink_to("Create GitHub Issue", "https://github.com/arrenkaetris/ModSync.rs/issues/new");
+                    ui.hyperlink_to("Create GitHub Issue", "https://github.com/bodencrouch/ModSync.rs/issues/new");
                     ui.separator();
                     link_menu(ui, "DeadlyStream", &[("Discord", "https://discord.gg/nDkHXfc36s"), ("Website", "https://deadlystream.com")]);
                     link_menu(ui, "KOTOR Community Portal", &[("Discord", "https://discord.com/invite/kotor"), ("Website", "https://kotor.neocities.org")]);
@@ -423,7 +423,7 @@ impl App {
                 });
                 ui.menu_button("About", |ui| {
                     if ui.button("About ModSync.rs").clicked() { self.shell.about = true; }
-                    link_menu(ui, "The ModSync Project", &[("DeadlyStream", "https://deadlystream.com/files/file/2317-kotormodsync/"), ("GitHub", "https://github.com/arrenkaetris/ModSync.rs")]);
+                    link_menu(ui, "The ModSync Project", &[("DeadlyStream", "https://deadlystream.com/files/file/2317-kotormodsync/"), ("GitHub", "https://github.com/bodencrouch/ModSync.rs")]);
                 });
                 if ui.add_enabled(available,egui::Button::new("Home")).clicked(){self.utility=true;self.page=0;}
                 if ui.add_enabled(available&&self.guide.is_some(),egui::Button::new("Raw document")).clicked(){self.shell.raw_open=true;}
