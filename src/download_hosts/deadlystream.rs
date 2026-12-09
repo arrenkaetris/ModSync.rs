@@ -854,13 +854,22 @@ pub fn resolve(
     let cookie = session.cookie_header();
     let cookie = (!cookie.is_empty()).then_some(cookie);
     let mut files: Vec<File> = Vec::new();
-    for (mut file, revision_specific) in found {
+    for (mut file, _revision_specific) in found {
         if file.download_id.is_none() {
             file.download_id = requested_r.clone().or_else(|| page_download_id.clone());
         }
         // Revision downloads and changelog selections need revision-specific metadata;
-        // the landing page describes the current release.
-        if requested_r.is_none() && requested_changelog.is_none() && !revision_specific {
+        // apply landing-page version/date when unpinned (and not mismatched against an
+        // explicit landing-page download id) or when the resolved id matches the page.
+        let mismatched_page_id = page_download_id.is_some()
+            && file.download_id.is_some()
+            && file.download_id.as_deref() != page_download_id.as_deref();
+        let matches_current_release = page_download_id.is_some()
+            && file.download_id.as_deref() == page_download_id.as_deref();
+        if requested_changelog.is_none()
+            && !mismatched_page_id
+            && (requested_r.is_none() || matches_current_release)
+        {
             file.version.clone_from(&page_version);
             file.updated.clone_from(&page_updated);
         }
