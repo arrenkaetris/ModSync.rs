@@ -1,86 +1,88 @@
-/* Kolto Labs identity: Departure Mono headings, IBM Plex reading text,
-   deep-blue instrument panels and cyan/gold controls. Fonts are served locally;
-   licenses and provenance are in assets/fonts/. */
+/* Instrument Sans reading text paired with Instrument Serif display accents.
+   Fonts are served locally; licenses and provenance are in assets/fonts/. */
 @font-face {
-  font-family: 'Departure Mono'; src: url('fonts/departure-mono.woff2') format('woff2');
+  font-family: 'Instrument Sans'; src: url('fonts/instrument-sans-regular.woff2') format('woff2');
   font-weight: 400; font-style: normal; font-display: swap;
 }
 @font-face {
-  font-family: 'IBM Plex Sans'; src: url('fonts/ibm-plex-sans-regular.woff2') format('woff2');
-  font-weight: 400; font-style: normal; font-display: swap;
+  font-family: 'Instrument Sans'; src: url('fonts/instrument-sans-medium.woff2') format('woff2');
+  font-weight: 500; font-style: normal; font-display: swap;
 }
 @font-face {
-  font-family: 'IBM Plex Sans'; src: url('fonts/ibm-plex-sans-semibold.woff2') format('woff2');
+  font-family: 'Instrument Sans'; src: url('fonts/instrument-sans-semibold.woff2') format('woff2');
   font-weight: 600; font-style: normal; font-display: swap;
 }
 @font-face {
-  font-family: 'IBM Plex Mono'; src: url('fonts/ibm-plex-mono.woff2') format('woff2');
-  font-weight: 400; font-style: normal; font-display: swap;
+  font-family: 'Instrument Serif'; src: url('fonts/instrument-serif-italic.woff2') format('woff2');
+  font-weight: 400; font-style: italic; font-display: swap;
 }
 
 /* Dark by default, with an explicit light reading mode. */
 :root {
-  --font-ui: 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
-  --font-display: 'Departure Mono', 'IBM Plex Mono', ui-monospace, monospace;
-  --font-mono: 'IBM Plex Mono', ui-monospace, Consolas, monospace;
-  --radius: 0px;
-  --radius-panel: 0px;
+  --font-ui: 'Instrument Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-display: var(--font-ui);
+  --font-serif: 'Instrument Serif', Georgia, serif;
+  --font-mono: ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Consolas, Menlo, monospace;
+  --radius: 4px;
+  --radius-panel: 8px;
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
   --fast: 0.2s;
   --open: 0.32s;
   --side-w: 288px;
-  --gutter: clamp(16px, 4vw, 40px);
-  --max: 1200px;
+  --gutter: clamp(16px, 5vw, 56px);
+  --max: 1120px;
   color-scheme: dark;
-  --canvas: #03131c;
-  --surface: #072130;
-  --rail: #072130;
-  --sunken: #021018;
-  --line: #215a73;
-  --line-strong: #3d6f84;
-  --ink: #eefbfd;
-  --text: #cfe6ec;
-  --muted: #a2bdc8;
-  --faint: #86a8b5;
-  --accent: #4fe3ee;
-  --accent-ink: #8fd3ff;
-  --accent-fg: #02262c;
-  --selected: #0a3445;
-  --hover: #0a2a3b;
-  --glow: rgb(79 227 238 / 12%);
-  --star: #86a8b5;
-  --ok: #6ff5b0;
-  --warn: #f5c95c;
-  --action: #f5c95c;
-  --action-ink: #29200a;
-  --code-bg: #021018;
-  --code-fg: #cfe6ec;
-  --code-muted: #86a8b5;
-  --code-line: #215a73;
+  --canvas: #14110d;
+  --surface: #1b1813;
+  --rail: #17140f;
+  --sunken: #0f0d0a;
+  --line: #2d2821;
+  --line-strong: #40392f;
+  --ink: #f4efe6;
+  --text: #ede8df;
+  --muted: #a39a8c;
+  --faint: #7f7669;
+  --accent: #d9714a;
+  --accent-ink: #ec8d66;
+  --accent-fg: #14110d;
+  --selected: #2b1f17;
+  --hover: #231f19;
+  --glow: rgba(217, 113, 74, 0.16);
+  --star: rgba(237, 232, 223, 0.5);
+  --ok: #6fc28f;
+  --warn: #e2b04f;
+  --code-bg: #0e0c09;
+  --code-fg: #ede8df;
+  --code-muted: #8f877b;
+  --code-line: #2d2821;
+  --action: var(--accent);
+  --action-ink: var(--accent-fg);
 }
 :root[data-theme='light'] {
   color-scheme: light;
-  --canvas: #edf5f8;
-  --surface: #ffffff;
-  --rail: #e0edf2;
-  --sunken: #dcebf1;
-  --line: #9ab7c6;
-  --line-strong: #5a8195;
-  --ink: #072130;
-  --text: #173b4b;
-  --muted: #3e6274;
-  --faint: #496c7d;
-  --accent: #076b7c;
-  --accent-ink: #075d87;
+  --canvas: #f5f0e6;
+  --surface: #fffcf6;
+  --rail: #efe8db;
+  --sunken: #e9e1d2;
+  --line: #e0d6c4;
+  --line-strong: #c9bda7;
+  --ink: #1e1a14;
+  --text: #2b251d;
+  --muted: #655c4f;
+  --faint: #8a8070;
+  --accent: #b4532c;
+  --accent-ink: #9f4723;
   --accent-fg: #ffffff;
-  --selected: #cce8ef;
-  --hover: #d8eaf1;
-  --glow: rgb(7 107 124 / 12%);
-  --star: #496c7d;
-  --ok: #1c704c;
-  --warn: #7a4d00;
-  --action: #f5c95c;
-  --action-ink: #29200a;
+  --selected: #f4e2d5;
+  --hover: #ebe3d4;
+  --glow: rgba(180, 83, 44, 0.14);
+  --star: rgba(43, 37, 29, 0.22);
+  --ok: #2f7a4f;
+  --warn: #8a5a00;
+  --code-bg: #17130e;
+  --code-fg: #ede8df;
+  --code-muted: #a39a8c;
+  --code-line: #2c261e;
 }
 
 /* ---------- base ---------- */
@@ -1189,16 +1191,65 @@ details.faq > div {
 .docs-article figure.shot img { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: var(--radius-panel); }
 .docs-article figure.shot figcaption { margin-top: .5rem; font-size: .875rem; color: var(--muted); }
 
-/* Kolto Labs project identity. Decoration stays outside reading surfaces. */
-.project-name {
-  color: var(--muted);
-  font: 400 11px/1.5 var(--font-display);
+/* Project identity and typography refinements. */
+:is(h1, h2, h3) {
+  font-weight: 500;
+  letter-spacing: -0.02em;
+}
+:is(.mp-top, .docs-side) { border-top: 0; }
+.mp-head h1 {
+  font: 600 clamp(30px, 4vw, 40px)/1.1 var(--font-ui);
+  letter-spacing: -0.02em;
+  color: var(--ink);
+  text-shadow: none;
 }
 .mp-deck {
   margin: 20px 0 0;
-  color: var(--ink);
-  font: 400 clamp(22px, 3vw, 33px)/1.5 var(--font-display);
+  font: italic 400 clamp(28px, 4vw, 36px)/1.3 var(--font-serif);
+  color: var(--accent-ink);
 }
+.mp-crumbs {
+  text-transform: none;
+  letter-spacing: 0.02em;
+  font-size: 12px;
+  color: var(--muted);
+}
+.mark { font: 600 16px/1.5 var(--font-ui); }
+.mp-top nav a { font: 400 14px/1.5 var(--font-ui); }
+.logo { border-radius: 5px; }
+:is(.card, .btn) { box-shadow: none; }
+:is(.card, .mp-stage) { border-radius: var(--radius-panel); }
+.btn { border-radius: var(--radius); }
+:is(.btn, .btn.big) { font: 600 14px/1.5 var(--font-ui); }
+.mp-thumbs img { border-radius: 6px; }
+:is(.mp-body h2, .section-label) {
+  margin: 0 0 20px;
+  color: var(--ink);
+  font: 500 24px/1.4 var(--font-ui);
+}
+.mp-body h3 {
+  color: var(--muted);
+  font: 600 13px/1.5 var(--font-ui);
+}
+.mp-body .steps li::before {
+  font: 600 18px/1.5 var(--font-ui);
+}
+.docs-brand { font: 600 15px/1.5 var(--font-ui); }
+:is(.docs-nav h2, .docs-outline h2) { font-weight: 600; }
+.docs-article h1 {
+  font: 500 clamp(32px, 4.4vw, 44px)/1.08 var(--font-ui);
+  letter-spacing: -0.03em;
+}
+.docs-article h1 .classic-serif {
+  font-family: var(--font-serif);
+  font-weight: 400;
+  font-style: italic;
+  letter-spacing: -0.01em;
+  color: var(--accent-ink);
+}
+.docs-article h2 { font: 500 24px/1.3 var(--font-ui); }
+pre.code .s { color: #c8d6a0; }
+pre.code .k { color: #ec8d66; }
 .hero-actions {
   display: flex;
   flex-wrap: wrap;
@@ -1215,46 +1266,20 @@ details.faq > div {
   color: var(--muted);
   font-size: 14px;
 }
-.section-label {
-  margin: 0 0 20px;
-  color: var(--ink);
-  font: 400 22px/1.5 var(--font-display);
-}
-.lab-link {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin: 0 6px;
-  padding-bottom: 12px;
-  border-bottom: 1px solid var(--line);
-  color: var(--accent-ink);
-  font: 400 11px/1.5 var(--font-display);
-  text-decoration: none;
-}
 .foot-brand { max-width: 64ch; }
 .foot-brand > a {
   margin: 0;
   color: var(--accent-ink);
-  font: 400 15px/1.5 var(--font-display);
+  font: 600 15px/1.5 var(--font-ui);
 }
 .foot-brand p { margin: 10px 0 0; }
 .foot-legal { max-width: 64ch; }
-@media (max-width: 820px) {
-  .docs-side .lab-link { display: none; }
-}
 @media (max-width: 600px) {
   .mp-head { padding: 32px 0; }
   .mp-top .wrap { gap: 8px; }
   .mp-top nav a { padding-inline: 8px; }
-  .mark { font-size: 11px; gap: 6px; }
-  .project-name { display: none; }
-  .section-label, .mp-body h2 { font-size: 17px; }
+  .mark { font-size: 14px; gap: 6px; }
+  .section-label, .mp-body h2, .docs-article h2 { font-size: 21px; }
   .mp-top nav a[data-repo] { display: none; }
   .hero-actions .btn { flex: 1 1 auto; }
-}
-
-/* A separate palette control switches visual themes without changing light/dark. */
-[data-site-style-toggle][aria-pressed='true'] {
-  background: var(--selected);
-  color: var(--accent-ink);
 }
