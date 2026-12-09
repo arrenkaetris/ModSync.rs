@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tarfile
 import tempfile
@@ -11,6 +12,7 @@ import unittest
 from unittest import mock
 
 import game_cache as gc
+import k1_widescreen_inputs as k1w
 import production_build as pb
 import repo_identity as ri
 
@@ -364,6 +366,44 @@ class GameCacheLayoutTests(unittest.TestCase):
             self.assertTrue((restored_dir / "assets/World.BIN").is_file())
             # Protected pattern preserved
             self.assertTrue((restored_dir / "mods/Config_Main.ini").is_file())
+
+    def test_survey_skips_symlinked_launcher_manifest_and_invalid_cli_layout_exits_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            secret = base / "secret.acf"
+            secret.write_text('"buildid" "99999"', encoding="utf-8")
+            game_dir = base / "game"
+            self._seed_k2_tree(game_dir)
+            (game_dir / "SteamApps/appmanifest_evil.acf").symlink_to(secret)
+            facts = gc.survey(game_dir, layout=gc.load_layout("k2"))
+            self.assertEqual(len(facts["launcher_manifests"]), 1)
+            self.assertNotIn("99999", " ".join(facts["launcher_manifests"]))
+
+            bad_cfg = base / "bad_layouts.json"
+            bad_cfg.write_text(json.dumps({
+                "schema_version": 1,
+                "defaults": {},
+                "games": {"broken": {"strip_extensions": [123]}},
+            }), encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+                gc.main([
+                    "inventory",
+                    "--layout-config", str(bad_cfg),
+                    "--game", "broken",
+                    "--game-dir", str(game_dir),
+                ])
+            self.assertEqual(caught.exception.code, 2)
+
+
+class WidescreenProfilePinsTests(unittest.TestCase):
+    def test_k1_widescreen_profile_and_galaxy_pins_stay_consistent(self):
+        pins = k1w._pins()
+        self.assertEqual(len(pins), 6)
+        self.assertEqual({pin["role"] for pin in pins}, set(k1w.SOURCES))
+        rust_source = (ri.ROOT / "src/k1_widescreen.rs").read_text(encoding="utf-8")
+        match = re.search(r'const\s+DATA_SHA:\s*&str\s*=\s*"([0-9a-f]{64})";', rust_source)
+        self.assertIsNotNone(match)
+        self.assertEqual(match.group(1), k1w.PROFILE_SHA256)
 
 
 if __name__ == "__main__":

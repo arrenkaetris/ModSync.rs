@@ -101,6 +101,14 @@ class Plans(unittest.TestCase):
         with self.assertRaises(ValueError):
             ci.plan(dynamic_config("engine"), "alice/ModSync.rs", OWN, operation="full",
                     event="pull_request", trusted_pull_request=False)
+        for bad_config in (
+            {"schema_version": 1, "role": "engine", "engine_repo_name": "ModSync.rs", "guide_repo_name": 123, "counterpart_sha": OTHER},
+            {"schema_version": 1, "role": "engine", "engine_repo_name": "ModSync.rs", "counterpart_sha": OTHER},
+            {"schema_version": 1, "role": "engine", "repository": "alice/ModSync.rs", "counterpart_sha": OTHER},
+            {"schema_version": 1, "role": "engine", "engine_repo_name": "ModSync.rs", "guide_repo_name": "mod-builds"},
+        ):
+            with self.subTest(bad_config=bad_config), self.assertRaises(ValueError):
+                ci.plan(bad_config, "alice/ModSync.rs", OWN)
 
 def _dummy_age_recipient():
     alphabet = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"

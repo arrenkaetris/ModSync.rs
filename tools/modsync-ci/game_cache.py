@@ -308,6 +308,8 @@ def survey(directory: Path, layout: GameLayout | None = None) -> dict:
             else []
         )
         for manifest in manifests:
+            if manifest.is_symlink() or not manifest.is_file():
+                continue
             text = manifest.read_text(errors="replace")
             fields = {
                 key: re.search(r'"%s"\s+"([^"]*)"' % re.escape(key), text)
@@ -579,7 +581,6 @@ def _remove_strip_dirs(root: Path, layout: GameLayout):
         matched = child(root, name)
         if matched and matched.is_dir() and not matched.is_symlink():
             shutil.rmtree(matched, ignore_errors=True)
-        shutil.rmtree(root / name, ignore_errors=True)
 
 
 def pack(game: str, source: Path, output: Path, layout: GameLayout | None = None):
@@ -647,12 +648,11 @@ def main(argv=None):
 
     try:
         games = available_games(args.layout_config)
+        if args.game is not None and args.game not in games:
+            parser.error(f"argument --game: invalid choice: {args.game!r} (choose from {', '.join(games)})")
+        layout = load_layout(args.game, config_path=args.layout_config)
     except (OSError, ValueError) as error:
         parser.error(f"invalid --layout-config: {error}")
-    if args.game is not None and args.game not in games:
-        parser.error(f"argument --game: invalid choice: {args.game!r} (choose from {', '.join(games)})")
-
-    layout = load_layout(args.game, config_path=args.layout_config)
     if args.command == "normalize-case":
         normalize_case(args.game, args.game_dir, args.label, layout=layout)
         return

@@ -11,7 +11,7 @@ use std::{
 };
 
 const DATA: &str = include_str!("k1_widescreen_profile.json");
-const DATA_SHA: &str = "5828e338a0f06e65f5ff9b0a019f64221d7090ad40d6362f397f5905609ad2e4";
+const DATA_SHA: &str = "b9117055dcbdb6306793cdfd3396f09028dd348a8956d865104ab04abda36431";
 pub(crate) const PROFILE_ID: &str = "k1-1920x1080-1024-interface-letterbox-off-movies-on-v1";
 const EXE_SIZE: u64 = 4042752;
 const BASELINE: &str = "34e6d971c034222a417995d8e1e8fdd9f8781795c9c289bd86c499a439f34c88";

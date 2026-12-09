@@ -44,18 +44,31 @@ def plan(config, execution_repository, own_sha, counterpart_sha="", operation="c
         if exec_repo.lower() != owner.lower():
             raise ValueError("this CI variant must execute in its owning repository")
     else:
-        if "engine_repo_name" not in config or "guide_repo_name" not in config:
+        engine_name = config.get("engine_repo_name")
+        guide_name = config.get("guide_repo_name")
+        if (not isinstance(engine_name, str) or not engine_name or "/" in engine_name
+                or not isinstance(guide_name, str) or not guide_name or "/" in guide_name):
             raise ValueError("unsupported repository-owned CI configuration")
-        expected_own_name = config["engine_repo_name"] if config["role"] == "engine" else config["guide_repo_name"]
-        if not isinstance(expected_own_name, str) or exec_name.lower() != expected_own_name.lower():
+        expected_own_name = engine_name if config["role"] == "engine" else guide_name
+        if exec_name.lower() != expected_own_name.lower():
             raise ValueError("this CI variant must execute in its owning repository")
         owner = exec_repo
     own_sha = exact_sha(own_sha)
-    counterpart_sha = exact_sha(counterpart_sha or config["counterpart_sha"])
-    engine_repo = (repository(config["engine_repository"]) if "engine_repository" in config
-                   else repository(f"{exec_owner}/{config['engine_repo_name']}"))
-    guide_repo = (repository(config["guide_repository"]) if "guide_repository" in config
-                  else repository(f"{exec_owner}/{config['guide_repo_name']}"))
+    counterpart_sha = exact_sha(counterpart_sha or config.get("counterpart_sha", ""))
+    if "engine_repository" in config:
+        engine_repo = repository(config["engine_repository"])
+    else:
+        engine_name = config.get("engine_repo_name")
+        if not isinstance(engine_name, str) or not engine_name or "/" in engine_name:
+            raise ValueError("unsupported repository-owned CI configuration")
+        engine_repo = repository(f"{exec_owner}/{engine_name}")
+    if "guide_repository" in config:
+        guide_repo = repository(config["guide_repository"])
+    else:
+        guide_name = config.get("guide_repo_name")
+        if not isinstance(guide_name, str) or not guide_name or "/" in guide_name:
+            raise ValueError("unsupported repository-owned CI configuration")
+        guide_repo = repository(f"{exec_owner}/{guide_name}")
     if operation not in OPERATIONS or game not in ("both", "k1", "k2") or mode not in ("both", "cli", "gui"):
         raise ValueError("unsupported operation, game or mode")
     if type(write_cache) is not bool:
