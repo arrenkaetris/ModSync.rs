@@ -18,7 +18,8 @@ use std::{
 enum Output {
     Loaded(DesktopSettings, PatcherPreferences, Config, Vec<String>),
     TelemetrySaved(u64, Config),
-    SettingsSaved(DesktopSettings, PatcherPreferences),
+    SettingsSaved(DesktopSettings, PatcherPreferences, bool),
+    ThemeSaved(String),
     KeySaved,
     Diagnostics(String),
 }
@@ -151,9 +152,17 @@ impl App {
         settings: DesktopSettings,
         patcher: PatcherPreferences,
         startup: bool,
+        patcher_saved: bool,
         ctx: &egui::Context,
     ) {
-        self.theme = settings.effective_theme().into();
+        let previous_active_profile = self.active_profile_name.clone();
+        let previous_case_insensitive = self.desktop.settings.case_insensitive_pathing;
+        let previous_managed = self.checkpoints.config.managed;
+        let previous_patcher_engine = self.patcher_engine;
+        let previous_patcher = self.patcher.clone();
+        if startup || self.theme_override_generation != Some(self.guide_generation) {
+            self.theme = settings.effective_theme().into();
+        }
         self.spoiler_free = settings.spoiler_free_mode;
         if startup {
             if self.mods.is_empty() {
@@ -174,19 +183,30 @@ impl App {
         if self.checkpoints.config.managed {
             self.checkpoints.config.enabled = true;
         }
-        self.patcher_engine = patcher.engine;
-        self.patcher = patcher.executable.unwrap_or_default();
-        if let Some((engine, executable)) = &self.patcher_override {
-            self.patcher_engine = *engine;
-            self.patcher = executable
-                .as_ref()
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_default();
+        if startup || patcher_saved {
+            self.patcher_engine = patcher.engine;
+            self.patcher = patcher.executable.unwrap_or_default();
+            if let Some((engine, executable)) = &self.patcher_override {
+                self.patcher_engine = *engine;
+                self.patcher = executable
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+            }
         }
+        let install_inputs_changed = startup
+            || patcher_saved
+            || self.active_profile_name != previous_active_profile
+            || settings.case_insensitive_pathing != previous_case_insensitive
+            || self.checkpoints.config.managed != previous_managed
+            || self.patcher_engine != previous_patcher_engine
+            || self.patcher != previous_patcher;
         modsync::logging::set_debug_logging(settings.debug_logging);
         self.desktop.settings = settings;
         self.apply_theme(ctx);
-        self.invalidate_validation();
+        if install_inputs_changed {
+            self.invalidate_validation();
+        }
     }
 
     pub(super) fn queue_telemetry_save(&mut self) {
@@ -247,6 +267,47 @@ impl App {
         });
     }
 
+    pub(super) fn save_theme_preference(&mut self, theme: &str, ctx: &egui::Context) {
+        if self.sharing.closing {
+            return;
+        }
+        self.desktop.settings.theme = Some(theme.to_owned());
+        self.theme = theme.to_owned();
+        self.theme_override_generation = Some(self.guide_generation);
+        self.apply_theme(ctx);
+        if self.desktop.busy() || self.receiver.is_some() {
+            return;
+        }
+        let directory = self.profile_directory.clone();
+        let explicit = self.desktop.explicit.clone();
+        let theme_value = theme.to_owned();
+        let repaint = self.repaint.clone();
+        let (tx, rx) = mpsc::channel();
+        self.desktop.receiver = Some(rx);
+        self.desktop.status = "Saving theme preference…".into();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(|| -> Result<Output> {
+                anyhow::ensure!(
+                    modsync::profiles::settings_directory(explicit.as_deref())?
+                        == Path::new(&directory),
+                    "Settings root changed"
+                );
+                let store = Store::from_settings_directory(explicit.as_deref())?;
+                store.save_theme_preference(&theme_value)?;
+                Ok(Output::ThemeSaved(theme_value))
+            })
+            .unwrap_or_else(|_| {
+                Err(anyhow::anyhow!(
+                    "Theme preference save stopped unexpectedly"
+                ))
+            });
+            let _ = tx.send(Finished { directory, result });
+            if let Some(ctx) = repaint {
+                ctx.request_repaint();
+            }
+        });
+    }
+
     pub(super) fn save_desktop_preferences(&mut self) {
         if self.desktop.busy() || self.receiver.is_some() || self.sharing.closing {
             return;
@@ -269,7 +330,7 @@ impl App {
                 let store = Store::from_settings_directory(explicit.as_deref())?;
                 let (settings, patcher) =
                     store.save_desktop_settings_preserving_key_with_patcher(&settings)?;
-                Ok(Output::SettingsSaved(settings, patcher))
+                Ok(Output::SettingsSaved(settings, patcher, false))
             })
             .unwrap_or_else(|_| Err(anyhow::anyhow!("Settings save stopped unexpectedly")));
             let _ = tx.send(Finished { directory, result });
@@ -302,7 +363,7 @@ impl App {
                 let store = Store::from_settings_directory(explicit.as_deref())?;
                 let (settings, patcher) =
                     store.save_patcher_preferences_with_desktop(engine, &executable)?;
-                Ok(Output::SettingsSaved(settings, patcher))
+                Ok(Output::SettingsSaved(settings, patcher, true))
             })
             .unwrap_or_else(|_| {
                 Err(anyhow::anyhow!(
@@ -378,7 +439,7 @@ impl App {
                         self.logs.extend(warnings);
                         if !self.sharing.closing {
                             self.desktop.loaded = true;
-                            self.apply_desktop_settings(settings, patcher, true, ctx);
+                            self.apply_desktop_settings(settings, patcher, true, true, ctx);
                             self.sharing.resume_after_mutation(self.guide.as_ref());
                             self.telemetry = if self.probe.is_some() {
                                 Config::default()
@@ -444,12 +505,24 @@ impl App {
                             }
                         }
                     }
-                    Ok(Output::SettingsSaved(settings, patcher)) => {
+                    Ok(Output::SettingsSaved(settings, patcher, patcher_saved)) => {
                         if !self.sharing.closing {
-                            self.apply_desktop_settings(settings, patcher, false, ctx);
+                            self.apply_desktop_settings(
+                                settings,
+                                patcher,
+                                false,
+                                patcher_saved,
+                                ctx,
+                            );
                             self.sharing.resume_after_mutation(self.guide.as_ref());
                         }
                         self.desktop.status = "Desktop preferences saved.".into();
+                    }
+                    Ok(Output::ThemeSaved(theme)) => {
+                        self.desktop.settings.theme = Some(theme.clone());
+                        self.theme = theme;
+                        self.apply_theme(ctx);
+                        self.desktop.status = "Theme preference saved.".into();
                     }
                     Ok(Output::KeySaved) => {
                         self.desktop.status = "Nexus key validated and saved.".into();
@@ -608,7 +681,7 @@ impl App {
                 s.requested != s.completed || s.stopping && !s.stopped
             })
         {
-            ctx.request_repaint();
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
 
@@ -718,28 +791,31 @@ impl App {
             return;
         };
         let mut answer = None;
-        egui::Modal::new(egui::Id::new(("first_run_telemetry", &self.desktop.directory))).show(ctx, |ui| {
-            ui.set_max_width(540.0);
-            ui.heading("Telemetry preference");
-            ui.label("Choose whether ModSync may send anonymous usage, performance and hashed error reports. You can change this later in Desktop settings and privacy.");
-            ui.label("Remote export also requires a configured endpoint and signing key. No remote server is selected by default.");
-            ui.add_enabled_ui(available && consent.pending.is_none(), |ui| {
-                ui.checkbox(&mut consent.draft.collect_usage_data, "Usage events");
-                ui.checkbox(&mut consent.draft.collect_performance_metrics, "Performance metrics");
-                ui.checkbox(&mut consent.draft.collect_crash_reports, "Hashed error reports");
-                ui.collapsing("Privacy details", |ui| {
-                    let mut summary = consent.draft.clone();
-                    summary.enabled = true;
-                    summary.user_consented = true;
-                    ui.label(summary.privacy_summary());
+        super::automation::with_modal("first_run_telemetry", || {
+            use super::automation::ResponseExt as _;
+            egui::Modal::new(egui::Id::new(("first_run_telemetry", &self.desktop.directory))).show(ctx, |ui| {
+                ui.set_max_width(540.0);
+                ui.heading("Telemetry preference");
+                ui.label("Choose whether ModSync may send anonymous usage, performance and hashed error reports. You can change this later in Desktop settings and privacy.");
+                ui.label("Remote export also requires a configured endpoint and signing key. No remote server is selected by default.");
+                ui.add_enabled_ui(available && consent.pending.is_none(), |ui| {
+                    ui.checkbox(&mut consent.draft.collect_usage_data, "Usage events");
+                    ui.checkbox(&mut consent.draft.collect_performance_metrics, "Performance metrics");
+                    ui.checkbox(&mut consent.draft.collect_crash_reports, "Hashed error reports");
+                    ui.collapsing("Privacy details", |ui| {
+                        let mut summary = consent.draft.clone();
+                        summary.enabled = true;
+                        summary.user_consented = true;
+                        ui.label(summary.privacy_summary());
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Keep telemetry off").auto_id("modal.telemetry.keep_off", "Keep telemetry off").clicked() { answer = Some(false); }
+                        if ui.button("Allow configured telemetry").auto_id("modal.telemetry.allow", "Allow configured telemetry").clicked() { answer = Some(true); }
+                    });
                 });
-                ui.horizontal(|ui| {
-                    if ui.button("Keep telemetry off").clicked() { answer = Some(false); }
-                    if ui.button("Allow configured telemetry").clicked() { answer = Some(true); }
-                });
+                if consent.pending.is_some() { ui.spinner(); }
+                ui.label(&self.desktop.status);
             });
-            if consent.pending.is_some() { ui.spinner(); }
-            ui.label(&self.desktop.status);
         });
         if let Some(enabled) = answer {
             self.telemetry = consent.draft.clone();

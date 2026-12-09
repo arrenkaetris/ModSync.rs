@@ -8,8 +8,10 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import sys
 import tempfile
+import threading
 import tomllib
 import types
 import unittest
@@ -1269,6 +1271,266 @@ class InstallConfirmationFlowTests(unittest.TestCase):
         self.assertEqual(run.result["install_confirmation_navigation"]["label_clicks"], 0)
         self.assertGreater(run.result["install_confirmation_navigation"]["label_not_found"], 0)
         self.assertIsNone(run.result["install_confirmation_navigation"]["changed_frame"])
+
+
+class AutomationServer:
+    """Real Unix-socket peer that speaks the bridge's line-delimited JSON protocol."""
+
+    def __init__(self, path, replies):
+        self.requests = []
+        self.replies = list(replies)
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.server.bind(str(path))
+        self.server.listen(1)
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self):
+        connection, _ = self.server.accept()
+        with connection, connection.makefile("rw", encoding="utf-8") as stream:
+            for line in stream:
+                self.requests.append(json.loads(line))
+                if not self.replies:
+                    return
+                reply = self.replies.pop(0)
+                if reply is None:
+                    return
+                stream.write(reply + "\n")
+                stream.flush()
+
+    def close(self):
+        self.server.close()
+        self.thread.join(timeout=2)
+
+
+@unittest.skipUnless(os.name == "posix", "Unix domain sockets are required")
+class AutomationClientTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp(prefix="ms-t-"))
+        self.addCleanup(shutil.rmtree, self.directory, True)
+        self.path = self.directory / "a.sock"
+
+    def serve(self, *replies):
+        server = AutomationServer(self.path, replies)
+        self.addCleanup(server.close)
+        client = gui_rust.AutomationClient(self.path, timeout=2.0)
+        self.assertTrue(client.connect(gui_rust.time.monotonic() + 2.0))
+        self.addCleanup(client.close)
+        return server, client
+
+    def test_commands_use_the_documented_wire_format(self):
+        ok = json.dumps({"ok": True, "snapshot": {"frame": 3, "controls": []}})
+        server, client = self.serve(ok, ok, ok, ok, ok)
+        self.assertEqual(client.snapshot()["frame"], 3)
+        client.scroll_into_view("validation.run")
+        client.click("wizard.next")
+        client.set_text("path.game", "/tmp/x")
+        client.key("Escape")
+        self.assertEqual(server.requests, [
+            {"cmd": "snapshot"},
+            {"cmd": "scroll_into_view", "id": "validation.run"},
+            {"cmd": "click", "id": "wizard.next"},
+            {"cmd": "set_text", "id": "path.game", "text": "/tmp/x"},
+            {"cmd": "key", "key": "Escape"},
+        ])
+
+    def test_failed_command_still_returns_the_snapshot_and_error(self):
+        reply = json.dumps({"ok": False, "error": "control_disabled:x",
+                            "snapshot": {"frame": 1}})
+        _, client = self.serve(reply)
+        response = client.click("x")
+        self.assertFalse(response["ok"])
+        self.assertEqual(response["error"], "control_disabled:x")
+
+    def test_reply_without_a_snapshot_is_a_protocol_error(self):
+        _, client = self.serve(json.dumps({"ok": False, "error": "invalid_request:boom"}))
+        with self.assertRaises(gui_rust.Blocked) as caught:
+            client.snapshot()
+        self.assertIn("automation_protocol_error", str(caught.exception))
+        self.assertIn("invalid_request:boom", str(caught.exception))
+
+    def test_peer_hangup_means_the_desktop_exited(self):
+        _, client = self.serve(None)
+        with self.assertRaises(gui_rust.Blocked) as caught:
+            client.snapshot()
+        self.assertEqual(str(caught.exception), "desktop_exited_before_completion")
+
+    def test_requests_before_connecting_are_blocked(self):
+        with self.assertRaises(gui_rust.Blocked) as caught:
+            gui_rust.AutomationClient(self.path).snapshot()
+        self.assertEqual(str(caught.exception), "automation_socket_not_connected")
+
+    def test_connect_gives_up_when_no_socket_appears(self):
+        ticks = iter(range(1000))
+        client = gui_rust.AutomationClient(self.path)
+        self.assertFalse(client.connect(5, clock=lambda: next(ticks), sleep=lambda _: None))
+        self.assertIsNone(client._sock)
+
+
+class FakeBridgeClient:
+    """In-memory stand-in for the app: a small wizard state machine behind the client API."""
+
+    IDS = ("nav.summary", "selection.select_all", "nav.validation", "validation.run",
+           "validation.install_selected", "wizard.next", "modal.install.confirm",
+           "modal.telemetry.keep_off", "validation.trust_processes")
+
+    def __init__(self, telemetry_first=False):
+        self.calls = []
+        self.state = {
+            "wizard_page": "Welcome", "utility": False, "page": 0, "modals": [],
+            "busy": False, "validated": False, "validation_passed": None,
+            "validation_active": False, "installing_active": False,
+            "completed_base": None, "finished": False, "recent_logs": [],
+            "selected_widescreen": 0, "selection_summary": "Base build: 2 of 3 mods selected",
+            "sharing_edit_blocked": False, "installing_failed": False, "phase_failed": False,
+            "validation_status": "",
+        }
+        if telemetry_first:
+            self.state["modals"] = ["first_run_telemetry"]
+
+    def snap(self):
+        snapshot = dict(self.state)
+        snapshot["modals"] = list(self.state["modals"])
+        snapshot["controls"] = [
+            {"id": name, "label": name, "enabled": True,
+             "checked": (("click", name) in self.calls) if name == "validation.trust_processes" else None,
+             "rect": [10.0, 20.0, 30.0, 40.0]} for name in self.IDS]
+        return snapshot
+
+    def reply(self):
+        return {"ok": True, "snapshot": self.snap()}
+
+    def snapshot(self, deadline=None):
+        return self.snap()
+
+    def scroll_into_view(self, control_id, deadline=None):
+        self.calls.append(("scroll", control_id))
+        return self.reply()
+
+    def click(self, control_id, deadline=None):
+        self.calls.append(("click", control_id))
+        state = self.state
+        page = state["wizard_page"]
+        if control_id == "modal.telemetry.keep_off":
+            state["modals"].remove("first_run_telemetry")
+        elif control_id == "nav.summary":
+            state.update(utility=True, page=1)
+        elif control_id == "nav.validation":
+            state.update(utility=True, page=2)
+        elif control_id == "validation.run":
+            state.update(validated=True, validation_passed=True)
+        elif control_id == "validation.install_selected":
+            state.update(utility=False, wizard_page="InstallStart", validated=False)
+        elif control_id == "wizard.next":
+            if page in ("InstallStart", "WidescreenModSelection"):
+                state["modals"].append("install_confirmation_modal")
+            elif page == "BaseInstallComplete":
+                state.update(wizard_page="WidescreenModSelection", selected_widescreen=2,
+                             validated=False, validation_passed=None)
+        elif control_id == "modal.install.confirm":
+            state["modals"].remove("install_confirmation_modal")
+            if page == "InstallStart":
+                state.update(wizard_page="BaseInstallComplete", completed_base=["g1"])
+            else:
+                state.update(wizard_page="WidescreenComplete", finished=True)
+        return self.reply()
+
+
+class SemanticDriveTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp(prefix="ms-d-"))
+        self.addCleanup(shutil.rmtree, self.directory, True)
+        self.result = {}
+
+    def plan(self, **overrides):
+        plan = {"base_selected": 2, "base_total": 3, "click_select_all": False, "subset": True,
+                "needs_process_trust": False, "expected_components": ["g1", "g2"],
+                "base_guids": ["g1"], "remaining_guids": [], "widescreen_notice": False,
+                "widescreen_phase": "none"}
+        plan.update(overrides)
+        return plan
+
+    def run_drive(self, client, plan, complete_guide=False):
+        args = argparse.Namespace(timeout=30, complete_guide=complete_guide)
+
+        def fake_receipt(_args, result, _check, expected):
+            result["completed_guids"] = sorted(expected)
+            result["receipt_sha256"] = "0" * 64
+            result["verified_game_files"] = 1
+
+        with mock.patch.object(gui_rust, "verify_receipt", side_effect=fake_receipt):
+            gui_rust.drive_semantic(args, self.directory, self.result, plan, client,
+                                    gui_rust.time.monotonic() + 30, lambda: None,
+                                    lambda *a, **k: None)
+
+    def clicks(self, client):
+        return [name for kind, name in client.calls if kind == "click"]
+
+    def test_base_phase_walks_the_utility_pages_by_control_id(self):
+        client = FakeBridgeClient()
+        self.run_drive(client, self.plan())
+        self.assertEqual(self.clicks(client), [
+            "nav.summary", "nav.validation", "validation.run",
+            "validation.install_selected", "wizard.next", "modal.install.confirm"])
+        self.assertTrue(self.result["ui_completed"])
+        self.assertEqual(self.result["selection_summary"]["mode"], "automation_socket")
+        self.assertTrue(self.result["selection_summary"]["matched"])
+        events = json.loads((self.directory / "clicks.json").read_text())
+        self.assertEqual(events[0]["id"], "nav.summary")
+
+    def test_telemetry_prompt_is_dismissed_semantically(self):
+        client = FakeBridgeClient(telemetry_first=True)
+        self.run_drive(client, self.plan(subset=False))
+        self.assertEqual(self.clicks(client)[0], "modal.telemetry.keep_off")
+
+    def test_widescreen_phase_validates_inline_without_the_utility_detour(self):
+        client = FakeBridgeClient()
+        plan = self.plan(remaining_guids=["g2"], widescreen_phase="pending")
+        self.run_drive(client, plan, complete_guide=True)
+        clicks = self.clicks(client)
+        remaining = clicks[clicks.index("modal.install.confirm") + 1:]
+        self.assertEqual(remaining[-3:], ["validation.run", "wizard.next", "modal.install.confirm"])
+        self.assertNotIn("nav.validation", remaining)
+        self.assertNotIn("nav.summary", remaining)
+        scroll = client.calls.index(("scroll", "validation.run"))
+        last_run = len(client.calls) - 1 - client.calls[::-1].index(("click", "validation.run"))
+        self.assertLess(scroll, last_run)
+        self.assertEqual(self.result["widescreen_phase"], "completed_and_verified")
+        self.assertEqual([p["phase"] for p in self.result["phases"]], ["base", "remaining"])
+        self.assertTrue(self.result["complete_guide"])
+
+    def test_external_program_trust_clicks_the_native_checkbox_by_id(self):
+        client = FakeBridgeClient()
+        self.run_drive(client, self.plan(needs_process_trust=True, subset=False))
+        self.assertIn("validation.trust_processes", self.clicks(client))
+        self.assertEqual(self.result["external_program_trust"], "native_checkbox_in_fresh_desktop")
+
+    def test_installation_failure_in_the_snapshot_blocks_the_run(self):
+        client = FakeBridgeClient()
+        client.state["installing_failed"] = True
+        client.state["recent_logs"] = ["ERROR: patcher exited with status 1"]
+        with self.assertRaises(gui_rust.Blocked) as caught:
+            self.run_drive(client, self.plan())
+        self.assertEqual(str(caught.exception), "installation_stopped")
+        self.assertEqual(client.calls, [])
+
+    def test_visible_failure_text_blocks_with_context(self):
+        snapshot = {"recent_logs": [], "validation_status": "Validation failed: missing archive"}
+        result = {"stage": "validation"}
+        with self.assertRaises(gui_rust.Blocked) as caught:
+            gui_rust.check_semantic_failures(snapshot, result)
+        self.assertEqual(str(caught.exception), "visible_review_validation_or_install_error")
+        self.assertIn("Validation failed", result["visible_failure"]["matched"])
+
+    def test_clean_snapshot_passes_the_failure_check(self):
+        gui_rust.check_semantic_failures(
+            {"recent_logs": ["Installing mod 1"], "validation_status": "Validation passed"}, {})
+
+    def test_control_entry_finds_controls_by_id_only(self):
+        snapshot = {"controls": [{"id": "a", "enabled": True}]}
+        self.assertEqual(gui_rust.control_entry(snapshot, "a"), {"id": "a", "enabled": True})
+        self.assertIsNone(gui_rust.control_entry(snapshot, "b"))
+        self.assertIsNone(gui_rust.control_entry({}, "a"))
 
 
 if __name__ == "__main__":

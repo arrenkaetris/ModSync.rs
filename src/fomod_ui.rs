@@ -22,6 +22,7 @@ pub struct Editor {
     cancel: Arc<AtomicBool>,
     error: String,
     open: bool,
+    shown: bool,
     dismiss_non_fomod: bool,
     detected_fomod: bool,
     step_cursor: usize,
@@ -78,6 +79,7 @@ impl Editor {
         self.step_cursor = 0;
         self.error.clear();
         self.open = true;
+        self.shown = false;
         self.dismiss_non_fomod = dismiss_non_fomod;
         self.detected_fomod = false;
         self.filename = path
@@ -177,124 +179,156 @@ impl Editor {
         if !self.open {
             return None;
         }
+        let was_shown = self.shown;
         let mut outcome = None;
-        egui::Modal::new(egui::Id::new("fomod_editor")).show(ctx, |ui| {
-            ui.set_width((ctx.screen_rect().width() - 48.0).clamp(180.0, 540.0));
-            ui.heading(format!("Configure {}", self.filename));
-            if self.receiver.is_some() {
-                ui.spinner();
-                ui.label("Reading archive…");
-            }
-            if let Some(module) = &mut self.module {
-                ui.label(&module.config.name);
-                let warnings = &self.fallback_warnings;
-                if !warnings.is_empty() {
-                    ui.colored_label(
-                        egui::Color32::YELLOW,
-                        "Installer compatibility warnings — review before Finish",
-                    );
-                    egui::ScrollArea::vertical()
-                        .id_salt("fomod_compatibility_warnings")
-                        .max_height(120.0)
-                        .show(ui, |ui| {
-                            for warning in warnings {
-                                ui.label(warning);
-                            }
-                        });
+        let response = crate::ui::automation::with_modal("fomod_editor", || {
+            use crate::ui::automation::ResponseExt as _;
+            egui::Modal::new(egui::Id::new("fomod_editor")).show(ctx, |ui| {
+                ui.set_width((ctx.screen_rect().width() - 48.0).clamp(180.0, 540.0));
+                ui.heading(format!("Configure {}", self.filename));
+                if self.receiver.is_some() {
+                    ui.spinner();
+                    ui.label("Reading archive…");
                 }
-                let visible = visible_steps(&module.config.steps);
-                self.step_cursor = self.step_cursor.min(visible.len().saturating_sub(1));
-                if visible.is_empty() {
-                    ui.label("This package has no optional install steps.");
-                } else {
-                    ui.label(format!(
-                        "Step {} of {}",
-                        self.step_cursor + 1,
-                        visible.len()
-                    ));
-                }
-                egui::ScrollArea::vertical()
-                    .max_height((ctx.screen_rect().height() - 180.0).clamp(60.0, 420.0))
-                    .show(ui, |ui| {
-                        for &index in visible.get(self.step_cursor).into_iter() {
-                            let step = &mut module.config.steps[index];
-                            ui.push_id(index, |ui| {
-                                ui.heading(&step.name);
-                                for (group_index, group) in step.groups.iter_mut().enumerate() {
-                                    ui.push_id(group_index, |ui| {
-                                        ui.label(format!("{} ({:?})", group.name, group.kind));
-                                        for plugin_index in 0..group.plugins().len() {
-                                            let plugin = &group.plugins()[plugin_index];
-                                            let mut selected = plugin.selected;
-                                            let label = if plugin.required {
-                                                format!("{} (required)", plugin.name)
-                                            } else {
-                                                plugin.name.clone()
-                                            };
-                                            let response = ui.add_enabled(
-                                                !plugin.required,
-                                                egui::Checkbox::new(&mut selected, label),
-                                            );
-                                            if !plugin.description.trim().is_empty() {
-                                                ui.label(&plugin.description);
-                                            }
-                                            if response.changed() {
-                                                self.error.clear();
-                                                if let Err(error) =
-                                                    group.set_selected(plugin_index, selected)
-                                                {
-                                                    self.error = error.to_string();
-                                                }
-                                            }
-                                        }
-                                        if let Err(error) = group.validate() {
-                                            ui.label(error.to_string());
-                                        }
-                                    });
+                if let Some(module) = &mut self.module {
+                    ui.label(&module.config.name);
+                    let warnings = &self.fallback_warnings;
+                    if !warnings.is_empty() {
+                        ui.colored_label(
+                            egui::Color32::YELLOW,
+                            "Installer compatibility warnings — review before Finish",
+                        );
+                        egui::ScrollArea::vertical()
+                            .id_salt("fomod_compatibility_warnings")
+                            .max_height(120.0)
+                            .show(ui, |ui| {
+                                for warning in warnings {
+                                    ui.label(warning);
                                 }
                             });
+                    }
+                    let visible = visible_steps(&module.config.steps);
+                    self.step_cursor = self.step_cursor.min(visible.len().saturating_sub(1));
+                    if visible.is_empty() {
+                        ui.label("This package has no optional install steps.");
+                    } else {
+                        ui.label(format!(
+                            "Step {} of {}",
+                            self.step_cursor + 1,
+                            visible.len()
+                        ));
+                    }
+                    egui::ScrollArea::vertical()
+                        .max_height((ctx.screen_rect().height() - 180.0).clamp(60.0, 420.0))
+                        .show(ui, |ui| {
+                            for &index in visible.get(self.step_cursor).into_iter() {
+                                let step = &mut module.config.steps[index];
+                                ui.push_id(index, |ui| {
+                                    ui.heading(&step.name);
+                                    for (group_index, group) in step.groups.iter_mut().enumerate() {
+                                        ui.push_id(group_index, |ui| {
+                                            ui.label(format!("{} ({:?})", group.name, group.kind));
+                                            for plugin_index in 0..group.plugins().len() {
+                                                let plugin = &group.plugins()[plugin_index];
+                                                let mut selected = plugin.selected;
+                                                let label = if plugin.required {
+                                                    format!("{} (required)", plugin.name)
+                                                } else {
+                                                    plugin.name.clone()
+                                                };
+                                                let response = ui.add_enabled(
+                                                    !plugin.required,
+                                                    egui::Checkbox::new(&mut selected, label.clone()),
+                                                );
+                                                let response = response.auto_check(
+                                                    &format!(
+                                                        "modal.fomod.plugin.{index}.{group_index}.{plugin_index}"
+                                                    ),
+                                                    &label,
+                                                    selected,
+                                                );
+                                                if !plugin.description.trim().is_empty() {
+                                                    ui.label(&plugin.description);
+                                                }
+                                                if response.changed() {
+                                                    self.error.clear();
+                                                    if let Err(error) =
+                                                        group.set_selected(plugin_index, selected)
+                                                    {
+                                                        self.error = error.to_string();
+                                                    }
+                                                }
+                                            }
+                                            if let Err(error) = group.validate() {
+                                                ui.label(error.to_string());
+                                            }
+                                        });
+                                    }
+                                });
+                            }
+                        });
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(self.step_cursor > 0, egui::Button::new("Back"))
+                            .auto_id("modal.fomod.back", "Back")
+                            .clicked()
+                        {
+                            self.step_cursor -= 1;
+                            self.error.clear();
+                        }
+                        let last = self.step_cursor + 1 >= visible.len();
+                        let next_label = if last { "Use these choices" } else { "Next" };
+                        if ui
+                            .button(next_label)
+                            .auto_id("modal.fomod.next", next_label)
+                            .clicked()
+                        {
+                            match advance_step(&module.config.steps, &mut self.step_cursor) {
+                                Ok(false) => self.error.clear(),
+                                Ok(true) => {
+                                    match ChoicesFile::capture(&self.filename, &module.config.steps)
+                                    {
+                                        Ok(choices) => {
+                                            outcome = Some(Outcome::Choices(choices));
+                                            self.open = false;
+                                            self.shown = false;
+                                        }
+                                        Err(error) => self.error = error.to_string(),
+                                    }
+                                }
+                                Err(error) => self.error = error.to_string(),
+                            }
                         }
                     });
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(self.step_cursor > 0, egui::Button::new("Back"))
-                        .clicked()
-                    {
-                        self.step_cursor -= 1;
-                        self.error.clear();
-                    }
-                    let last = self.step_cursor + 1 >= visible.len();
-                    if ui
-                        .button(if last { "Use these choices" } else { "Next" })
-                        .clicked()
-                    {
-                        match advance_step(&module.config.steps, &mut self.step_cursor) {
-                            Ok(false) => self.error.clear(),
-                            Ok(true) => {
-                                match ChoicesFile::capture(&self.filename, &module.config.steps) {
-                                    Ok(choices) => {
-                                        outcome = Some(Outcome::Choices(choices));
-                                        self.open = false;
-                                    }
-                                    Err(error) => self.error = error.to_string(),
-                                }
-                            }
-                            Err(error) => self.error = error.to_string(),
-                        }
-                    }
-                });
-            }
-            if !self.error.is_empty() {
-                ui.colored_label(egui::Color32::RED, &self.error);
-            }
-            if ui.button("Cancel").clicked() {
+                }
+                if !self.error.is_empty() {
+                    ui.colored_label(egui::Color32::RED, &self.error);
+                }
+                if ui
+                    .button("Cancel")
+                    .auto_id("modal.fomod.cancel", "Cancel")
+                    .clicked()
+                {
+                    self.cancel.store(true, Ordering::Relaxed);
+                    self.receiver = None;
+                    self.module = None;
+                    self.open = false;
+                    self.shown = false;
+                    outcome = self.dismissal();
+                }
+            })
+        });
+        if self.open {
+            self.shown = true;
+            if was_shown && response.should_close() {
                 self.cancel.store(true, Ordering::Relaxed);
                 self.receiver = None;
                 self.module = None;
                 self.open = false;
+                self.shown = false;
                 outcome = self.dismissal();
             }
-        });
+        }
         outcome
     }
 }

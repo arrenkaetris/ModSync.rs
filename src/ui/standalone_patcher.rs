@@ -215,7 +215,7 @@ impl App {
             || self.sharing.closing
             || !self.standalone.closed()
             || self.fomod_pending();
-        egui::Window::new("Standalone HoloPatcher").open(&mut open).default_width(620.0).show(ctx, |ui| {
+        egui::Window::new("Standalone HoloPatcher").open(&mut open).default_width(620.0).vscroll(true).show(ctx, |ui| {
             ui.label("Runs outside guide installation. No rollback snapshot or installation receipt is created.");
             ui.label("Configured game/mod roots are locked and checked for unfinished recovery. Arguments may target other locations; those locations are not protected by this lock.");
             ui.add_enabled_ui(!busy, |ui| {

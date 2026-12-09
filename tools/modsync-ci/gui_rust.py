@@ -43,6 +43,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -145,6 +146,437 @@ BANNER_OCR_SCALES = (1, 2)
 
 class Blocked(Exception):
     pass
+
+
+class AutomationClient:
+    """Line-delimited JSON client for ModSync's opt-in `--automation-socket` bridge."""
+
+    def __init__(self, path, timeout=30.0):
+        self.path = Path(path)
+        self.timeout = timeout
+        self._sock = None
+        self._file = None
+
+    def connect(self, limit, check=lambda: None, clock=time.monotonic, sleep=time.sleep):
+        while clock() < limit:
+            check()
+            try:
+                if os.name == "posix" and hasattr(socket, "AF_UNIX"):
+                    if self.path.exists():
+                        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        sock.settimeout(max(0.5, min(self.timeout, limit - clock())))
+                        sock.connect(str(self.path))
+                        self._sock = sock
+                        self._file = sock.makefile("r", encoding="utf-8")
+                        return True
+                elif self.path.is_file():
+                    address = self.path.read_text(encoding="utf-8").strip()
+                    if ":" in address:
+                        host, port = address.rsplit(":", 1)
+                        sock = socket.create_connection(
+                            (host, int(port)),
+                            timeout=max(0.5, min(self.timeout, limit - clock())),
+                        )
+                        self._sock = sock
+                        self._file = sock.makefile("r", encoding="utf-8")
+                        return True
+            except OSError:
+                pass
+            sleep(0.05)
+        return False
+
+    def close(self):
+        try:
+            if self._file is not None:
+                self._file.close()
+        except OSError:
+            pass
+        try:
+            if self._sock is not None:
+                self._sock.close()
+        except OSError:
+            pass
+        self._file = None
+        self._sock = None
+
+    def request(self, payload, deadline=None):
+        if self._sock is None or self._file is None:
+            raise Blocked("automation_socket_not_connected")
+        if deadline is not None and hasattr(time, "time"):
+            self._sock.settimeout(max(0.5, min(self.timeout, deadline - time.monotonic())))
+        raw_req = json.dumps(payload, separators=(",", ":")) + "\n"
+        try:
+            self._sock.sendall(raw_req.encode("utf-8"))
+            line = self._file.readline()
+        except OSError as error:
+            raise Blocked("desktop_exited_before_completion") from error
+        if not line:
+            raise Blocked("desktop_exited_before_completion")
+        response = json.loads(line)
+        if not isinstance(response, dict) or "snapshot" not in response:
+            raise Blocked("automation_protocol_error: " + str(response.get("error") if isinstance(response, dict) else line)[:120])
+        return response
+
+    def snapshot(self, deadline=None):
+        return self.request({"cmd": "snapshot"}, deadline=deadline)["snapshot"]
+
+    def scroll_into_view(self, control_id, deadline=None):
+        return self.request({"cmd": "scroll_into_view", "id": control_id}, deadline=deadline)
+
+    def click(self, control_id, deadline=None):
+        return self.request({"cmd": "click", "id": control_id}, deadline=deadline)
+
+    def set_text(self, control_id, text, deadline=None):
+        return self.request({"cmd": "set_text", "id": control_id, "text": text}, deadline=deadline)
+
+    def key(self, key_name, deadline=None):
+        return self.request({"cmd": "key", "key": key_name}, deadline=deadline)
+
+
+def check_semantic_failures(snap, result):
+    logs = [str(line) for line in snap.get("recent_logs", []) if str(line).strip()]
+    status = str(snap.get("validation_status", "")).strip()
+    combined = "\n".join([*logs, status] if status else logs)
+    if snap.get("installing_failed") or snap.get("phase_failed") or INSTALLATION_FAILURE_MARKER.search(combined):
+        record_installation_failure(result, logs or ([status] if status else []))
+        raise Blocked("installation_stopped")
+    visible_failure_text = QUOTED_ERROR_PATTERN_LABEL.sub(
+        lambda match: re.sub(r"[^\n]", " ", match.group()), combined)
+    failure = re.search(
+        r"validation (?:failed|stopped|did not complete)|installation (?:failed|stopped|review blocked)|"
+        r"review remains open|requires? review|unreviewed|"
+        r"result discarded|not applied|recovery required|\bERROR\s*:",
+        visible_failure_text, re.IGNORECASE,
+    )
+    if failure:
+        result["visible_failure"] = {
+            "stage": result.get("stage"),
+            "matched": failure.group()[:160],
+            "ocr_context": combined[max(0, failure.start() - 80):failure.end() + 160],
+        }
+        raise Blocked("visible_review_validation_or_install_error")
+
+
+def control_entry(snap, control_id):
+    for item in snap.get("controls", ()):
+        if item.get("id") == control_id:
+            return item
+    return None
+
+
+def wait_for_semantic_selection_summary(client, plan, result, private, deadline, check_time,
+                                        window=SUMMARY_WINDOW_SECONDS):
+    expected = (plan["base_selected"], plan["base_total"])
+    summary = {"expected": "Base build: %d of %d mods selected" % expected,
+               "observed": [], "attempts": 0, "matched": False, "ocr_tail": "",
+               "mode": "automation_socket"}
+    result["selection_summary"] = summary
+    limit = min(deadline, time.monotonic() + window)
+    while True:
+        check_time()
+        snap = client.snapshot(deadline)
+        check_semantic_failures(snap, result)
+        summary["attempts"] += 1
+        line = " ".join(str(snap.get("selection_summary") or "").split())
+        if line:
+            summary["ocr_tail"] = line
+            for fragment in SUMMARY_FRAGMENT.finditer(line):
+                shown = " ".join(fragment.group(0).split())
+                found = SUMMARY_PATTERN.search(shown)
+                if found and (int(found.group(1)), int(found.group(2))) == expected:
+                    summary["matched"] = True
+                if shown not in summary["observed"]:
+                    summary["observed"] = (summary["observed"] + [shown])[-6:]
+        save(private / "selection-summary.json", summary)
+        if summary["matched"]:
+            return summary
+        if time.monotonic() >= limit:
+            raise Blocked("selection_summary_does_not_match_expected_subset")
+        time.sleep(0.05)
+
+
+def drive_semantic(args, private, result, plan, client, deadline, check_time, mark):
+    events = []
+
+    def record_event(control_id, label, snap):
+        entry = control_entry(snap, control_id)
+        rect = entry.get("rect", [0, 0, 0, 0]) if entry else [0, 0, 0, 0]
+        cx = int((rect[0] + rect[2]) / 2)
+        cy = int((rect[1] + rect[3]) / 2)
+        events.append({"control": label, "id": control_id, "coordinates": (cx, cy), "matched": label})
+        save(private / "clicks.json", events)
+        print("gui_rust: semantic click %r (%s) at (%d, %d)" % (label, control_id, cx, cy), flush=True)
+        return cx, cy
+
+    def clear_gates(snap):
+        if "first_run_telemetry" in snap.get("modals", ()):
+            res = client.click("modal.telemetry.keep_off", deadline)
+            record_event("modal.telemetry.keep_off", "Keep telemetry off", snap)
+            return res["snapshot"]
+        if snap.get("sharing_edit_blocked"):
+            pause = control_entry(snap, "sharing.pause_to_edit")
+            if pause and pause.get("enabled"):
+                res = client.click("sharing.pause_to_edit", deadline)
+                record_event("sharing.pause_to_edit", "Pause sharing to edit", snap)
+                return res["snapshot"]
+        return None
+
+    def semantic_transition(name, control_id, label, predicate, reason,
+                            window=NAV_WINDOW_SECONDS, retry=True, scroll_first=False,
+                            require_click=False):
+        result["stage"] = name + "_navigation"
+        mark()
+        navigation = {"label": label, "id": control_id, "mode": "automation_socket",
+                      "attempts": 0, "reached": False, "label_not_found": 0,
+                      "clicks": [], "ocr_tail": "", "window_seconds": window,
+                      "busy_waits": 0, "busy_text": "", "retry": retry, "label_clicks": 0}
+        result[name + "_navigation"] = navigation
+        evidence = name + "-navigation"
+        started = time.monotonic()
+        limit = min(deadline, started + window)
+        last_click = started - NAV_RETRY_SECONDS
+        scrolled = False
+
+        while True:
+            check_time()
+            snap = client.snapshot(deadline)
+            navigation["attempts"] += 1
+            check_semantic_failures(snap, result)
+            if (not require_click or navigation["label_clicks"] > 0) and predicate(snap):
+                navigation["reached"] = True
+                save(private / (evidence + ".json"), navigation)
+                return snap
+            gated = clear_gates(snap)
+            if gated is not None:
+                continue
+            now = time.monotonic()
+            if snap.get("busy"):
+                navigation["busy_waits"] += 1
+                navigation["busy_text"] = "busy"
+            entry = control_entry(snap, control_id)
+            if entry is None:
+                navigation["label_not_found"] += 1
+            else:
+                if scroll_first and not scrolled:
+                    snap = client.scroll_into_view(control_id, deadline)["snapshot"]
+                    entry = control_entry(snap, control_id)
+                    scrolled = True
+                can_click = bool(entry and entry.get("enabled")) and not snap.get("busy")
+                due = (navigation["label_clicks"] == 0
+                       or (retry and now - last_click >= 1.0)
+                       or (not retry and navigation["label_clicks"] == 1 and now - last_click >= 10.0))
+                if can_click and due:
+                    cx, cy = record_event(control_id, label, snap)
+                    res = client.click(control_id, deadline)
+                    last_click = now
+                    navigation["label_clicks"] += 1
+                    navigation["clicks"] = (navigation["clicks"] + [{
+                        "control": label, "id": control_id, "x": cx, "y": cy,
+                        "after_seconds": round(now - started, 2), "matched": label}])[-12:]
+                    snap = res["snapshot"]
+                    check_semantic_failures(snap, result)
+                    if predicate(snap):
+                        navigation["reached"] = True
+                        save(private / (evidence + ".json"), navigation)
+                        return snap
+                    continue
+            if now >= limit:
+                save(private / (evidence + ".json"), navigation)
+                raise Blocked(reason)
+            time.sleep(0.05)
+
+    def wait_until(stage_name, predicate, reason, window=None):
+        result["stage"] = stage_name
+        mark()
+        limit = min(deadline, time.monotonic() + (window or args.timeout))
+        while True:
+            check_time()
+            snap = client.snapshot(deadline)
+            check_semantic_failures(snap, result)
+            gated = clear_gates(snap)
+            if gated is not None:
+                snap = gated
+            if predicate(snap):
+                return snap
+            if time.monotonic() >= limit:
+                raise Blocked(reason)
+            time.sleep(0.05)
+
+    mark("install")
+    semantic_transition(
+        "summary", "nav.summary", SUMMARY_NAV_LABEL,
+        lambda s: s.get("utility") is True and s.get("page") == 1 and not s.get("sharing_edit_blocked"),
+        "summary_page_not_reached", window=FIRST_NAV_WINDOW_SECONDS,
+    )
+    if plan["click_select_all"]:
+        snap = wait_until(
+            "Select all",
+            lambda s: not s.get("busy") and bool((control_entry(s, "selection.select_all") or {}).get("enabled")),
+            "visible_control_missing", window=NAV_WINDOW_SECONDS,
+        )
+        record_event("selection.select_all", "Select all", snap)
+        res = client.click("selection.select_all", deadline)
+        if not res.get("ok"):
+            raise Blocked("visible_control_missing")
+        wait_until("Select all", lambda s: not s.get("busy"), "gui_timeout", window=NAV_WINDOW_SECONDS)
+    if plan["subset"]:
+        result["stage"] = "selection_summary"
+        mark()
+        wait_for_semantic_selection_summary(client, plan, result, private, deadline, check_time)
+    semantic_transition(
+        "validation_page", "nav.validation", VALIDATION_NAV_LABEL,
+        lambda s: s.get("utility") is True and s.get("page") == 2 and not s.get("sharing_edit_blocked"),
+        "validation_page_not_reached",
+    )
+    if plan.get("needs_process_trust"):
+        snap = wait_until(
+            "Trust this guide to run external programs",
+            lambda s: not s.get("busy") and bool((control_entry(s, "validation.trust_processes") or {}).get("enabled")),
+            "visible_control_missing", window=NAV_WINDOW_SECONDS,
+        )
+        trust = control_entry(snap, "validation.trust_processes")
+        if trust and trust.get("checked") is not True:
+            record_event("validation.trust_processes", "Trust this guide to run external programs", snap)
+            res = client.click("validation.trust_processes", deadline)
+            if not res.get("ok") or (control_entry(res["snapshot"], "validation.trust_processes") or {}).get("checked") is not True:
+                raise Blocked("visible_control_missing")
+        result["external_program_trust"] = "native_checkbox_in_fresh_desktop"
+    semantic_transition(
+        "validation_start", "validation.run", "Run validation",
+        lambda s: bool(s.get("validation_active") or s.get("validated") or s.get("validation_passed") is not None),
+        "validation_not_started", retry=False, require_click=True,
+    )
+    wait_until(
+        "validation",
+        lambda s: (not s.get("validation_active") and not s.get("busy")
+                   and s.get("validated") is True and s.get("validation_passed") is True),
+        "visible_control_missing",
+    )
+    semantic_transition(
+        "install_review", "validation.install_selected", "Install selected mods",
+        lambda s: s.get("utility") is False and s.get("wizard_page") == "InstallStart",
+        "install_review_not_reached",
+    )
+    semantic_transition(
+        "install_confirmation", "wizard.next", "Next",
+        lambda s: "install_confirmation_modal" in s.get("modals", ()),
+        "install_confirmation_not_reached", retry=False, require_click=True,
+    )
+    semantic_transition(
+        "installation_start", "modal.install.confirm", "Create snapshot and install",
+        lambda s: ("install_confirmation_modal" not in s.get("modals", ())
+                   and (s.get("installing_active")
+                        or s.get("wizard_page") in ("Installing", "BaseInstallComplete", "Finished")
+                        or s.get("completed_base") is not None
+                        or s.get("finished") is True)),
+        "installation_not_started", retry=False, require_click=True,
+    )
+    wait_until(
+        "installation",
+        lambda s: (not s.get("installing_active") and not s.get("busy")
+                   and (s.get("completed_base") is not None
+                        or s.get("finished") is True
+                        or any(re.search(INSTALLATION_COMPLETE_PATTERN, line, re.IGNORECASE)
+                               for line in s.get("recent_logs", ())))),
+        "visible_control_missing",
+    )
+    result["ui_completed"] = True
+    mark(stage="receipt")
+    if not getattr(args, "complete_guide", False):
+        verify_receipt(args, result, check_time, plan["expected_components"])
+        return
+
+    phases = []
+
+    def record_phase(phase, installed, cumulative, validation, confirmation):
+        verify_receipt(args, result, check_time, cumulative)
+        phases.append({
+            "phase": phase,
+            "expected_guids": sorted(installed),
+            "completed_guids": result["completed_guids"],
+            "validation_passed": validation,
+            "snapshot_confirmed": (
+                result[confirmation + "_navigation"]["reached"]
+                and result[("installation_start" if phase == "base" else
+                            "remaining_installation_start") + "_navigation"]["reached"]
+            ),
+            "ui_completed": True,
+            "receipt_sha256": result["receipt_sha256"],
+            "verified_game_files": result["verified_game_files"],
+        })
+        result["phases"] = phases
+        result["status"] = "blocked"
+        result["ui_completed"] = False
+
+    record_phase("base", plan["base_guids"], plan["base_guids"], True, "install_confirmation")
+    if plan["remaining_guids"]:
+        semantic_transition(
+            "base_completion", "wizard.next", "Continue",
+            lambda s: s.get("wizard_page") == "BaseInstallComplete",
+            "base_completion_page_not_reached",
+        )
+        if plan["widescreen_notice"]:
+            semantic_transition(
+                "widescreen_notice", "wizard.next", "Next",
+                lambda s: s.get("wizard_page") == "WidescreenNotice",
+                "widescreen_notice_not_reached",
+            )
+        semantic_transition(
+            "remaining_selection", "wizard.next", "Next",
+            lambda s: (s.get("utility") is False
+                       and s.get("wizard_page") == "WidescreenModSelection"
+                       and int(s.get("selected_widescreen", 0)) > 0),
+            "remaining_selection_not_reached",
+        )
+        # Drive remaining-phase validation inline on Page::WidescreenModSelection
+        # via scroll_into_view + click on validation.run without utility-tab detour.
+        semantic_transition(
+            "remaining_validation_start", "validation.run", "Run validation",
+            lambda s: (s.get("utility") is False
+                       and s.get("wizard_page") == "WidescreenModSelection"
+                       and bool(s.get("validation_active") or s.get("validated")
+                                or s.get("validation_passed") is not None)),
+            "remaining_validation_not_started",
+            retry=False, scroll_first=True, require_click=True,
+        )
+        wait_until(
+            "remaining_validation",
+            lambda s: (s.get("utility") is False
+                       and s.get("wizard_page") == "WidescreenModSelection"
+                       and not s.get("validation_active") and not s.get("busy")
+                       and s.get("validated") is True and s.get("validation_passed") is True),
+            "visible_control_missing",
+        )
+        semantic_transition(
+            "remaining_confirmation", "wizard.next", "Next",
+            lambda s: "install_confirmation_modal" in s.get("modals", ()),
+            "remaining_confirmation_not_reached", retry=False, require_click=True,
+        )
+        semantic_transition(
+            "remaining_installation_start", "modal.install.confirm", "Create snapshot and install",
+            lambda s: ("install_confirmation_modal" not in s.get("modals", ())
+                       and (s.get("installing_active")
+                            or s.get("wizard_page") in ("WidescreenInstalling", "WidescreenComplete", "Finished")
+                            or s.get("finished") is True)),
+            "remaining_installation_not_started", retry=False, require_click=True,
+        )
+        wait_until(
+            "remaining_installation",
+            lambda s: (not s.get("installing_active") and not s.get("busy")
+                       and (s.get("finished") is True
+                            or s.get("wizard_page") in ("WidescreenComplete", "Finished")
+                            or any(re.search(INSTALLATION_COMPLETE_PATTERN, line, re.IGNORECASE)
+                                   for line in s.get("recent_logs", ())))),
+            "visible_control_missing",
+        )
+        record_phase("remaining", plan["remaining_guids"], plan["expected_components"],
+                     True, "remaining_confirmation")
+        result["widescreen_phase"] = "completed_and_verified"
+    elif plan["widescreen_phase"] == "pending":
+        result["widescreen_phase"] = "not_installed_due_to_policy"
+    verify_receipt(args, result, check_time, plan["expected_components"])
+    result["ui_completed"] = True
+    result["complete_guide"] = True
 
 
 EXECUTE_RUNNER_PATHS = ("execute_request_dir", "execute_xvfb", "execute_wine",
@@ -897,22 +1329,14 @@ def stop(process):
 
 
 def drive(args, private, result):
-    for module in ("pyautogui", "pytesseract", "PIL"):
-        if importlib.util.find_spec(module) is None:
-            raise Blocked("missing_python_dependency_" + module)
-    import pyautogui
-    import pytesseract
-    from PIL import ImageGrab
-
     plan = json.loads((private / "selection-plan.json").read_text(encoding="utf-8"))
     driven_input = private / "input.toml"
     deadline = time.monotonic() + args.timeout
     process = None
     events = []
-    pyautogui.FAILSAFE = True
-    pyautogui.PAUSE = 0.15
     progress = {"phase": "preflight"}
     frame = {"height": 1}
+    pyautogui = pytesseract = ImageGrab = None
 
     def mark(phase=None, stage=None):
         progress["phase"] = phase or progress["phase"]
@@ -1254,121 +1678,149 @@ def drive(args, private, result):
     environment["WINIT_UNIX_BACKEND"] = "x11"
     environment["LIBGL_ALWAYS_SOFTWARE"] = "1"
     os.environ["OMP_THREAD_LIMIT"] = "1"
+    auto_dir = None
+    socket_path = private / "auto.sock"
+    if len(os.fsencode(str(socket_path))) > 90:
+        auto_dir = Path(tempfile.mkdtemp(prefix="ms-auto-"))
+        auto_dir.chmod(0o700)
+        socket_path = auto_dir / "auto.sock"
+    launch_argv = [*command, "--automation-socket", str(socket_path)]
+    client = AutomationClient(socket_path)
     try:
         with (private / "desktop.log").open("wb") as log:
-            process = live_output.Popen(command, cwd=private, env=environment,
+            process = live_output.Popen(launch_argv, cwd=private, env=environment,
                                        stdout=log, stderr=subprocess.STDOUT)
             mark("first_screenshot")
-            dismiss_telemetry_prompt()
-            transition("summary", SUMMARY_NAV_LABEL, SUMMARY_PAGE_MARKER, "summary_page_not_reached",
-                       pattern=SUMMARY_NAV_PATTERN, window=FIRST_NAV_WINDOW_SECONDS)
-            if plan["click_select_all"]:
-                click("Select all")
-            if plan["subset"]:
-                result["stage"] = "selection_summary"
-                mark()
-                wait_for_selection_summary(observe_summary, plan, result, private)
-            transition("validation_page", VALIDATION_NAV_LABEL, VALIDATION_PAGE_MARKER,
-                       "validation_page_not_reached")
-            if plan.get("needs_process_trust"):
-                # Actual native screenshots can OCR the leading g as q at 2x.
-                # Require the whole checkbox label; retry native scale as well.
-                click("Trust this guide to run external programs", window=NAV_WINDOW_SECONDS,
-                      pattern=r"\bTrust\s+this\s+[gq]uide\s+to\s+run\s+external\s+programs\b",
-                      scales=(2, 1))
-                result["external_program_trust"] = "native_checkbox_in_fresh_desktop"
-            transition("validation_start", "Run validation", VALIDATION_STARTED_MARKER,
-                       "validation_not_started")
-            result["stage"] = "validation"
-            mark()
-            locate("Validation passed", scales=BANNER_OCR_SCALES)
-            transition("install_review", "Install selected mods", INSTALL_REVIEW_MARKER,
-                       "install_review_not_reached")
-            transition("install_confirmation", "Next", INSTALL_CONFIRMATION_MARKER,
-                       "install_confirmation_not_reached", pattern=NEXT_PATTERN,
-                       scales=CONFIRMATION_OCR_SCALES, retry=False, page_marker=INSTALL_REVIEW_MARKER)
-            transition("installation_start", "Create snapshot and install",
-                       INSTALLATION_STARTED_MARKER, "installation_not_started",
-                       pattern=INSTALL_START_PATTERN, scales=INSTALL_START_OCR_SCALES,
-                       fragments=(INSTALL_START_FRAGMENTS, INSTALL_START_ANCHOR))
-            result["stage"] = "installation"
-            mark()
-            locate("Installation complete", pattern=INSTALLATION_COMPLETE_PATTERN,
-                   scales=BANNER_OCR_SCALES)
-            result["ui_completed"] = True
-            mark(stage="receipt")
-            if not getattr(args, "complete_guide", False):
-                verify_receipt(args, result, check_time, plan["expected_components"])
+            probe_seconds = 0.25 if not hasattr(time, "time") else min(15.0, max(1.0, deadline - time.monotonic()))
+            if client.connect(min(deadline, time.monotonic() + probe_seconds),
+                              check=check_time, clock=time.monotonic, sleep=time.sleep):
+                drive_semantic(args, private, result, plan, client, deadline, check_time, mark)
             else:
-                phases = []
-
-                def record_phase(phase, installed, cumulative, validation, confirmation):
-                    verify_receipt(args, result, check_time, cumulative)
-                    phases.append({"phase": phase, "expected_guids": sorted(installed),
-                        "completed_guids": result["completed_guids"],
-                        "validation_passed": validation,
-                        "snapshot_confirmed": (result[confirmation + "_navigation"]["reached"]
-                            and result[("installation_start" if phase == "base" else
-                                        "remaining_installation_start") + "_navigation"]["reached"]),
-                        "ui_completed": True, "receipt_sha256": result["receipt_sha256"],
-                        "verified_game_files": result["verified_game_files"]})
-                    result["phases"] = phases
-                    # A base receipt is intermediate evidence, never terminal success.
-                    result["status"] = "blocked"
-                    result["ui_completed"] = False
-
-                record_phase("base", plan["base_guids"], plan["base_guids"], True,
-                             "install_confirmation")
-                if plan["remaining_guids"]:
-                    transition("base_completion", "Continue",
-                        re.compile(r"Base\s*Installation\s*Complete", re.IGNORECASE),
-                        "base_completion_page_not_reached")
-                    if plan["widescreen_notice"]:
-                        transition("widescreen_notice", "Next",
-                            re.compile(r"Widescreen\s*Mods", re.IGNORECASE),
-                            "widescreen_notice_not_reached", pattern=NEXT_PATTERN)
-                    transition("remaining_selection", "Next",
-                        re.compile(r"\d+\s*widescreen\s*mods\s*selected", re.IGNORECASE),
-                        "remaining_selection_not_reached", pattern=NEXT_PATTERN)
-                    # The wizard embeds validation below the full widescreen
-                    # list; its controls can be below the viewport. The existing
-                    # utility tab exposes the same phase-aware validation without
-                    # changing selection, wizard position, or completed_base.
-                    transition("remaining_validation_page", VALIDATION_NAV_LABEL,
-                               VALIDATION_PAGE_MARKER, "remaining_validation_page_not_reached",
-                               window=FIRST_NAV_WINDOW_SECONDS)
-                    transition("remaining_validation_start", "Run validation",
-                               FRESH_VALIDATION_STARTED_MARKER,
-                               "remaining_validation_not_started", retry=False,
-                               fresh_after_click=True)
-                    result["stage"] = "remaining_validation"
+                client.close()
+                for module in ("pyautogui", "pytesseract", "PIL"):
+                    if importlib.util.find_spec(module) is None:
+                        raise Blocked("missing_python_dependency_" + module)
+                import pyautogui as _pyautogui
+                import pytesseract as _pytesseract
+                from PIL import ImageGrab as _image_grab
+                pyautogui = _pyautogui
+                pytesseract = _pytesseract
+                ImageGrab = _image_grab
+                pyautogui.FAILSAFE = True
+                pyautogui.PAUSE = 0.15
+                dismiss_telemetry_prompt()
+                transition("summary", SUMMARY_NAV_LABEL, SUMMARY_PAGE_MARKER, "summary_page_not_reached",
+                           pattern=SUMMARY_NAV_PATTERN, window=FIRST_NAV_WINDOW_SECONDS)
+                if plan["click_select_all"]:
+                    click("Select all")
+                if plan["subset"]:
+                    result["stage"] = "selection_summary"
                     mark()
-                    locate("Validation passed", scales=BANNER_OCR_SCALES)
-                    transition("remaining_wizard_return", "Return to wizard",
-                               re.compile(r"Widescreen\s*Mod\s*Selection", re.IGNORECASE),
-                               "remaining_wizard_not_reached")
-                    transition("remaining_confirmation", "Next", INSTALL_CONFIRMATION_MARKER,
-                               "remaining_confirmation_not_reached", pattern=NEXT_PATTERN,
-                               scales=CONFIRMATION_OCR_SCALES, retry=False,
-                               page_marker=re.compile(r"widescreen\s*mods\s*selected", re.IGNORECASE))
-                    transition("remaining_installation_start", "Create snapshot and install",
-                               INSTALLATION_STARTED_MARKER, "remaining_installation_not_started",
-                               pattern=INSTALL_START_PATTERN, scales=INSTALL_START_OCR_SCALES,
-                               fragments=(INSTALL_START_FRAGMENTS, INSTALL_START_ANCHOR))
-                    result["stage"] = "remaining_installation"
-                    mark()
-                    locate("Installation complete", pattern=INSTALLATION_COMPLETE_PATTERN,
-                           scales=BANNER_OCR_SCALES)
-                    record_phase("remaining", plan["remaining_guids"], plan["expected_components"],
-                                 True, "remaining_confirmation")
-                    result["widescreen_phase"] = "completed_and_verified"
-                elif plan["widescreen_phase"] == "pending":
-                    result["widescreen_phase"] = "not_installed_due_to_policy"
-                # Re-read the final cumulative receipt and all actual files after both phases.
-                verify_receipt(args, result, check_time, plan["expected_components"])
+                    wait_for_selection_summary(observe_summary, plan, result, private)
+                transition("validation_page", VALIDATION_NAV_LABEL, VALIDATION_PAGE_MARKER,
+                           "validation_page_not_reached")
+                if plan.get("needs_process_trust"):
+                    # Actual native screenshots can OCR the leading g as q at 2x.
+                    # Require the whole checkbox label; retry native scale as well.
+                    click("Trust this guide to run external programs", window=NAV_WINDOW_SECONDS,
+                          pattern=r"\bTrust\s+this\s+[gq]uide\s+to\s+run\s+external\s+programs\b",
+                          scales=(2, 1))
+                    result["external_program_trust"] = "native_checkbox_in_fresh_desktop"
+                transition("validation_start", "Run validation", VALIDATION_STARTED_MARKER,
+                           "validation_not_started")
+                result["stage"] = "validation"
+                mark()
+                locate("Validation passed", scales=BANNER_OCR_SCALES)
+                transition("install_review", "Install selected mods", INSTALL_REVIEW_MARKER,
+                           "install_review_not_reached")
+                transition("install_confirmation", "Next", INSTALL_CONFIRMATION_MARKER,
+                           "install_confirmation_not_reached", pattern=NEXT_PATTERN,
+                           scales=CONFIRMATION_OCR_SCALES, retry=False, page_marker=INSTALL_REVIEW_MARKER)
+                transition("installation_start", "Create snapshot and install",
+                           INSTALLATION_STARTED_MARKER, "installation_not_started",
+                           pattern=INSTALL_START_PATTERN, scales=INSTALL_START_OCR_SCALES,
+                           fragments=(INSTALL_START_FRAGMENTS, INSTALL_START_ANCHOR))
+                result["stage"] = "installation"
+                mark()
+                locate("Installation complete", pattern=INSTALLATION_COMPLETE_PATTERN,
+                       scales=BANNER_OCR_SCALES)
                 result["ui_completed"] = True
-                result["complete_guide"] = True
+                mark(stage="receipt")
+                if not getattr(args, "complete_guide", False):
+                    verify_receipt(args, result, check_time, plan["expected_components"])
+                else:
+                    phases = []
+
+                    def record_phase(phase, installed, cumulative, validation, confirmation):
+                        verify_receipt(args, result, check_time, cumulative)
+                        phases.append({"phase": phase, "expected_guids": sorted(installed),
+                            "completed_guids": result["completed_guids"],
+                            "validation_passed": validation,
+                            "snapshot_confirmed": (result[confirmation + "_navigation"]["reached"]
+                                and result[("installation_start" if phase == "base" else
+                                            "remaining_installation_start") + "_navigation"]["reached"]),
+                            "ui_completed": True, "receipt_sha256": result["receipt_sha256"],
+                            "verified_game_files": result["verified_game_files"]})
+                        result["phases"] = phases
+                        # A base receipt is intermediate evidence, never terminal success.
+                        result["status"] = "blocked"
+                        result["ui_completed"] = False
+
+                    record_phase("base", plan["base_guids"], plan["base_guids"], True,
+                                 "install_confirmation")
+                    if plan["remaining_guids"]:
+                        transition("base_completion", "Continue",
+                            re.compile(r"Base\s*Installation\s*Complete", re.IGNORECASE),
+                            "base_completion_page_not_reached")
+                        if plan["widescreen_notice"]:
+                            transition("widescreen_notice", "Next",
+                                re.compile(r"Widescreen\s*Mods", re.IGNORECASE),
+                                "widescreen_notice_not_reached", pattern=NEXT_PATTERN)
+                        transition("remaining_selection", "Next",
+                            re.compile(r"\d+\s*widescreen\s*mods\s*selected", re.IGNORECASE),
+                            "remaining_selection_not_reached", pattern=NEXT_PATTERN)
+                        # The wizard embeds validation below the full widescreen
+                        # list; its controls can be below the viewport. The existing
+                        # utility tab exposes the same phase-aware validation without
+                        # changing selection, wizard position, or completed_base.
+                        transition("remaining_validation_page", VALIDATION_NAV_LABEL,
+                                   VALIDATION_PAGE_MARKER, "remaining_validation_page_not_reached",
+                                   window=FIRST_NAV_WINDOW_SECONDS)
+                        transition("remaining_validation_start", "Run validation",
+                                   FRESH_VALIDATION_STARTED_MARKER,
+                                   "remaining_validation_not_started", retry=False,
+                                   fresh_after_click=True)
+                        result["stage"] = "remaining_validation"
+                        mark()
+                        locate("Validation passed", scales=BANNER_OCR_SCALES)
+                        transition("remaining_wizard_return", "Return to wizard",
+                                   re.compile(r"Widescreen\s*Mod\s*Selection", re.IGNORECASE),
+                                   "remaining_wizard_not_reached")
+                        transition("remaining_confirmation", "Next", INSTALL_CONFIRMATION_MARKER,
+                                   "remaining_confirmation_not_reached", pattern=NEXT_PATTERN,
+                                   scales=CONFIRMATION_OCR_SCALES, retry=False,
+                                   page_marker=re.compile(r"widescreen\s*mods\s*selected", re.IGNORECASE))
+                        transition("remaining_installation_start", "Create snapshot and install",
+                                   INSTALLATION_STARTED_MARKER, "remaining_installation_not_started",
+                                   pattern=INSTALL_START_PATTERN, scales=INSTALL_START_OCR_SCALES,
+                                   fragments=(INSTALL_START_FRAGMENTS, INSTALL_START_ANCHOR))
+                        result["stage"] = "remaining_installation"
+                        mark()
+                        locate("Installation complete", pattern=INSTALLATION_COMPLETE_PATTERN,
+                               scales=BANNER_OCR_SCALES)
+                        record_phase("remaining", plan["remaining_guids"], plan["expected_components"],
+                                     True, "remaining_confirmation")
+                        result["widescreen_phase"] = "completed_and_verified"
+                    elif plan["widescreen_phase"] == "pending":
+                        result["widescreen_phase"] = "not_installed_due_to_policy"
+                    # Re-read the final cumulative receipt and all actual files after both phases.
+                    verify_receipt(args, result, check_time, plan["expected_components"])
+                    result["ui_completed"] = True
+                    result["complete_guide"] = True
     finally:
+        client.close()
+        if auto_dir is not None:
+            shutil.rmtree(auto_dir, ignore_errors=True)
         if process is not None and process.poll() is None:
             process.terminate()
             try:

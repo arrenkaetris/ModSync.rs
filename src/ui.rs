@@ -1,3 +1,4 @@
+pub(crate) mod automation;
 mod checkpoints;
 mod completion_pages;
 mod deployment_panel;
@@ -21,6 +22,7 @@ mod summary_page;
 mod tools_panel;
 mod validation_page;
 use anyhow::Result;
+use automation::ResponseExt as _;
 use eframe::egui;
 use modsync::wizard::{Gate, Page, Wizard, metadata_text};
 use modsync::{Component, Engine, Guide, PatcherEngine, Settings, download, recovery};
@@ -33,7 +35,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 #[cfg(windows)]
@@ -162,6 +164,30 @@ struct InstallStartNamesCache {
     completed_base: Option<Vec<String>>,
     resume: bool,
     names: Vec<String>,
+}
+
+struct PathCache {
+    game_input: String,
+    mods_input: String,
+    initialized: bool,
+    canonical_game: Option<PathBuf>,
+    canonical_mods: Option<PathBuf>,
+    mods_is_dir: bool,
+    detected_game: modsync::game::Detected,
+}
+
+impl Default for PathCache {
+    fn default() -> Self {
+        Self {
+            game_input: String::new(),
+            mods_input: String::new(),
+            initialized: false,
+            canonical_game: None,
+            canonical_mods: None,
+            mods_is_dir: false,
+            detected_game: modsync::game::Detected::Unknown,
+        }
+    }
 }
 
 // Keep full receipts in the persistent/copyable report. The progress pane shows
@@ -347,7 +373,9 @@ pub struct App {
     wizard: Option<Wizard>,
     utility: bool,
     input_stamp: String,
-    guide_digest_cache: Option<(String, Instant)>,
+    guide_digest_cache: Option<String>,
+    path_cache: PathCache,
+    theme_override_generation: Option<u64>,
     install_start_names: Option<InstallStartNamesCache>,
     guide_generation: u64,
     validation_input_stamp: Option<String>,
@@ -378,6 +406,9 @@ pub struct App {
     conflicts: Option<modsync::conflicts::Report>,
     validation_report: Option<modsync::validation::Report>,
     confirm_install: bool,
+    confirm_restore: bool,
+    direct_markdown: bool,
+    direct_markdown_active: bool,
     completed_base: Option<Vec<String>>,
     pending_base: Vec<Component>,
     install_context: Option<(String, String, String)>,
@@ -398,6 +429,7 @@ pub struct App {
     /// Settings directory given at launch, used as the Peer cache like the CLI's.
     explicit_settings: Option<PathBuf>,
     probe: Option<ProbeContext>,
+    automation: Option<automation::Bridge>,
     repaint: Option<egui::Context>,
 }
 
@@ -675,28 +707,110 @@ impl App {
     }
 
     fn invalidate_validation(&mut self) {
+        self.guide_digest_cache = None;
         self.validated = false;
         validation_page::clear_report(&mut self.validation_report, &mut self.validation_page);
         self.conflicts = None;
         self.confirm_install = false;
     }
 
-    fn refresh_input_stamp(&mut self) {
-        self.refresh_input_stamp_with(false);
+    pub(super) fn invalidate_path_cache(&mut self) {
+        self.path_cache.initialized = false;
     }
 
-    fn refresh_input_stamp_with(&mut self, allow_cached_guide: bool) {
+    fn refresh_path_cache(&mut self) {
+        if self.path_cache.initialized
+            && self.path_cache.game_input == self.game
+            && self.path_cache.mods_input == self.mods
+        {
+            return;
+        }
+        let mods_trimmed = self.mods.trim();
+        let game_trimmed = self.game.trim();
+        let canonical_mods = (!mods_trimmed.is_empty())
+            .then(|| std::fs::canonicalize(mods_trimmed).ok())
+            .flatten();
+        let mods_is_dir = !mods_trimmed.is_empty() && Path::new(mods_trimmed).is_dir();
+        let canonical_game = (!game_trimmed.is_empty())
+            .then(|| std::fs::canonicalize(game_trimmed).ok())
+            .flatten();
+        let detected_game = if game_trimmed.is_empty() {
+            modsync::game::Detected::Unknown
+        } else {
+            modsync::game::detect(&modsync::game::resolve_install_root(Path::new(
+                game_trimmed,
+            )))
+        };
+        self.path_cache = PathCache {
+            game_input: self.game.clone(),
+            mods_input: self.mods.clone(),
+            initialized: true,
+            canonical_game,
+            canonical_mods,
+            mods_is_dir,
+            detected_game,
+        };
+    }
+
+    fn cached_mods_is_dir(&self) -> bool {
+        if self.path_cache.initialized && self.path_cache.mods_input == self.mods {
+            self.path_cache.mods_is_dir
+        } else {
+            !self.mods.trim().is_empty() && Path::new(self.mods.trim()).is_dir()
+        }
+    }
+
+    fn cached_detected_game(&self) -> modsync::game::Detected {
+        if self.path_cache.initialized && self.path_cache.game_input == self.game {
+            self.path_cache.detected_game
+        } else if self.game.trim().is_empty() {
+            modsync::game::Detected::Unknown
+        } else {
+            modsync::game::detect(&modsync::game::resolve_install_root(Path::new(
+                self.game.trim(),
+            )))
+        }
+    }
+
+    fn cached_canonical_mods(&self) -> Option<PathBuf> {
+        if self.path_cache.initialized && self.path_cache.mods_input == self.mods {
+            self.path_cache.canonical_mods.clone()
+        } else {
+            let trimmed = self.mods.trim();
+            (!trimmed.is_empty())
+                .then(|| std::fs::canonicalize(trimmed).ok())
+                .flatten()
+        }
+    }
+
+    fn cached_canonical_game(&self) -> Option<PathBuf> {
+        if self.path_cache.initialized && self.path_cache.game_input == self.game {
+            self.path_cache.canonical_game.clone()
+        } else {
+            let trimmed = self.game.trim();
+            (!trimmed.is_empty())
+                .then(|| std::fs::canonicalize(trimmed).ok())
+                .flatten()
+        }
+    }
+
+    fn refresh_input_stamp(&mut self) {
+        self.refresh_path_cache();
         // This includes nested options, profile/editor changes and every engine setting.
         // Filter/search/theme changes do not change installation inputs.
-        let guide_digest = if allow_cached_guide
-            && let Some((digest, at)) = &self.guide_digest_cache
-            && at.elapsed() < Duration::from_secs(2)
-        {
-            digest.clone()
+        let guide_digest = match &self.guide_digest_cache {
+            Some(digest) => digest.clone(),
+            None => {
+                let digest = guide_json_digest(self.guide.as_ref());
+                self.guide_digest_cache = Some(digest.clone());
+                digest
+            }
+        };
+        let choices_trimmed = self.fomod_choices.trim();
+        let choices_stamp = if choices_trimmed.is_empty() {
+            String::new()
         } else {
-            let digest = guide_json_digest(self.guide.as_ref());
-            self.guide_digest_cache = Some((digest.clone(), Instant::now()));
-            digest
+            Self::choices_file_stamp(Path::new(choices_trimmed))
         };
         let stamp = format!(
             "{:?}",
@@ -709,7 +823,7 @@ impl App {
                 &self.scratch,
                 &self.expanded_budget,
                 &self.fomod_choices,
-                Self::choices_file_stamp(Path::new(&self.fomod_choices)),
+                choices_stamp,
                 self.allow_processes,
                 &self.execute_runner,
                 (
@@ -717,12 +831,15 @@ impl App {
                     &self.profile_directory,
                     &self.active_profile_name,
                     self.resource_watch.epoch,
-                    self.desktop.settings.case_insensitive_pathing
+                    self.desktop.settings.case_insensitive_pathing,
+                    self.direct_markdown_active
                 ),
             )
         );
         if self.input_stamp != stamp {
+            let cached = self.guide_digest_cache.take();
             self.invalidate_validation();
+            self.guide_digest_cache = cached;
             self.install_start_names = None;
             self.input_stamp = stamp;
         }
@@ -974,26 +1091,45 @@ impl App {
             ctx.request_repaint();
         }
         if let Some((item, error)) = self.fomod_failure.clone() {
-            egui::Modal::new(egui::Id::new("fomod_queue_error")).show(ctx, |ui| {
-                ui.set_width((ctx.screen_rect().width() - 48.0).clamp(180.0, 540.0));
-                ui.heading("FOMOD choices need attention");
-                egui::ScrollArea::vertical().max_height((ctx.screen_rect().height() - 150.0).max(60.0)).show(ui, |ui| {
-                    ui.colored_label(egui::Color32::RED, error);
-                    ui.label("Validation and installation are blocked. Correct the saved choices and retry, or explicitly dismiss this prompt.");
-                });
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Retry FOMOD choices").clicked() {
-                        self.fomod_failure = None;
-                        self.fomod_queue.push_front(item.clone());
-                        ctx.request_repaint();
-                    }
-                    if ui.button("Dismiss FOMOD prompt").clicked() {
-                        self.fomod_failure = None;
-                        self.logs.push("FOMOD configuration error explicitly dismissed; validation will diagnose missing choices.".into());
-                        ctx.request_repaint();
-                    }
-                });
+            let mut dismiss = false;
+            let response = automation::with_modal("fomod_queue_error", || {
+                egui::Modal::new(egui::Id::new("fomod_queue_error")).show(ctx, |ui| {
+                    ui.set_width((ctx.screen_rect().width() - 48.0).clamp(180.0, 540.0));
+                    ui.heading("FOMOD choices need attention");
+                    egui::ScrollArea::vertical()
+                        .max_height((ctx.screen_rect().height() - 150.0).max(60.0))
+                        .show(ui, |ui| {
+                            ui.colored_label(egui::Color32::RED, error);
+                            ui.label("Validation and installation are blocked. Correct the saved choices and retry, or explicitly dismiss this prompt.");
+                        });
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .button("Retry FOMOD choices")
+                            .auto_id("modal.fomod_error.retry", "Retry FOMOD choices")
+                            .clicked()
+                        {
+                            self.fomod_failure = None;
+                            self.fomod_queue.push_front(item.clone());
+                            ctx.request_repaint();
+                        }
+                        if ui
+                            .button("Dismiss FOMOD prompt")
+                            .auto_id("modal.fomod_error.dismiss", "Dismiss FOMOD prompt")
+                            .clicked()
+                        {
+                            dismiss = true;
+                        }
+                    });
+                })
             });
+            if dismiss || response.should_close() {
+                self.fomod_failure = None;
+                self.logs.push(
+                    "FOMOD configuration error explicitly dismissed; validation will diagnose missing choices."
+                        .into(),
+                );
+                ctx.request_repaint();
+            }
         }
         self.start_pending_nxm_if_ready();
     }
@@ -1031,13 +1167,8 @@ impl App {
         let reading = self.receiver.is_none()
             || matches!(self.job, Job::Download | Job::NxmDownload | Job::Fetch);
         let passed = match wizard.current() {
-            Page::ModDirectory => !self.mods.trim().is_empty() && Path::new(&self.mods).is_dir(),
-            Page::GameDirectory => {
-                !self.game.trim().is_empty()
-                    && modsync::game::detect(&modsync::game::resolve_install_root(Path::new(
-                        &self.game,
-                    ))) != modsync::game::Detected::Unknown
-            }
+            Page::ModDirectory => self.cached_mods_is_dir(),
+            Page::GameDirectory => self.cached_detected_game() != modsync::game::Detected::Unknown,
             Page::ModSelection => self.selected_base() > 0,
             Page::Validate => {
                 !self.fomod_pending()
@@ -1051,7 +1182,7 @@ impl App {
                     && self.validation_report.as_ref().is_some_and(|r| r.success)
                     && self.validation_input_stamp.as_ref() == Some(&self.input_stamp)
                     && self.selected_base() > 0
-                    && Path::new(&self.mods).is_dir()
+                    && self.cached_mods_is_dir()
                     && self.receiver.is_none()
             }
             Page::Installing => self.completed_base.is_some() && !self.phase_failed,
@@ -1075,6 +1206,8 @@ impl App {
     }
 
     fn advance_wizard(&mut self, ctx: &egui::Context) {
+        self.guide_digest_cache = None;
+        self.invalidate_path_cache();
         self.refresh_input_stamp();
         let gate = self.wizard_gate();
         if !self.wizard.as_mut().is_some_and(|w| w.next(gate)) {
@@ -1230,8 +1363,8 @@ impl App {
                 &self.input_stamp,
                 self.guide_generation,
                 &self.loaded_input,
-                std::fs::canonicalize(self.mods.trim()).ok(),
-                std::fs::canonicalize(self.game.trim()).ok(),
+                self.cached_canonical_mods(),
+                self.cached_canonical_game(),
                 &self.completed_base,
             )
         )
@@ -1256,7 +1389,7 @@ impl App {
             Some("Finish or dismiss the pending FOMOD choices first.")
         } else if self.guide.is_none() {
             Some("Load a guide first.")
-        } else if self.mods.trim().is_empty() || !Path::new(self.mods.trim()).is_dir() {
+        } else if !self.cached_mods_is_dir() {
             Some("Choose an existing mod workspace first.")
         } else {
             None
@@ -1378,9 +1511,12 @@ impl App {
                     .into(),
             );
         }
-        // Like the CLI's explicit --settings-dir: the Peer cache follows an explicit
-        // settings directory, and the default share root is used otherwise.
-        let cache_dir = self.explicit_settings.clone();
+        // Persist the local resource index and transport health in the active settings
+        // directory even when launched without an explicit --settings-dir flag.
+        let cache_dir = self
+            .explicit_settings
+            .clone()
+            .or_else(|| Some(settings_dir.clone()));
         self.invalidate_validation();
         let cancelled = Arc::new(AtomicBool::new(false));
         self.cancelled = cancelled.clone();
@@ -1606,6 +1742,7 @@ impl App {
                                 Some((guide.clone(), plan, finished.report.clone(), options));
                         }
                         self.guide = Some(guide);
+                        self.guide_digest_cache = None;
                         if changed {
                             self.downloads.unsaved_records = true;
                             self.invalidate_validation();
@@ -1954,6 +2091,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(blocker.is_none(), egui::Button::new("📥 Fetch Downloads"))
+                .auto_id("downloads.fetch", "Fetch Downloads")
                 .on_disabled_hover_text(blocker.unwrap_or_default())
                 .clicked()
             {
@@ -1967,11 +2105,16 @@ impl App {
                         !self.downloads.stopping(),
                         egui::Button::new("⏹ Stop Downloads"),
                     )
+                    .auto_id("downloads.stop", "Stop Downloads")
                     .clicked()
             {
                 self.stop_confirmation = true;
             }
-            if ui.button("Open workspace").clicked() {
+            if ui
+                .button("Open workspace")
+                .auto_id("downloads.open_workspace", "Open workspace")
+                .clicked()
+            {
                 self.open_folder(ctx, &self.mods.clone());
             }
         });
@@ -2054,104 +2197,117 @@ impl App {
         if self.downloads_visible() {
             ui.add_space(12.0);
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().button_padding = egui::vec2(12.0, 8.0);
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if page == Page::Finished {
-                if ui
-                    .add(egui::Button::new("Finish").min_size(egui::vec2(100.0, 32.0)))
-                    .clicked()
-                {
-                    self.finish_wizard();
-                }
-            } else if ui
-                .add_enabled(
-                    next,
-                    egui::Button::new(if page.install_phase().is_some() {
+        ui.with_layout(
+            egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+            |ui| {
+                ui.spacing_mut().button_padding = egui::vec2(12.0, 8.0);
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if page == Page::Finished {
+                    if ui
+                        .add(egui::Button::new("Finish").min_size(egui::vec2(100.0, 32.0)))
+                        .auto_id("wizard.finish", "Finish")
+                        .clicked()
+                    {
+                        self.finish_wizard();
+                    }
+                } else {
+                    let next_label = if page.install_phase().is_some() {
                         "Continue"
                     } else {
                         "Next"
-                    })
-                    .min_size(egui::vec2(100.0, 32.0)),
-                )
-                .clicked()
-            {
-                if matches!(page, Page::InstallStart | Page::WidescreenModSelection)
-                    && !(page == Page::WidescreenModSelection && self.selected_widescreen() == 0)
-                {
-                    self.confirm_install = true;
-                } else {
-                    self.advance_wizard(ctx);
+                    };
+                    if ui
+                        .add_enabled(
+                            next,
+                            egui::Button::new(next_label).min_size(egui::vec2(100.0, 32.0)),
+                        )
+                        .auto_id("wizard.next", next_label)
+                        .clicked()
+                    {
+                        if matches!(page, Page::InstallStart | Page::WidescreenModSelection)
+                            && !(page == Page::WidescreenModSelection
+                                && self.selected_widescreen() == 0)
+                        {
+                            self.confirm_install = true;
+                        } else {
+                            self.advance_wizard(ctx);
+                        }
+                    }
                 }
-            }
-            if ui
-                .add_enabled(
-                    back,
-                    egui::Button::new("Back").min_size(egui::vec2(100.0, 32.0)),
-                )
-                .clicked()
-            {
-                self.wizard.as_mut().unwrap().back();
-            }
-            if page.install_phase().is_some()
-                && self.installing_page.active()
-                && ui
-                    .add(egui::Button::new("Stop Install").min_size(egui::vec2(100.0, 32.0)))
-                    .clicked()
-            {
-                self.stop_confirmation = true;
-            }
-            // The only recovery actions for this page. The footer stays visible
-            // in small windows. Restore targets the failed run's own roots.
-            if page.install_phase().is_some()
-                && self.installing_page.restore_target().is_some()
-                && ui
+                if ui
                     .add_enabled(
-                        self.receiver.is_none(),
-                        egui::Button::new("Restore snapshot").min_size(egui::vec2(100.0, 32.0)),
+                        back,
+                        egui::Button::new("Back").min_size(egui::vec2(100.0, 32.0)),
                     )
-                    .on_hover_text("Restore the folders this install used")
+                    .auto_id("wizard.back", "Back")
                     .clicked()
-            {
-                self.restore_captured(ctx);
-            }
-            if page.install_phase().is_some()
-                && self.installing_page.failed()
-                && !self.installing_page.pending()
-                && ui
-                    .add_enabled(
-                        self.receiver.is_none()
-                            && !self.phase_failed
-                            && self.installing_page.same_folders(&self.mods, &self.game),
-                        egui::Button::new("Revalidate phase").min_size(egui::vec2(100.0, 32.0)),
-                    )
-                    .on_disabled_hover_text(
-                        "Set the game and mod folders back to the ones this install used",
-                    )
-                    .clicked()
-            {
-                self.reopen_failed_phase_validation();
-            }
-            // A stale success was not applied to this project and has no
-            // Back or Continue; restart through the existing wizard path.
-            if page.install_phase().is_some()
-                && self.installing_page.not_applied()
-                && ui
-                    .add_enabled(
-                        self.receiver.is_none(),
-                        egui::Button::new("Restart wizard").min_size(egui::vec2(100.0, 32.0)),
-                    )
-                    .on_hover_text("Start again with the current guide and folders")
-                    .clicked()
-            {
-                self.reset_installation();
-                self.wizard = self.guide.as_ref().map(Wizard::new);
-                self.utility = false;
-            }
-            if !next && page != Page::Finished {
-                ui.label("Complete this page before continuing.");
-            }
-        });
+                {
+                    self.wizard.as_mut().unwrap().back();
+                }
+                if page.install_phase().is_some()
+                    && self.installing_page.active()
+                    && ui
+                        .add(egui::Button::new("Stop Install").min_size(egui::vec2(100.0, 32.0)))
+                        .auto_id("wizard.stop_install", "Stop Install")
+                        .clicked()
+                {
+                    self.stop_confirmation = true;
+                }
+                // The only recovery actions for this page. The footer stays visible
+                // in small windows. Restore targets the failed run's own roots.
+                if page.install_phase().is_some()
+                    && self.installing_page.restore_target().is_some()
+                    && ui
+                        .add_enabled(
+                            self.receiver.is_none(),
+                            egui::Button::new("Restore snapshot").min_size(egui::vec2(100.0, 32.0)),
+                        )
+                        .auto_id("wizard.restore_snapshot", "Restore snapshot")
+                        .on_hover_text("Restore the folders this install used")
+                        .clicked()
+                {
+                    self.confirm_restore = true;
+                }
+                if page.install_phase().is_some()
+                    && self.installing_page.failed()
+                    && !self.installing_page.pending()
+                    && ui
+                        .add_enabled(
+                            self.receiver.is_none()
+                                && !self.phase_failed
+                                && self.installing_page.same_folders(&self.mods, &self.game),
+                            egui::Button::new("Revalidate phase").min_size(egui::vec2(100.0, 32.0)),
+                        )
+                        .auto_id("wizard.revalidate_phase", "Revalidate phase")
+                        .on_disabled_hover_text(
+                            "Set the game and mod folders back to the ones this install used",
+                        )
+                        .clicked()
+                {
+                    self.reopen_failed_phase_validation();
+                }
+                // A stale success was not applied to this project and has no
+                // Back or Continue; restart through the existing wizard path.
+                if page.install_phase().is_some()
+                    && self.installing_page.not_applied()
+                    && ui
+                        .add_enabled(
+                            self.receiver.is_none(),
+                            egui::Button::new("Restart wizard").min_size(egui::vec2(100.0, 32.0)),
+                        )
+                        .auto_id("wizard.restart", "Restart wizard")
+                        .on_hover_text("Start again with the current guide and folders")
+                        .clicked()
+                {
+                    self.reset_installation();
+                    self.wizard = self.guide.as_ref().map(Wizard::new);
+                    self.utility = false;
+                }
+                if !next && page != Page::Finished {
+                    ui.label("Complete this page before continuing.");
+                }
+            },
+        );
     }
 
     fn wizard_content(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -2236,13 +2392,13 @@ impl App {
                 if !self.sharing.edit_gate(ui) { return; }
                 ui.label("Choose an existing workspace for downloaded archives and processed mod files. Keep it separate from your game installation.");
                 if Self::path_row(ui, "Mod workspace", &mut self.mods, true) { self.invalidate_validation(); }
-                ui.label(if Path::new(&self.mods).is_dir() { "Directory exists" } else { "Choose an existing directory to continue." });
+                ui.label(if self.cached_mods_is_dir() { "Directory exists" } else { "Choose an existing directory to continue." });
             }
             Page::GameDirectory => {
                 if !self.sharing.edit_gate(ui) { return; }
                 ui.label("Choose the folder containing your supported PC KOTOR installation.");
                 if Self::path_row(ui, "Game directory", &mut self.game, true) { self.invalidate_validation(); }
-                ui.label(format!("Detected game: {:?}", modsync::game::detect(&modsync::game::resolve_install_root(Path::new(&self.game)))));
+                ui.label(format!("Detected game: {:?}", self.cached_detected_game()));
             }
             Page::ModSelection => self.surface(ui, ctx, 1),
             Page::DownloadsExplain => {
@@ -2293,15 +2449,18 @@ impl App {
             Page::WidescreenModSelection => {
                 if !self.sharing.edit_gate(ui) { return; }
                 let mut change = None;
-                let detected = modsync::game::detect(&modsync::game::resolve_install_root(Path::new(&self.game)));
-                if let Some(guide) = &mut self.guide { for (index, c) in guide.components.iter().enumerate() {
+                let detected = self.cached_detected_game();
+                if let Some(guide) = &self.guide { for (index, c) in guide.components.iter().enumerate() {
                     if modsync::phase::component_phase(c) == modsync::phase::Phase::Remaining {
                         let mut selected = c.is_selected;
                         let reason = (self.selection_panel.stamp == self.input_stamp)
                             .then(|| self.selection_panel.availability.reason(&c.guid))
                             .flatten();
                         let compatible = modsync::game::selectable(c, detected);
-                        if ui.add_enabled(reason.is_none() && compatible && !self.selection_panel.busy(), egui::Checkbox::new(&mut selected, &c.name)).changed() {
+                        let response = ui
+                            .add_enabled(reason.is_none() && compatible && !self.selection_panel.busy(), egui::Checkbox::new(&mut selected, &c.name))
+                            .auto_check(&format!("widescreen.toggle.{}", c.guid), &c.name, selected);
+                        if response.changed() {
                             change = Some((index, selected));
                         }
                         if let Some(reason) = reason { ui.label(reason); }
@@ -2329,16 +2488,20 @@ impl App {
     }
 
     fn external_program_trust_control(&mut self, ui: &mut egui::Ui) {
+        let checked = self.allow_processes;
         if ui
             .checkbox(
                 &mut self.allow_processes,
                 "Trust this guide to run external programs",
             )
+            .auto_check(
+                "validation.trust_processes",
+                "Trust this guide to run external programs",
+                checked,
+            )
             .changed()
         {
-            self.validated = false;
-            self.conflicts = None;
-            validation_page::clear_report(&mut self.validation_report, &mut self.validation_page);
+            self.invalidate_validation();
         }
     }
 
@@ -2372,26 +2535,64 @@ impl App {
                 }
                 ui.label("Read ModSync TOML, JSON, YAML, XML, or Markdown. Review generated instructions before installing.");
                 if Self::path_row(ui, "Guide", &mut self.input, false) {
-                    self.validated = false;
-                    self.conflicts = None;
-                    validation_page::clear_report(
-                        &mut self.validation_report,
-                        &mut self.validation_page,
-                    );
+                    self.invalidate_validation();
                 }
-                if ui.button("Load guide").clicked() {
-                    self.load();
-                }
+                let md_input = Self::is_markdown_path(Path::new(self.input.trim()))
+                    || self
+                        .loaded_input
+                        .as_deref()
+                        .is_some_and(Self::is_markdown_path);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button("Load guide")
+                        .auto_id("guide.load", "Load guide")
+                        .clicked()
+                    {
+                        self.load();
+                    }
+                    if md_input || self.direct_markdown {
+                        let before = self.direct_markdown;
+                        if ui
+                            .checkbox(
+                                &mut self.direct_markdown,
+                                "Direct Markdown order (skip 4GB Patcher & widescreen)",
+                            )
+                            .auto_check(
+                                "guide.direct_markdown",
+                                "Direct Markdown order (skip 4GB Patcher & widescreen)",
+                                before,
+                            )
+                            .on_hover_text(
+                                "Preserve Markdown source order and deselect 4GB Patcher and widescreen-only entries when loading a .md guide.",
+                            )
+                            .changed()
+                            && self
+                                .loaded_input
+                                .as_deref()
+                                .is_some_and(Self::is_markdown_path)
+                        {
+                            self.load();
+                        }
+                    }
+                });
                 if let Some(url) = self.pending_protocol.front().cloned() {
                     ui.separator();
                     ui.strong("Open ModSync build link?");
                     ui.label(self.downloads.redact(&url));
                     ui.label("Only continue for links you trust.");
-                    ui.horizontal(|ui| {
-                        if ui.button("Download & Open").clicked() {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .button("Download & Open")
+                            .auto_id("protocol.open", "Download & Open")
+                            .clicked()
+                        {
                             self.open_pending_protocol();
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui
+                            .button("Cancel")
+                            .auto_id("protocol.cancel", "Cancel")
+                            .clicked()
+                        {
                             self.pending_protocol.pop_front();
                             self.logs.push("Declined ModSync build link.".into());
                         }
@@ -2401,55 +2602,48 @@ impl App {
                     ui.separator();
                     ui.strong("Nexus Mod Manager link received");
                     ui.label(self.downloads.redact(url));
-                    if ui
-                        .add_enabled(
-                            self.guide.is_some()
-                                && !self.mods.trim().is_empty()
-                                && self.receiver.is_none(),
-                            egui::Button::new("Download linked Nexus file"),
-                        )
-                        .clicked()
-                    {
-                        self.download_pending_nxm();
-                    }
-                    if ui.button("Dismiss Nexus link").clicked() {
-                        self.pending_nxm.pop_front();
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(
+                                self.guide.is_some()
+                                    && !self.mods.trim().is_empty()
+                                    && self.receiver.is_none(),
+                                egui::Button::new("Download linked Nexus file"),
+                            )
+                            .auto_id("protocol.nxm_download", "Download linked Nexus file")
+                            .clicked()
+                        {
+                            self.download_pending_nxm();
+                        }
+                        if ui
+                            .button("Dismiss Nexus link")
+                            .auto_id("protocol.nxm_dismiss", "Dismiss Nexus link")
+                            .clicked()
+                        {
+                            self.pending_nxm.pop_front();
+                        }
+                    });
                 }
                 if ui
                     .add_enabled(
                         self.guide.is_some(),
                         egui::Button::new("Draft instructions from prose"),
                     )
+                    .auto_id("guide.draft_prose", "Draft instructions from prose")
                     .clicked()
                     && let Some(guide) = &mut self.guide
                 {
-                    let results = modsync::draft::generate(guide);
+                    let results = modsync::draft::generate_corrected(guide);
                     self.logs.push(format!("Drafted {} instructions; inspect each component before accepting its draft.", results.iter().map(|r| r.draft_instruction_count).sum::<usize>()));
-                    self.guide_digest_cache = None;
-                    self.validated = false;
-                    self.conflicts = None;
-                    validation_page::clear_report(
-                        &mut self.validation_report,
-                        &mut self.validation_page,
-                    );
+                    self.invalidate_validation();
                 }
                 ui.separator();
                 if Self::path_row(ui, "Game directory", &mut self.game, true)
                     | Self::path_row(ui, "Mod directory", &mut self.mods, true)
                 {
-                    self.validated = false;
-                    self.conflicts = None;
-                    validation_page::clear_report(
-                        &mut self.validation_report,
-                        &mut self.validation_page,
-                    );
+                    self.invalidate_validation();
                 }
-                let game_root = modsync::game::resolve_install_root(Path::new(&self.game));
-                ui.label(format!(
-                    "Detected game: {:?}",
-                    modsync::game::detect(&game_root)
-                ));
+                ui.label(format!("Detected game: {:?}", self.cached_detected_game()));
                 ui.label("Use separate folders. Put downloaded archives in the mod directory.");
                 if ui.button("Save directories for next launch").clicked() {
                     self.desktop.settings.source_path = Some(self.mods.clone());
@@ -2459,7 +2653,7 @@ impl App {
                 if self.probe.is_some() {
                     ui.label("Probe launch: the Nexus key comes only from the launch arguments and is never stored.");
                 } else {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("Nexus API key");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.nexus_api_key)
@@ -2498,9 +2692,7 @@ impl App {
                 {
                     self.start_update_check(ctx);
                 }
-                let detected_game = modsync::game::detect(&modsync::game::resolve_install_root(
-                    Path::new(&self.game),
-                ));
+                let detected_game = self.cached_detected_game();
                 let Some(g) = &mut self.guide else {
                     ui.label("Load a guide first.");
                     return;
@@ -2520,11 +2712,19 @@ impl App {
                 {
                     ctx.copy_text(receipt.clone());
                 }
-                if ui.button("Refresh archive availability").clicked() {
+                if ui
+                    .button("Refresh archive availability")
+                    .auto_id("selection.refresh", "Refresh archive availability")
+                    .clicked()
+                {
                     refresh_selection = true;
                 }
-                ui.horizontal(|ui| {
-                    if ui.button("Select all").clicked() {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button("Select all")
+                        .auto_id("selection.select_all", "Select all")
+                        .clicked()
+                    {
                         selection_action = Some(modsync::selection::Action::SelectVisible(
                             modsync::selection::Filter {
                                 search: self.search.clone(),
@@ -2541,7 +2741,11 @@ impl App {
                         );
                         self.confirm_install = false;
                     }
-                    if ui.button("Deselect all").clicked() {
+                    if ui
+                        .button("Deselect all")
+                        .auto_id("selection.deselect_all", "Deselect all")
+                        .clicked()
+                    {
                         selection_action = Some(modsync::selection::Action::DeselectBase);
                         self.validated = false;
                         self.conflicts = None;
@@ -2554,7 +2758,8 @@ impl App {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.search)
                             .hint_text("Search displayed name or description"),
-                    );
+                    )
+                    .auto_text("selection.search", "Search displayed name or description");
                     if ui
                         .add_enabled(
                             !self.search.is_empty()
@@ -2562,6 +2767,7 @@ impl App {
                                 || !self.category_filter.is_empty(),
                             egui::Button::new("Clear filters"),
                         )
+                        .auto_id("selection.clear_filters", "Clear filters")
                         .clicked()
                     {
                         self.search.clear();
@@ -2912,11 +3118,18 @@ impl App {
                                         );
                                     });
                                     if modsync::draft::requires_review(c)
-                                        && ui.button("Mark these instructions reviewed").clicked()
+                                        && ui
+                                            .button("Mark these instructions reviewed")
+                                            .auto_id(
+                                                "selection.review_draft",
+                                                "Mark these instructions reviewed",
+                                            )
+                                            .clicked()
                                     {
                                         if let Err(e) = modsync::draft::mark_reviewed(c) {
                                             self.logs.push(format!("Review remains open: {e:#}"));
                                         }
+                                        self.guide_digest_cache = None;
                                         self.validated = false;
                                         self.conflicts = None;
                                         validation_page::clear_report(
@@ -3048,21 +3261,40 @@ impl App {
                         patcher_save = true;
                     }
                 }
-                ui.horizontal(|ui| {
-                    if ui.button("Analyze conflicts").clicked() {
+                let embedded_widescreen = !self.utility
+                    && self
+                        .wizard
+                        .as_ref()
+                        .is_some_and(|w| w.current() == Page::WidescreenModSelection);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button("Analyze conflicts")
+                        .auto_id("validation.analyze_conflicts", "Analyze conflicts")
+                        .clicked()
+                    {
                         self.start(Job::Conflicts, ctx);
                     }
-                    if ui.button("Run validation").clicked() {
+                    if ui
+                        .button("Run validation")
+                        .auto_id("validation.run", "Run validation")
+                        .clicked()
+                    {
                         self.start(Job::Validate, ctx);
                     }
-                    if ui
-                        .add_enabled(
-                            self.install_review_ready(),
-                            egui::Button::new("Install selected mods"),
-                        )
-                        .on_disabled_hover_text("Run successful validation with the current guide and folders before installing.")
-                        .on_hover_text("Review the install, then confirm the snapshot and installation.")
-                        .clicked()
+                    if !embedded_widescreen
+                        && ui
+                            .add_enabled(
+                                self.install_review_ready(),
+                                egui::Button::new("Install selected mods"),
+                            )
+                            .auto_id("validation.install_selected", "Install selected mods")
+                            .on_disabled_hover_text(
+                                "Run successful validation with the current guide and folders before installing.",
+                            )
+                            .on_hover_text(
+                                "Review the install, then confirm the snapshot and installation.",
+                            )
+                            .clicked()
                     {
                         self.open_install_review(ctx);
                     }
@@ -3077,14 +3309,17 @@ impl App {
                     };
                     if ui
                         .button("Restore failed install")
+                        .auto_id("validation.restore", "Restore failed install")
                         .on_hover_text(hover)
                         .clicked()
                     {
-                        // start() routes to the captured roots when a failed
-                        // install is pending.
-                        self.start(Job::Restore, ctx);
+                        self.confirm_restore = true;
                     }
-                    if ui.button("Save selection…").clicked() {
+                    if ui
+                        .button("Save selection…")
+                        .auto_id("validation.save_selection", "Save selection…")
+                        .clicked()
+                    {
                         self.shell_work(main_window::Work::SaveSelection, None, ctx);
                     }
                 });
@@ -3169,7 +3404,7 @@ impl App {
     /// The frozen tests' constructor: default settings directory, no probe.
     #[cfg(test)]
     fn new(input: Option<PathBuf>, game: Option<PathBuf>, mods: Option<PathBuf>) -> Self {
-        Self::with_launch(input, game, mods, None, None)
+        Self::with_launch(input, game, mods, None, None, false)
     }
 
     /// The settings directory and any probe credentials are fixed before the first
@@ -3180,6 +3415,7 @@ impl App {
         mods: Option<PathBuf>,
         settings_dir: Option<PathBuf>,
         probe: Option<ProbeContext>,
+        direct_markdown: bool,
     ) -> Self {
         let string = |p: Option<PathBuf>| {
             p.map(|p| p.to_string_lossy().into_owned())
@@ -3240,6 +3476,8 @@ impl App {
             utility: false,
             input_stamp: String::new(),
             guide_digest_cache: None,
+            path_cache: PathCache::default(),
+            theme_override_generation: None,
             install_start_names: None,
             guide_generation: 0,
             validation_input_stamp: None,
@@ -3266,6 +3504,9 @@ impl App {
             conflicts: None,
             validation_report: None,
             confirm_install: false,
+            confirm_restore: false,
+            direct_markdown,
+            direct_markdown_active: false,
             completed_base: None,
             pending_base: Vec::new(),
             install_context: None,
@@ -3285,6 +3526,7 @@ impl App {
             direct_download: None,
             explicit_settings: settings_dir,
             probe,
+            automation: None,
             repaint: None,
         };
         match &app.probe {
@@ -3306,10 +3548,13 @@ impl App {
 
     fn reset_installation(&mut self) {
         self.guide_generation = self.guide_generation.wrapping_add(1);
+        self.guide_digest_cache = None;
+        self.invalidate_path_cache();
         self.completed_base = None;
         self.pending_base.clear();
         self.install_context = None;
         self.confirm_install = false;
+        self.confirm_restore = false;
         self.finished = false;
         self.phase_failed = false;
         self.validated = false;
@@ -3336,20 +3581,56 @@ impl App {
         false
     }
 
+    pub(super) fn is_markdown_path(path: &Path) -> bool {
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+    }
+
+    pub(super) fn apply_direct_markdown_if_enabled(
+        &mut self,
+        guide: &mut Guide,
+        path: Option<&Path>,
+    ) {
+        if !self.direct_markdown {
+            self.direct_markdown_active = false;
+            return;
+        }
+        if !path.is_some_and(Self::is_markdown_path) {
+            self.direct_markdown_active = false;
+            self.logs
+                .push("Direct Markdown mode applies only to .md guides; loaded normally.".into());
+            return;
+        }
+        guide.ordering.preserve_input_order = true;
+        let result = modsync::direct_markdown::apply(&mut guide.components);
+        self.direct_markdown_active = true;
+        self.logs.push(format!(
+            "Direct Markdown preflight: draftedFromProse={}, 4GB Patcher skipped={}, widescreen skipped={}, unresolved={}",
+            result.drafted_from_prose,
+            result.skipped_four_gb,
+            result.skipped_widescreen,
+            result.unresolved_components.len()
+        ));
+    }
+
     fn load(&mut self) {
         if !self.sharing_before(SharingContinuation::Load) {
             return;
         }
         self.reset_installation();
-        match Guide::load_for_install_preserving_selection(Path::new(&self.input)) {
-            Ok(g) => {
+        let path = PathBuf::from(&self.input);
+        match Guide::load_for_install_preserving_selection(&path) {
+            Ok(mut g) => {
                 self.logs
                     .push(format!("Loaded {} components", g.components.len()));
-                self.loaded_input = Some(PathBuf::from(&self.input));
+                self.apply_direct_markdown_if_enabled(&mut g, Some(&path));
+                self.loaded_input = Some(path);
                 self.downloads.unsaved_records = false;
                 self.wizard = (!g.components.is_empty()).then(|| Wizard::new(&g));
                 self.utility = false;
                 self.guide = Some(g);
+                self.guide_digest_cache = None;
                 // The lifecycle poll records guide load after its ready receipt.
                 self.selected = 0;
                 self.tier_filter.clear();
@@ -3358,8 +3639,10 @@ impl App {
                 self.start_pending_nxm_if_ready();
             }
             Err(e) => {
+                self.direct_markdown_active = false;
                 self.loaded_input = None;
                 self.guide = None;
+                self.guide_digest_cache = None;
                 self.wizard = None;
                 self.logs.push(format!("Load failed: {e:#}"));
             }
@@ -3536,12 +3819,14 @@ impl App {
         let mut theme = self.desktop.settings.effective_theme().to_owned();
         if let Some(guide) = &self.guide {
             let target = modsync::wizard::presentation_target(guide, fallback);
-            theme = match target.as_deref() {
-                Some("K1" | "KOTOR1") => "/Styles/KotorStyle.axaml".into(),
-                Some("TSL" | "KOTOR2") => "/Styles/Kotor2Style.axaml".into(),
-                Some(_) => "/Styles/LightStyle.axaml".into(),
-                None => theme,
-            };
+            if self.theme_override_generation != Some(self.guide_generation) {
+                theme = match target.as_deref() {
+                    Some("K1" | "KOTOR1") => "/Styles/KotorStyle.axaml".into(),
+                    Some("TSL" | "KOTOR2") => "/Styles/Kotor2Style.axaml".into(),
+                    Some(_) => "/Styles/LightStyle.axaml".into(),
+                    None => theme,
+                };
+            }
             if let Some(wizard) = &mut self.wizard {
                 wizard.apply_target_context(guide, fallback);
             }
@@ -3635,10 +3920,8 @@ impl App {
                 self.mods = mods;
             }
             self.guide = Some(guide);
-            self.validated = false;
-            self.conflicts = None;
-            validation_page::clear_report(&mut self.validation_report, &mut self.validation_page);
-            self.confirm_install = false;
+            self.invalidate_validation();
+            self.invalidate_path_cache();
         } else {
             store.capture(
                 &self.profile_name,
@@ -3835,6 +4118,7 @@ impl App {
             }
             self.completed_base = Some(self.pending_base.iter().map(|c| c.guid.clone()).collect());
             self.pending_base.clear();
+            self.guide_digest_cache = None;
         } else {
             self.finished = true;
         }
@@ -3988,10 +4272,7 @@ impl App {
         }
         self.guide = Some(guide);
         self.fomod_choices.clear();
-        self.validated = false;
-        self.conflicts = None;
-        validation_page::clear_report(&mut self.validation_report, &mut self.validation_page);
-        self.confirm_install = false;
+        self.invalidate_validation();
         self.logs
             .push("FOMOD choices applied. Run validation before installing.".into());
         Ok(())
@@ -4090,7 +4371,22 @@ impl App {
             self.restore_captured(ctx);
             return;
         }
+        self.guide_digest_cache = None;
+        self.invalidate_path_cache();
         self.refresh_input_stamp();
+        if matches!(job, Job::Validate | Job::Install)
+            && self.direct_markdown_active
+            && self.patcher_engine != PatcherEngine::OdyPatcher
+        {
+            self.invalidate_validation();
+            if job == Job::Validate {
+                self.validation_page
+                    .fail("Direct Markdown mode requires the OdyPatcher backend.");
+            }
+            self.logs
+                .push("Direct Markdown mode requires the OdyPatcher backend.".into());
+            return;
+        }
         if job == Job::Conflicts {
             self.tools.conflict_context = Some(self.input_stamp.clone());
             self.tools.conflict_error = None;
@@ -4609,9 +4905,24 @@ impl App {
 
     fn path_row(ui: &mut egui::Ui, label: &str, value: &mut String, folder: bool) -> bool {
         let mut changed = false;
-        ui.horizontal(|ui| {
+        let auto_key = match label {
+            "Guide" => Some("guide.path"),
+            "Game directory" => Some("dir.game"),
+            "Mod workspace" | "Mod directory" => Some("dir.mods"),
+            "FOMOD archive" => Some("fomod.archive"),
+            "FOMOD choices file (optional)" => Some("fomod.choices"),
+            "Scratch folder (optional)" => Some("archive.scratch"),
+            "Patcher executable" => Some("patcher.executable"),
+            "Settings directory" => Some("profile.settings_dir"),
+            _ => None,
+        };
+        ui.horizontal_wrapped(|ui| {
             ui.label(label);
-            let response = ui.add(egui::TextEdit::singleline(value).desired_width(520.0));
+            let width = (ui.available_width() - 150.0).clamp(160.0, 520.0);
+            let mut response = ui.add(egui::TextEdit::singleline(value).desired_width(width));
+            if let Some(key) = auto_key {
+                response = response.auto_text(key, label);
+            }
             changed |= response.changed();
             if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                 *value = value.trim().to_owned();
@@ -4691,13 +5002,64 @@ impl App {
     fn guide_editor(&mut self, ui: &mut egui::Ui) {
         self.editor_content(ui);
     }
+
+    fn automation_state(&self, busy: bool) -> automation::AppStateSnapshot {
+        let installing_lines: Vec<&str> = self.installing_page.log_lines().collect();
+        let mut recent_logs: Vec<String> = installing_lines
+            [installing_lines.len().saturating_sub(25)..]
+            .iter()
+            .map(|line| self.downloads.redact(line))
+            .collect();
+        let start = self.logs.len().saturating_sub(40);
+        for line in &self.logs[start..] {
+            recent_logs.push(self.downloads.redact(line));
+        }
+        automation::AppStateSnapshot {
+            wizard_page: self.wizard.as_ref().map(|w| format!("{:?}", w.current())),
+            utility: self.utility,
+            page: self.page,
+            downloads_stats: self.downloads.stats_snapshot(),
+            validated: self.validated,
+            validation_passed: self.validation_report.as_ref().map(|r| r.success),
+            validation_active: self.validation_page.is_active()
+                || (self.receiver.is_some() && self.job == Job::Validate),
+            validation_status: self.validation_page.status_text().to_owned(),
+            completed_base: self.completed_base.clone(),
+            finished: self.finished,
+            phase_failed: self.phase_failed,
+            installing_active: self.installing_page.active()
+                || (self.receiver.is_some() && self.job == Job::Install),
+            installing_failed: self.installing_page.failed(),
+            busy: busy || !self.shell.settled() || !self.editor.settled(),
+            sharing_edit_blocked: !self.sharing.ready(),
+            selection_summary: self.guide.as_ref().map(|g| {
+                format!(
+                    "Base build: {}",
+                    modsync::selection::selection_summary(&g.components)
+                )
+            }),
+            selected_base: self.selected_base(),
+            selected_widescreen: self.selected_widescreen(),
+            recent_logs,
+        }
+    }
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(automation) = &mut self.automation {
+            automation.raw_input_hook(ctx, raw_input);
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // The footer can open this modal during the current input frame. Its
-        // opening click is outside the modal and must not dismiss it immediately.
+        automation::begin_frame();
+        // Modals can open during the current input frame; their opening click is
+        // outside the modal and must not dismiss them immediately.
         let install_confirmation_was_open = self.confirm_install;
+        let restore_confirmation_was_open = self.confirm_restore;
+        let stop_confirmation_was_open = self.stop_confirmation;
+        let close_confirm_was_open = self.sharing.close_confirm;
         self.poll_resource_watch();
         self.poll_selection();
         self.poll_protocol_inbox(ctx);
@@ -4722,6 +5084,7 @@ impl eframe::App for App {
             self.desktop.logged = self.desktop.logged.saturating_sub(removed);
         }
         self.refresh_peer_presentation();
+        self.refresh_path_cache();
         let sharing_context = self.acquisition_context();
         self.sharing
             .poll(&self.profile_directory, &sharing_context, &mut self.logs);
@@ -4785,8 +5148,21 @@ impl eframe::App for App {
         self.tools_windows(ctx);
         self.checkpoint_window(ctx);
         self.show_fomod(ctx);
-        ctx.request_repaint_after(Duration::from_millis(100));
-        if self.peer_view.receiver.is_some() {
+        let active_background = self.receiver.is_some()
+            || self.selection_panel.busy()
+            || self.desktop.busy()
+            || self.sharing.closing
+            || self.sharing.busy()
+            || self.sharing_continuation.is_some()
+            || self.peer_view.receiver.is_some()
+            || !self.standalone.closed()
+            || !self.maintenance.closed()
+            || !self.protocol_load.closed()
+            || !self.editor.settled()
+            || !self.shell.settled()
+            || !self.resource_watch.closed()
+            || self.fomod_editor.is_open();
+        if active_background {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         let busy = self.receiver.is_some()
@@ -4814,20 +5190,41 @@ impl eframe::App for App {
             }
         }
         if self.sharing.close_confirm {
-            egui::Modal::new(egui::Id::new("close_sharing_workers")).show(ctx, |ui| {
-                ui.heading("Stop work and close?");
-                ui.label("Downloads, sharing, editor work, settings saves and telemetry finish cleanup before the window closes. Pending protocol links are discarded when the app closes. Dismiss any open file dialog to let cancellation finish.");
-                if ui.button("Stop and close").clicked() {
-                    self.cancelled.store(true, Ordering::Release);
-                    self.downloads.request_stop();
-                    self.sharing.close();
-                    if let Some(SharingContinuation::Terminal(run, result)) = self.sharing_continuation.take() { self.acquisition_terminal(run, result); }
-                }
-                if ui.button("Keep open").clicked() { self.sharing.close_confirm = false; }
+            let response = automation::with_modal("close_sharing_workers", || {
+                egui::Modal::new(egui::Id::new("close_sharing_workers")).show(ctx, |ui| {
+                    ui.heading("Stop work and close?");
+                    ui.label("Downloads, sharing, editor work, settings saves and telemetry finish cleanup before the window closes. Pending protocol links are discarded when the app closes. Dismiss any open file dialog to let cancellation finish.");
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .button("Stop and close")
+                            .auto_id("modal.close.confirm", "Stop and close")
+                            .clicked()
+                        {
+                            self.cancelled.store(true, Ordering::Release);
+                            self.downloads.request_stop();
+                            self.sharing.close();
+                            if let Some(SharingContinuation::Terminal(run, result)) =
+                                self.sharing_continuation.take()
+                            {
+                                self.acquisition_terminal(run, result);
+                            }
+                        }
+                        if ui
+                            .button("Keep open")
+                            .auto_id("modal.close.cancel", "Keep open")
+                            .clicked()
+                        {
+                            self.sharing.close_confirm = false;
+                        }
+                    });
+                })
             });
+            if close_confirm_was_open && response.should_close() {
+                self.sharing.close_confirm = false;
+            }
         }
         egui::TopBottomPanel::top("title").show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Managed deployments").clicked() {
                     self.deployment.open = true;
                 }
@@ -4849,12 +5246,13 @@ impl eframe::App for App {
                 ui.heading("ModSync.rs");
                 ui.label("Install mods in guide order");
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(
                         !busy && (self.completed_base.is_none() || self.wizard.is_none()),
                         egui::Button::new("Guide and settings"),
                     )
+                    .auto_id("title.guide_settings", "Guide and settings")
                     .clicked()
                 {
                     if self.wizard.is_none() {
@@ -4868,6 +5266,7 @@ impl eframe::App for App {
                         !busy && (self.completed_base.is_none() || self.wizard.is_none()),
                         egui::Button::new("Guide editor"),
                     )
+                    .auto_id("title.guide_editor", "Guide editor")
                     .clicked()
                 {
                     if self.wizard.is_none() {
@@ -4876,13 +5275,21 @@ impl eframe::App for App {
                     self.utility = true;
                     self.page = 3;
                 }
-                if self.wizard.is_some() && ui.button("Return to wizard").clicked() {
+                if self.wizard.is_some()
+                    && ui
+                        .button("Return to wizard")
+                        .auto_id("title.return_to_wizard", "Return to wizard")
+                        .clicked()
+                {
                     self.utility = false;
                 }
                 if self.wizard.is_none()
                     && self.guide.is_some()
                     && !busy
-                    && ui.button("Start wizard").clicked()
+                    && ui
+                        .button("Start wizard")
+                        .auto_id("title.start_wizard", "Start wizard")
+                        .clicked()
                 {
                     self.reset_installation();
                     self.wizard = self.guide.as_ref().map(Wizard::new);
@@ -4893,6 +5300,58 @@ impl eframe::App for App {
                 self.profiles(ui);
             }
         });
+        if !self.utility && (!self.pending_protocol.is_empty() || !self.pending_nxm.is_empty()) {
+            egui::TopBottomPanel::top("protocol_banner").show(ctx, |ui| {
+                if let Some(url) = self.pending_protocol.front().cloned() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong("Open ModSync build link?");
+                        ui.label(self.downloads.redact(&url));
+                        ui.label("Only continue for links you trust.");
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Download & Open"))
+                            .auto_id("protocol.open", "Download & Open")
+                            .clicked()
+                        {
+                            self.open_pending_protocol();
+                        }
+                        if ui
+                            .button("Cancel")
+                            .auto_id("protocol.cancel", "Cancel")
+                            .clicked()
+                        {
+                            self.pending_protocol.pop_front();
+                            self.logs.push("Declined ModSync build link.".into());
+                        }
+                    });
+                }
+                if let Some(url) = self.pending_nxm.front().cloned() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong("Nexus link queued:");
+                        ui.label(self.downloads.redact(&url));
+                        let ready = self.guide.is_some()
+                            && !self.mods.trim().is_empty()
+                            && self.receiver.is_none();
+                        if !ready {
+                            ui.label("Choose your guide and mod workspace to download.");
+                        }
+                        if ui
+                            .add_enabled(ready, egui::Button::new("Download linked Nexus file"))
+                            .auto_id("protocol.nxm_download", "Download linked Nexus file")
+                            .clicked()
+                        {
+                            self.download_pending_nxm();
+                        }
+                        if ui
+                            .button("Dismiss Nexus link")
+                            .auto_id("protocol.nxm_dismiss", "Dismiss Nexus link")
+                            .clicked()
+                        {
+                            self.pending_nxm.pop_front();
+                        }
+                    });
+                }
+            });
+        }
         if !self.utility && self.wizard.is_some() {
             egui::TopBottomPanel::top("wizard_header")
                 .frame(
@@ -4904,45 +5363,62 @@ impl eframe::App for App {
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
-                            for (label, tip, path) in [
-                                ("K2", "KOTOR 2 Theme", "/Styles/Kotor2Style.axaml"),
-                                ("K1", "KOTOR 1 Theme", "/Styles/KotorStyle.axaml"),
-                                ("☀", "Light Theme", "/Styles/LightStyle.axaml"),
+                            for (id, label, tip, path) in [
+                                (
+                                    "theme.k2",
+                                    "K2",
+                                    "KOTOR 2 Theme",
+                                    "/Styles/Kotor2Style.axaml",
+                                ),
+                                (
+                                    "theme.k1",
+                                    "K1",
+                                    "KOTOR 1 Theme",
+                                    "/Styles/KotorStyle.axaml",
+                                ),
+                                (
+                                    "theme.light",
+                                    "☀",
+                                    "Light Theme",
+                                    "/Styles/LightStyle.axaml",
+                                ),
                             ] {
                                 if ui
                                     .add_sized(
                                         [36.0, 28.0],
                                         egui::Button::new(label).selected(self.theme == path),
                                     )
+                                    .auto_id(id, tip)
                                     .on_hover_text(tip)
                                     .clicked()
                                 {
-                                    self.desktop.settings.theme = Some(path.into());
-                                    self.save_desktop_preferences();
+                                    self.save_theme_preference(path, ctx);
                                 }
                             }
                         });
                     });
                     ui.add_space(8.0);
                     let wizard = self.wizard.as_ref().unwrap();
-                    ui.horizontal(|ui| {
-                        let title_width = (ui.available_width() - 208.0).max(100.0);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(title_width, 58.0),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.set_min_width(title_width);
-                                ui.label(
+                    ui.horizontal_wrapped(|ui| {
+                        let title_width = (ui.available_width() - 216.0).max(160.0);
+                        ui.vertical(|ui| {
+                            ui.set_max_width(title_width);
+                            ui.add(
+                                egui::Label::new(
                                     egui::RichText::new(wizard.current().title())
                                         .size(24.0)
                                         .strong(),
-                                );
-                                ui.add_space(4.0);
-                                ui.label(
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(
                                     egui::RichText::new(wizard.current().subtitle()).size(14.0),
-                                );
-                            },
-                        );
+                                )
+                                .wrap(),
+                            );
+                        });
                         ui.allocate_ui_with_layout(
                             egui::vec2(200.0, 44.0),
                             egui::Layout::top_down(egui::Align::Max),
@@ -4983,7 +5459,7 @@ impl eframe::App for App {
                 })
                 .max_height(ctx.screen_rect().height() * 0.25)
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.strong("Activity");
                         if busy {
                             ui.spinner();
@@ -4998,7 +5474,7 @@ impl eframe::App for App {
                             {
                                 ui.label(&self.selection_panel.status);
                             }
-                            if ui.button("Stop").clicked() {
+                            if ui.button("Stop").auto_id("activity.stop", "Stop").clicked() {
                                 self.stop_confirmation = true;
                             }
                         }
@@ -5027,7 +5503,7 @@ impl eframe::App for App {
                         });
                 });
         }
-        self.refresh_input_stamp_with(true);
+        self.refresh_input_stamp();
         // Checked every frame (after the stamp refresh) as well as at the terminal.
         if self.downloads.is_active() {
             let context = self.acquisition_context();
@@ -5085,7 +5561,7 @@ impl eframe::App for App {
         if let Some(categories) = &mut self.category_selection {
             let mut apply = false;
             let mut cancel = false;
-            let response =
+            let response = automation::with_modal("category_selection_modal", || {
                 egui::Modal::new(egui::Id::new("category_selection_modal")).show(ctx, |ui| {
                     ui.heading("Select mods by category");
                     ui.add_enabled_ui(!busy, |ui| {
@@ -5096,17 +5572,22 @@ impl eframe::App for App {
                                     ui.checkbox(selected, category);
                                 }
                             });
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             apply = ui
                                 .add_enabled(
                                     categories.values().any(|v| *v),
                                     egui::Button::new("Select categories"),
                                 )
+                                .auto_id("modal.categories.apply", "Select categories")
                                 .clicked();
-                            cancel = ui.button("Cancel").clicked();
+                            cancel = ui
+                                .button("Cancel")
+                                .auto_id("modal.categories.cancel", "Cancel")
+                                .clicked();
                         });
                     });
-                });
+                })
+            });
             if apply {
                 self.apply_category_selection();
             } else if cancel || response.should_close() {
@@ -5118,35 +5599,60 @@ impl eframe::App for App {
             let acquisition = self.receiver.is_some()
                 && matches!(self.job, Job::Download | Job::NxmDownload | Job::Fetch);
             let mut stop_downloads = false;
-            egui::Modal::new(egui::Id::new("stop_operation")).show(ctx, |ui| {
-                if acquisition {
-                    ui.heading("Stop downloads?");
-                    ui.label("Transfers stop at the next safe point and unfinished files are removed. Archives that already finished and verified stay in the workspace and are still recorded. Downloading installs nothing, so there is no install rollback or snapshot restore.");
-                    ui.horizontal(|ui| {
-                        if ui.button("Stop downloads").clicked() {
-                            stop_downloads = true;
+            let response = automation::with_modal("stop_operation", || {
+                egui::Modal::new(egui::Id::new("stop_operation")).show(ctx, |ui| {
+                    if acquisition {
+                        ui.heading("Stop downloads?");
+                        ui.label("Transfers stop at the next safe point and unfinished files are removed. Archives that already finished and verified stay in the workspace and are still recorded. Downloading installs nothing, so there is no install rollback or snapshot restore.");
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .button("Stop downloads")
+                                .auto_id("modal.stop.confirm", "Stop downloads")
+                                .clicked()
+                            {
+                                stop_downloads = true;
+                                self.stop_confirmation = false;
+                            }
+                            if ui
+                                .button("Keep downloading")
+                                .auto_id("modal.stop.cancel", "Keep downloading")
+                                .clicked()
+                            {
+                                self.stop_confirmation = false;
+                            }
+                        });
+                        return;
+                    }
+                    if install {
+                        ui.heading("Stop the install?");
+                        ui.label(self.installing_page.stop_warning());
+                    } else if self.job == Job::ProtocolOpen {
+                        ui.heading("Stop loading the guide?");
+                        ui.label("The guide download is cancelled and its temporary document is removed. Your open guide stays available.");
+                    } else {
+                        ui.heading("Stop current operation?");
+                        ui.label("Cancellation stops at the next safe engine checkpoint. A failed installation requires restoring its verified snapshot before retrying.");
+                    }
+                    let confirm_label = if install { "Stop install" } else { "Stop operation" };
+                    let keep_label = if install { "Keep installing" } else { "Keep running" };
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .button(confirm_label)
+                            .auto_id("modal.stop.confirm", confirm_label)
+                            .clicked()
+                        {
+                            self.cancelled.store(true, Ordering::Relaxed);
                             self.stop_confirmation = false;
                         }
-                        if ui.button("Keep downloading").clicked() {
+                        if ui
+                            .button(keep_label)
+                            .auto_id("modal.stop.cancel", keep_label)
+                            .clicked()
+                        {
                             self.stop_confirmation = false;
                         }
                     });
-                    return;
-                }
-                if install {
-                    ui.heading("Stop the install?");
-                    ui.label(self.installing_page.stop_warning());
-                } else if self.job == Job::ProtocolOpen {
-                    ui.heading("Stop loading the guide?");
-                    ui.label("The guide download is cancelled and its temporary document is removed. Your open guide stays available.");
-                } else {
-                    ui.heading("Stop current operation?");
-                    ui.label("Cancellation stops at the next safe engine checkpoint. A failed installation requires restoring its verified snapshot before retrying.");
-                }
-                ui.horizontal(|ui| {
-                    if ui.button(if install { "Stop install" } else { "Stop operation" }).clicked() { self.cancelled.store(true, Ordering::Relaxed); self.stop_confirmation = false; }
-                    if ui.button(if install { "Keep installing" } else { "Keep running" }).clicked() { self.stop_confirmation = false; }
-                });
+                })
             });
             if stop_downloads {
                 self.sharing.pause(modsync::peer_sharing::PauseReason::User);
@@ -5154,20 +5660,84 @@ impl eframe::App for App {
                 // workers join and the terminal arrives.
                 self.cancelled.store(true, Ordering::Relaxed);
                 self.downloads.request_stop();
+            } else if stop_confirmation_was_open && response.should_close() {
+                self.stop_confirmation = false;
+            }
+        }
+        if self.confirm_restore {
+            let target = self
+                .installing_page
+                .restore_target()
+                .map(|roots| roots.game.display().to_string())
+                .unwrap_or_else(|| self.game.clone());
+            let mut run_restore = false;
+            let response = automation::with_modal("confirm_restore", || {
+                egui::Modal::new(egui::Id::new("confirm_restore")).show(ctx, |ui| {
+                    ui.heading("Restore recovery snapshot?");
+                    ui.label(format!("Restore {target}"));
+                    ui.label("This replaces the game and mod workspace files with the verified pre-install snapshot and discards partial changes from the failed install.");
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(self.receiver.is_none(), egui::Button::new("Restore snapshot"))
+                            .auto_id("modal.restore.confirm", "Restore snapshot")
+                            .clicked()
+                        {
+                            self.confirm_restore = false;
+                            run_restore = true;
+                        }
+                        if ui
+                            .button("Cancel")
+                            .auto_id("modal.restore.cancel", "Cancel")
+                            .clicked()
+                        {
+                            self.confirm_restore = false;
+                        }
+                    });
+                })
+            });
+            if run_restore {
+                if self.installing_page.restore_target().is_some() {
+                    self.restore_captured(ctx);
+                } else {
+                    self.start(Job::Restore, ctx);
+                }
+            } else if restore_confirmation_was_open && response.should_close() {
+                self.confirm_restore = false;
             }
         }
         if self.confirm_install {
-            let response = egui::Modal::new(egui::Id::new("install_confirmation_modal")).show(ctx, |ui| {
-                ui.heading("Install selected mods?");
-                ui.label(format!("Modify {}", self.game));
-                ui.label("The snapshot needs space for both folders. The install stops on the first error.");
-                ui.horizontal(|ui| {
-                    if ui.button("Create snapshot and install").clicked() { self.confirm_install = false; self.advance_wizard(ctx); }
-                    if ui.button("Cancel").clicked() { self.confirm_install = false; }
-                });
+            let response = automation::with_modal("install_confirmation_modal", || {
+                egui::Modal::new(egui::Id::new("install_confirmation_modal")).show(ctx, |ui| {
+                    ui.heading("Install selected mods?");
+                    ui.label(format!("Modify {}", self.game));
+                    ui.label("The snapshot needs space for both folders. The install stops on the first error.");
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .button("Create snapshot and install")
+                            .auto_id("modal.install.confirm", "Create snapshot and install")
+                            .clicked()
+                        {
+                            self.confirm_install = false;
+                            self.advance_wizard(ctx);
+                        }
+                        if ui
+                            .button("Cancel")
+                            .auto_id("modal.install.cancel", "Cancel")
+                            .clicked()
+                        {
+                            self.confirm_install = false;
+                        }
+                    });
+                })
             });
             if install_confirmation_was_open && response.should_close() {
                 self.confirm_install = false;
+            }
+        }
+        if self.automation.is_some() {
+            let state = self.automation_state(busy);
+            if let Some(automation) = &mut self.automation {
+                automation.finish_frame(ctx, state);
             }
         }
     }
@@ -5176,10 +5746,12 @@ impl eframe::App for App {
 pub struct LaunchContext {
     pub stream_output: bool,
     pub component_checkpoints: bool,
+    pub direct_markdown: bool,
     pub patcher_override: Option<(PatcherEngine, Option<PathBuf>)>,
     pub execute_runner: Option<modsync::engine::ProvidedInstallerRunner>,
     pub probe: Option<Probe>,
     pub easy_session: Option<PathBuf>,
+    pub automation_socket: Option<PathBuf>,
 }
 
 pub fn launch(
@@ -5194,20 +5766,28 @@ pub fn launch(
     let LaunchContext {
         stream_output,
         component_checkpoints,
+        direct_markdown,
         patcher_override,
         execute_runner,
         probe,
         easy_session,
+        automation_socket,
     } = context;
     // Probe context is settled before any other effect of the launch.
     let probe = match probe {
         Some(probe) => Some(probe_context(probe, settings_dir.as_deref())?),
         None => None,
     };
-    // A probe is always a separate instance: no socket claim and no forwarding, since
-    // forwarding carries only protocol text, never probe configuration.
+    let automation_bridge = automation_socket
+        .as_deref()
+        .map(automation::Bridge::bind)
+        .transpose()?;
+    // A probe or automation session is always a separate instance: no socket claim and no
+    // forwarding, since forwarding carries only protocol text, never probe configuration.
     let separate = allow_multiple_instances
         || probe.is_some()
+        || automation_bridge.is_some()
+        || direct_markdown
         || easy_session.is_some()
         || execute_runner.is_some()
         || component_checkpoints
@@ -5240,11 +5820,15 @@ pub fn launch(
         "ModSync.rs",
         native,
         Box::new(move |creation| {
-            let mut app = App::with_launch(input, game, mods, settings_dir, probe);
+            let mut app = App::with_launch(input, game, mods, settings_dir, probe, direct_markdown);
             app.execute_runner = execute_runner;
             app.patcher_override = patcher_override;
             app.stream_output = stream_output;
             app.checkpoints.config.enabled = component_checkpoints;
+            if let Some(bridge) = automation_bridge {
+                bridge.attach_context(&creation.egui_ctx);
+                app.automation = Some(bridge);
+            }
             app.refresh_input_stamp();
             app.repaint = Some(creation.egui_ctx.clone());
             #[cfg(target_os = "macos")]

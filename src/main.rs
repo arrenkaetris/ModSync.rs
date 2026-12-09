@@ -67,6 +67,9 @@ enum Action {
         /// Retain verified component boundaries for desktop installation.
         #[arg(long)]
         component_checkpoints: bool,
+        /// Load a Markdown guide in source order after direct-Markdown preflight.
+        #[arg(long)]
+        direct_markdown: bool,
         /// Select the patcher for this desktop invocation.
         #[arg(long, value_enum)]
         patcher_engine: Option<PatcherEngineArg>,
@@ -101,6 +104,9 @@ enum Action {
         /// Per-invocation CA for isolated loopback HTTPS archive probes.
         #[arg(long, hide = true)]
         extra_ca_file: Option<PathBuf>,
+        /// Private automation control socket for headless semantic UI driving.
+        #[arg(long, hide = true)]
+        automation_socket: Option<PathBuf>,
     },
     /// Run an explicitly trusted HoloPatcher backend outside a guide install.
     #[command(name = "holopatcher")]
@@ -1782,6 +1788,7 @@ fn dispatch(command: Option<Action>, case_insensitive_pathing: bool) -> Result<(
         Some(Action::Gui {
             stream_output,
             component_checkpoints,
+            direct_markdown,
             patcher_engine,
             patcher,
             execute_runner,
@@ -1795,6 +1802,7 @@ fn dispatch(command: Option<Action>, case_insensitive_pathing: bool) -> Result<(
             nexus_mods_api_key,
             nexus_api_base,
             extra_ca_file,
+            automation_socket,
         }) => gui(
             input,
             game_dir,
@@ -1805,9 +1813,11 @@ fn dispatch(command: Option<Action>, case_insensitive_pathing: bool) -> Result<(
             GuiInvocation {
                 stream_output,
                 component_checkpoints,
+                direct_markdown,
                 patcher_override: patcher_engine.map(|engine| (engine.into(), patcher)),
                 execute_runner: execute_runner.build()?,
                 easy_session,
+                automation_socket,
                 probe: GuiProbe {
                     nexus_mods_api_key,
                     nexus_api_base,
@@ -2674,7 +2684,7 @@ fn dispatch(command: Option<Action>, case_insensitive_pathing: bool) -> Result<(
                 }
             }
             if parse_directions {
-                modsync::draft::generate(&mut guide);
+                modsync::draft::generate_corrected(&mut guide);
             }
             let cancelled = modsync::p2p::stop_signal_flag()?;
             process_conversion(&mut guide, &processing, input_file.as_deref(), &cancelled)?;
@@ -4248,10 +4258,12 @@ struct GuiProbe {
 struct GuiInvocation {
     stream_output: bool,
     component_checkpoints: bool,
+    direct_markdown: bool,
     patcher_override: Option<(PatcherEngine, Option<PathBuf>)>,
     execute_runner: Option<modsync::engine::ProvidedInstallerRunner>,
     probe: GuiProbe,
     easy_session: Option<PathBuf>,
+    automation_socket: Option<PathBuf>,
 }
 
 fn gui(
@@ -4266,10 +4278,12 @@ fn gui(
     let GuiInvocation {
         stream_output,
         component_checkpoints,
+        direct_markdown,
         patcher_override,
         execute_runner,
         probe,
         easy_session,
+        automation_socket,
     } = invocation;
     #[cfg(feature = "desktop")]
     {
@@ -4291,10 +4305,12 @@ fn gui(
             ui::LaunchContext {
                 stream_output,
                 component_checkpoints,
+                direct_markdown,
                 patcher_override,
                 execute_runner,
                 probe,
                 easy_session,
+                automation_socket,
             },
         )
     }
@@ -4309,12 +4325,14 @@ fn gui(
             allow_multiple_instances,
             stream_output,
             component_checkpoints,
+            direct_markdown,
             patcher_override,
             execute_runner,
             probe.nexus_mods_api_key,
             probe.nexus_api_base,
             probe.extra_ca_file,
             easy_session,
+            automation_socket,
         );
         anyhow::bail!(
             "Desktop support is disabled. Build with the default features, or use --help for CLI commands."
