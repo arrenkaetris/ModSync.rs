@@ -1349,6 +1349,12 @@ class AutomationClientTests(unittest.TestCase):
         self.assertIn("automation_protocol_error", str(caught.exception))
         self.assertIn("invalid_request:boom", str(caught.exception))
 
+    def test_malformed_json_reply_is_a_protocol_error(self):
+        _, client = self.serve("not json {")
+        with self.assertRaises(gui_rust.Blocked) as caught:
+            client.snapshot()
+        self.assertIn("automation_protocol_error", str(caught.exception))
+
     def test_peer_hangup_means_the_desktop_exited(self):
         _, client = self.serve(None)
         with self.assertRaises(gui_rust.Blocked) as caught:

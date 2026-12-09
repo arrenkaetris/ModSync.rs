@@ -212,7 +212,10 @@ class AutomationClient:
             raise Blocked("desktop_exited_before_completion") from error
         if not line:
             raise Blocked("desktop_exited_before_completion")
-        response = json.loads(line)
+        try:
+            response = json.loads(line)
+        except ValueError as error:
+            raise Blocked("automation_protocol_error: invalid_json") from error
         if not isinstance(response, dict) or "snapshot" not in response:
             raise Blocked("automation_protocol_error: " + str(response.get("error") if isinstance(response, dict) else line)[:120])
         return response
