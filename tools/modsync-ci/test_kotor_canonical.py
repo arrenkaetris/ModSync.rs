@@ -303,6 +303,49 @@ class KotorCanonicalTests(unittest.TestCase):
             self.assertEqual(diff["format"], "2da")
             self.assertEqual([r["row"] for r in diff["differing_rows"]], [1])
 
+    def test_multiprocess_canonical_and_structure_match_sequential_and_fallback(self):
+        import json
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp) / "game"
+            (game / "override").mkdir(parents=True)
+            (game / "modules").mkdir(parents=True)
+            entries = {}
+            mode = {"readonly": False, "unix": 0o644}
+            for idx in range(40):
+                d2 = build_2da([b"Col"], [b"0"], [f"v{idx}".encode("ascii")])
+                sha2 = hashlib.sha256(d2).hexdigest()
+                rel2 = f"override/t_{idx:03d}.2da"
+                (game / rel2).write_bytes(d2)
+                entries[rel2] = {"kind": "file", "mode": mode, "sha256": sha2, "size": len(d2)}
+
+                gff = build_gff([("Idx", 4, struct.pack("<I", idx))])
+                shag = hashlib.sha256(gff).hexdigest()
+                relg = f"override/c_{idx:03d}.utc"
+                (game / relg).write_bytes(gff)
+                entries[relg] = {"kind": "file", "mode": mode, "sha256": shag, "size": len(gff)}
+            tree = {"rootMode": {"readonly": False, "unix": 0o755}, "entries": entries}
+
+            canon_seq = kc.collect_canonical_digests_from_game_dir(game, tree, max_workers=1)
+            canon_par = kc.collect_canonical_digests_from_game_dir(game, tree, max_workers=2)
+            self.assertEqual(len(canon_par["objects"]), 80)
+            self.assertEqual(json.dumps(canon_seq, sort_keys=False), json.dumps(canon_par, sort_keys=False))
+
+            struct_seq = kc.describe_final_structure(game, tree, max_workers=1)
+            struct_par = kc.describe_final_structure(game, tree, max_workers=2)
+            self.assertEqual(len(struct_par["files"]), 40)
+            self.assertEqual(json.dumps(struct_seq, sort_keys=False), json.dumps(struct_par, sort_keys=False))
+
+            # Custom lambda loader and restricted-sandbox ProcessPoolExecutor fallback both work seamlessly.
+            custom = kc._collect_canonical_from_trees(
+                [tree], lambda rel, _sha: (game / rel).read_bytes(), max_workers=2
+            )
+            self.assertEqual(custom, canon_seq)
+            with mock.patch.object(kc, "ProcessPoolExecutor", side_effect=PermissionError("sandbox")):
+                self.assertEqual(kc.collect_canonical_digests_from_game_dir(game, tree, max_workers=2), canon_seq)
+                self.assertEqual(kc.describe_final_structure(game, tree, max_workers=2), struct_seq)
+
 
 if __name__ == "__main__":
     unittest.main()

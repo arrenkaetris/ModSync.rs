@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 import hashlib
+import os
 from pathlib import Path
 import stat
 import struct
@@ -565,7 +568,42 @@ def _read_regular_verified(path: Path, expected_sha256: str) -> bytes:
     return payload
 
 
-def _collect_canonical_from_trees(trees: list[dict], load_payload) -> dict[str, object]:
+STRUCTURE_EXTS = frozenset({".2da"}) | ERF_EXTS | RIM_EXTS
+
+
+def _default_process_workers() -> int:
+    cpus = os.cpu_count() or 1
+    return min(8, cpus) if cpus > 1 else 1
+
+
+def _map_processes(fn, tasks: list, workers: int) -> list:
+    if workers <= 1 or not tasks:
+        return [fn(task) for task in tasks]
+    try:
+        pool = ProcessPoolExecutor(max_workers=min(workers, len(tasks)))
+    except (PermissionError, OSError, NotImplementedError):
+        return [fn(task) for task in tasks]
+    chunksize = max(1, min(4, len(tasks) // (workers * 8)))
+    try:
+        with pool:
+            return list(pool.map(fn, tasks, chunksize=chunksize))
+    except (BrokenProcessPool, PermissionError, ConnectionError, EOFError, NotImplementedError):
+        return [fn(task) for task in tasks]
+
+
+def _canonicalize_path_task(task: tuple[str, str, str]) -> tuple[str, dict[str, str] | None]:
+    ext, path_str, expected_sha256 = task
+    payload = _read_regular_verified(Path(path_str), expected_sha256)
+    return f"{ext}:{expected_sha256}", canonicalize_bytes(ext, payload)
+
+
+def _collect_canonical_from_trees(
+    trees: list[dict],
+    load_payload=None,
+    *,
+    resolve_path=None,
+    max_workers: int | None = None,
+) -> dict[str, object]:
     needed: dict[tuple[str, str], str] = {}
     for tree in trees:
         for rel_path, entry in tree.get("entries", {}).items():
@@ -574,9 +612,19 @@ def _collect_canonical_from_trees(trees: list[dict], load_payload) -> dict[str, 
             ext = Path(rel_path).suffix.lower()
             if ext in STRUCTURED_EXTS:
                 needed.setdefault((ext, entry["sha256"]), rel_path)
-    data_cache: dict[str, bytes] = {}
+    ordered = sorted(needed)
+    workers = _default_process_workers() if max_workers is None else max_workers
     objects: dict[str, dict[str, str]] = {}
-    for ext, digest in sorted(needed):
+    if resolve_path is not None and len(ordered) >= 64 and workers > 1:
+        tasks = [(ext, str(resolve_path(needed[(ext, digest)], digest)), digest) for ext, digest in ordered]
+        for key, canon in _map_processes(_canonicalize_path_task, tasks, workers):
+            if canon is not None:
+                objects[key] = canon
+        return {"schema": SCHEMA, "objects": objects}
+    if load_payload is None:
+        load_payload = lambda rel_path, digest: _read_regular_verified(resolve_path(rel_path, digest), digest)
+    data_cache: dict[str, bytes] = {}
+    for ext, digest in ordered:
         if digest not in data_cache:
             data_cache[digest] = load_payload(needed[(ext, digest)], digest)
         canon = canonicalize_bytes(ext, data_cache[digest])
@@ -585,20 +633,26 @@ def _collect_canonical_from_trees(trees: list[dict], load_payload) -> dict[str, 
     return {"schema": SCHEMA, "objects": objects}
 
 
-def collect_canonical_digests(game_dir: Path, trees: list[dict]) -> dict[str, object]:
+def collect_canonical_digests(
+    game_dir: Path, trees: list[dict], *, max_workers: int | None = None
+) -> dict[str, object]:
     """Compute canonical digests for every structured KotOR object in the exported trees."""
     store_dir = state_dir_for_game(game_dir)
     return _collect_canonical_from_trees(
         trees,
-        lambda _rel_path, digest: _read_regular_verified(object_path(store_dir, digest), digest),
+        resolve_path=lambda _rel_path, digest: object_path(store_dir, digest),
+        max_workers=max_workers,
     )
 
 
-def collect_canonical_digests_from_game_dir(game_dir: Path, tree: dict) -> dict[str, object]:
+def collect_canonical_digests_from_game_dir(
+    game_dir: Path, tree: dict, *, max_workers: int | None = None
+) -> dict[str, object]:
     """Compute canonical digests directly from installed files in a final game directory."""
     return _collect_canonical_from_trees(
         [tree],
-        lambda rel_path, digest: _read_regular_verified(game_dir / rel_path, digest),
+        resolve_path=lambda rel_path, _digest: game_dir / rel_path,
+        max_workers=max_workers,
     )
 
 
@@ -617,7 +671,65 @@ def _archive_member_map(members: list[tuple[bytes, int, str, str]]) -> dict[str,
     return encoded
 
 
-def describe_final_structure(game_dir: Path, tree: dict) -> dict[str, object]:
+def _describe_file_structure(ext: str, payload: bytes) -> dict[str, object] | None:
+    if ext == ".2da":
+        parsed = _parse_2da(payload)
+        if parsed is None:
+            return None
+        cols, row_labels, cells = parsed
+        col_count = len(cols)
+        rows = []
+        for idx, label in enumerate(row_labels):
+            row_hasher = hashlib.sha256()
+            for c in cells[idx * col_count:(idx + 1) * col_count] if col_count else ():
+                _put_bytes(row_hasher, c)
+            rows.append([label.decode("latin1"), row_hasher.hexdigest()])
+        return {
+            "format": "2da",
+            "cols": [c.decode("latin1") for c in cols],
+            "row_count": len(row_labels),
+            "rows": rows,
+        }
+    if ext in ERF_EXTS:
+        parsed = _parse_erf(payload)
+        if parsed is None:
+            return None
+        loc_strings, members = parsed
+        return {
+            "format": "erf",
+            "loc_strings": [
+                [lid, hashlib.sha256(text).hexdigest()]
+                for lid, text in _norm_loc_strings(loc_strings)
+            ],
+            "members": _archive_member_map(members),
+        }
+    if ext in RIM_EXTS:
+        members = _parse_rim(payload)
+        if members is None:
+            return None
+        return {
+            "format": "rim",
+            "loc_strings": [],
+            "members": _archive_member_map(members),
+        }
+    return None
+
+
+def _describe_structure_task(task: tuple[str, str, str, str, str]) -> tuple[str, dict[str, object] | None]:
+    rel_path, ext, digest, game_dir_str, store_dir_str = task
+    obj_path = object_path(Path(store_dir_str), digest)
+    # Prefer the checkpoint object store when present (CLI checkpoints may point at
+    # objects committed in checkpoints-v1), otherwise read the installed game file.
+    if obj_path.exists() or obj_path.is_symlink():
+        payload = _read_regular_verified(obj_path, digest)
+    else:
+        payload = _read_regular_verified(Path(game_dir_str) / rel_path, digest)
+    return rel_path.lower(), _describe_file_structure(ext, payload)
+
+
+def describe_final_structure(
+    game_dir: Path, tree: dict, *, max_workers: int | None = None
+) -> dict[str, object]:
     """Build compact structural metadata for ERF/MOD/RIM/2DA files in the final tree.
 
     Supports pinpoint diff diagnostics (naming exact inner resource names or 2DA rows)
@@ -625,63 +737,26 @@ def describe_final_structure(game_dir: Path, tree: dict) -> dict[str, object]:
     Reads from game_dir if files are present there, or falls back to the local checkpoint
     object store if game_dir only has base files or objects live in checkpoints-v1."""
     store_dir = state_dir_for_game(game_dir)
-    files: dict[str, dict[str, object]] = {}
+    game_dir_str = str(game_dir)
+    store_dir_str = str(store_dir)
+    tasks: list[tuple[str, str, str, str, str]] = []
     for rel_path, entry in sorted(tree.get("entries", {}).items()):
         if entry.get("kind") != "file":
             continue
         ext = Path(rel_path).suffix.lower()
-        if ext not in (".2da",) and ext not in ERF_EXTS and ext not in RIM_EXTS:
+        if ext not in STRUCTURE_EXTS:
             continue
-        digest = entry["sha256"]
-        disk_path = game_dir / rel_path
-        obj_path = object_path(store_dir, digest)
-        # Prefer the checkpoint object store when present (CLI checkpoints may point at
-        # objects committed in checkpoints-v1), otherwise read the installed game file.
-        if obj_path.exists() or obj_path.is_symlink():
-            payload = _read_regular_verified(obj_path, digest)
-        else:
-            payload = _read_regular_verified(disk_path, digest)
-        low_path = rel_path.lower()
-        if ext == ".2da":
-            parsed = _parse_2da(payload)
-            if parsed is None:
-                continue
-            cols, row_labels, cells = parsed
-            col_count = len(cols)
-            rows = []
-            for idx, label in enumerate(row_labels):
-                row_hasher = hashlib.sha256()
-                for c in cells[idx * col_count:(idx + 1) * col_count] if col_count else ():
-                    _put_bytes(row_hasher, c)
-                rows.append([label.decode("latin1"), row_hasher.hexdigest()])
-            files[low_path] = {
-                "format": "2da",
-                "cols": [c.decode("latin1") for c in cols],
-                "row_count": len(row_labels),
-                "rows": rows,
-            }
-        elif ext in ERF_EXTS:
-            parsed = _parse_erf(payload)
-            if parsed is None:
-                continue
-            loc_strings, members = parsed
-            files[low_path] = {
-                "format": "erf",
-                "loc_strings": [
-                    [lid, hashlib.sha256(text).hexdigest()]
-                    for lid, text in _norm_loc_strings(loc_strings)
-                ],
-                "members": _archive_member_map(members),
-            }
-        elif ext in RIM_EXTS:
-            members = _parse_rim(payload)
-            if members is None:
-                continue
-            files[low_path] = {
-                "format": "rim",
-                "loc_strings": [],
-                "members": _archive_member_map(members),
-            }
+        tasks.append((rel_path, ext, entry["sha256"], game_dir_str, store_dir_str))
+    workers = _default_process_workers() if max_workers is None else max_workers
+    results = (
+        _map_processes(_describe_structure_task, tasks, workers)
+        if len(tasks) >= 32 and workers > 1
+        else [_describe_structure_task(task) for task in tasks]
+    )
+    files: dict[str, dict[str, object]] = {}
+    for low_path, info in results:
+        if info is not None:
+            files[low_path] = info
     return {"schema": STRUCTURE_SCHEMA, "files": files}
 
 

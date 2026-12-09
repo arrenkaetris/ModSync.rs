@@ -473,6 +473,18 @@ class GuiFinalTreeComparisonTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Symlinks"):
                 pc.scan_game_tree(game)
 
+    def test_scan_game_tree_parallel_matches_single_worker_exactly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp) / "game"
+            (game / "override").mkdir(parents=True)
+            (game / "modules").mkdir(parents=True)
+            for idx in range(40):
+                sub = "override" if idx % 2 == 0 else "modules"
+                (game / sub / f"file_{idx:03d}.dat").write_bytes(f"payload-{idx:03d}".encode("utf-8"))
+            seq_tree = pc.scan_game_tree(game, max_workers=1)
+            par_tree = pc.scan_game_tree(game, max_workers=4)
+            self.assertEqual(pc.canonical(seq_tree), pc.canonical(par_tree))
+
     def test_compare_mixed_cli_checkpointed_and_gui_final_tree_end_to_end(self):
         import contextlib
         import io

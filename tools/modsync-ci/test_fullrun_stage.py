@@ -170,7 +170,7 @@ class StageInputs(unittest.TestCase):
                 stage.acquire(acq_args)
 
             self.assertEqual(len(fetch_commands), 1)
-            self.assertEqual(fetch_commands[0][fetch_commands[0].index("--workers") + 1], "12")
+            self.assertEqual(fetch_commands[0][fetch_commands[0].index("--workers") + 1], "16")
             self.assertTrue(bundle_out.is_file())
             self.assertFalse((root / "acq-work/archives").exists())
             receipt = json.loads((root / "acq-evidence/acquisition-receipt.json").read_text(encoding="utf-8"))
@@ -351,6 +351,73 @@ class StageInputs(unittest.TestCase):
         self.assertIn("K1 existing INI changed before transactional replacement", engine_rs)
         self.assertIn("self.k1_publish(candidate, ini.is_some(), emit)?", engine_rs)
         self.assertIn('let overwrite = relative != "swkotor.ini" || allow_ini_overwrite;', engine_rs)
+
+    def test_parallel_archive_verification_and_broken_archives_symlink_rejection(self):
+        items = [(f"https://example.invalid/mod-{idx:02d}.zip", f"mod-{idx:02d}.zip",
+                  f"payload-{idx:02d}".encode("utf-8")) for idx in range(12)]
+        guide_lines = ["# Guide\n\n## Mod List\n"]
+        for idx, (url, _, _) in enumerate(items):
+            guide_lines.append(f"\n### Mod {idx:02d}\n[Mod {idx:02d}]({url})\n")
+        guide_body = "".join(guide_lines)
+        with tempfile.TemporaryDirectory() as root_str:
+            root = Path(root_str)
+            guides = root / "guides"
+            (guides / "content/k1").mkdir(parents=True)
+            guide_file = guides / "content/k1/full.md"
+            guide_file.write_text(guide_body, encoding="utf-8")
+            bundle_out = root / "bundle.seal"
+            acq_args = argparse.Namespace(
+                output=str(root / "acq-evidence"), work_dir=str(root / "acq-work"),
+                guides=str(guides), engine=str(root / "engine"),
+                bundle_out=str(bundle_out), game="k1", mode="cli",
+            )
+
+            def fake_acquire(command, log, **kwargs):
+                src_dir = Path(command[command.index("--source-dir") + 1])
+                outcomes = []
+                for url, fname, data in items:
+                    (src_dir / fname).write_bytes(data)
+                    outcomes.append({"status": "completed", "registryUrl": url,
+                                     "filename": fname, "source": {"kind": "origin"}})
+                Path(log).parent.mkdir(parents=True, exist_ok=True)
+                Path(log).write_text(json.dumps({
+                    "type": "summary", "summary": {"report": {"outcomes": outcomes, "skipped": []}},
+                }) + "\n", encoding="utf-8")
+
+            seal_env = {"ARTIFACT_SEAL_KEY": "test-seal-key-material-0123456789abcdef"}
+            with mock.patch.object(stage, "checked", side_effect=fake_acquire), \
+                    mock.patch.dict(os.environ, seal_env, clear=True):
+                stage.acquire(acq_args)
+
+            # Broken symlink at work/archives must fail closed before unsealing.
+            bad_work = root / "bad-inst-work"
+            bad_work.mkdir()
+            (bad_work / "archives").symlink_to(root / "nonexistent-target")
+            bad_inst = argparse.Namespace(
+                output=str(root / "bad-evidence"), work_dir=str(bad_work),
+                guides=str(guides), engine=str(root / "engine"), game_dir=str(root / "game"),
+                game="k1", mode="cli", acquired_bundle=str(bundle_out),
+            )
+            with mock.patch.dict(os.environ, seal_env, clear=True):
+                with self.assertRaisesRegex(ValueError, "target archives directory is not empty"):
+                    stage.install(bad_inst)
+
+            # Direct _verify_acquired_archives preserves deterministic key ordering and catches corruption.
+            archives_dir = root / "verify-archives"
+            archives_dir.mkdir()
+            for _, fname, data in items:
+                (archives_dir / fname).write_bytes(data)
+            verified, _, _ = stage._verify_acquired_archives(
+                archives_dir, root / "acq-evidence/restore.json",
+                root / "acq-evidence/archive-map.json", None, guide_file.resolve(),
+            )
+            self.assertEqual(list(verified), [fname for _, fname, _ in items])
+            (archives_dir / "mod-07.zip").write_bytes(b"corrupt!!")
+            with self.assertRaisesRegex(ValueError, "integrity check failed for mod-07.zip"):
+                stage._verify_acquired_archives(
+                    archives_dir, root / "acq-evidence/restore.json",
+                    root / "acq-evidence/archive-map.json", None, guide_file.resolve(),
+                )
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import itertools
 import json
@@ -331,12 +332,13 @@ def _tree_mode(st):
     return {"readonly": (st.st_mode & 0o222) == 0, "unix": stat.S_IMODE(st.st_mode)}
 
 
-def scan_game_tree(game_dir):
+def scan_game_tree(game_dir, *, max_workers=None):
     """Scan an installed game directory without checkpoints, hashing every regular file."""
     game_dir = Path(game_dir)
     root_stat = game_dir.lstat()
     require(stat.S_ISDIR(root_stat.st_mode), "Game directory must be a regular directory")
     entries = {}
+    files = []
     for current, dirnames, filenames in os.walk(game_dir, followlinks=False):
         current_path = Path(current)
         dirnames.sort()
@@ -352,12 +354,21 @@ def scan_game_tree(game_dir):
             st = full.lstat()
             require(stat.S_ISREG(st.st_mode), "Symlinks or special files are forbidden in game directory")
             rel = full.relative_to(game_dir).as_posix()
-            entries[rel] = {
-                "kind": "file",
-                "mode": _tree_mode(st),
-                "sha256": file_hash(full),
-                "size": st.st_size,
-            }
+            files.append((rel, full, _tree_mode(st), st.st_size))
+    workers = min(8, (os.cpu_count() or 4) * 2) if max_workers is None else max_workers
+    if len(files) >= 32 and workers > 1:
+        files.sort(key=lambda item: (-item[3], item[0]))
+        with ThreadPoolExecutor(max_workers=min(workers, len(files))) as pool:
+            digests = list(pool.map(file_hash, (full for _, full, _, _ in files)))
+    else:
+        digests = [file_hash(full) for _, full, _, _ in files]
+    for (rel, _, mode, size), digest in zip(files, digests):
+        entries[rel] = {
+            "kind": "file",
+            "mode": mode,
+            "sha256": digest,
+            "size": size,
+        }
     tree = {"rootMode": _tree_mode(root_stat), "entries": dict(sorted(entries.items()))}
     tree_valid(tree)
     return tree
