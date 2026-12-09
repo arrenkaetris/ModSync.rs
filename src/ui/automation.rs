@@ -544,6 +544,8 @@ impl Drop for Bridge {
         if let Some(handle) = self.listener_thread.take() {
             let _ = handle.join();
         }
+        #[cfg(not(unix))]
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
