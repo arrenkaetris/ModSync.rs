@@ -193,21 +193,21 @@ impl App {
         let mut action = None;
         egui::Window::new("Managed deployment").open(&mut open).default_size([760.0,620.0]).vscroll(true).show(ctx,|ui|{
             ui.label("Uses the game, profile and optional staging/manifest roots configured in Checkpoint history. Standalone uninstall does not create a crash-recovery snapshot.");ui.label(&self.deployment.status);
-            refresh=ui.add_enabled(available,egui::Button::new("Refresh managed inventory")).clicked();
+            refresh=ui.add_enabled(available,egui::Button::new("Refresh managed inventory")).on_disabled_hover_text("Wait for active work, sharing shutdown, or FOMOD prompts to finish.").clicked();
             if !current && self.deployment.inventory.is_some(){ui.label("Inventory is stale; refresh for the current roots.");}
             if let Some(inventory)=&self.deployment.inventory {
                 ui.label(format!("Game: {}\nManifest root: {}\nProfile: {}",inventory.game_directory.display(),inventory.manifest_root.display(),inventory.active_profile.as_deref().unwrap_or("explicit roots")));
                 for warning in &inventory.warnings{ui.colored_label(egui::Color32::YELLOW,warning);}
                 let mutable=available && current && inventory.warnings.is_empty();
                 for manifest in &inventory.manifests {ui.push_id(&manifest.component_guid,|ui|{
-                    ui.horizontal(|ui|{ui.label(format!("Deployed: {} · {} files · {}",manifest.component_name.as_deref().unwrap_or(&manifest.component_guid),manifest.entries.len(),manifest.deployed_utc));if ui.add_enabled(mutable,egui::Button::new("Review uninstall")).clicked(){self.deployment.confirmation=Some(ManagementAction::Uninstall(manifest.component_guid.clone()));}});
+                    ui.horizontal(|ui|{ui.label(format!("Deployed: {} · {} files · {}",manifest.component_name.as_deref().unwrap_or(&manifest.component_guid),manifest.entries.len(),manifest.deployed_utc));if ui.add_enabled(mutable,egui::Button::new("Review uninstall")).on_disabled_hover_text("Refresh inventory for the current roots and resolve any inventory warnings first.").clicked(){self.deployment.confirmation=Some(ManagementAction::Uninstall(manifest.component_guid.clone()));}});
                     ui.collapsing("Manifest file provenance",|ui|{if let Ok(text)=serde_json::to_string_pretty(manifest){ui.monospace(text);}});
                 });}
-                if ui.add_enabled(mutable && !inventory.manifests.is_empty(),egui::Button::new("Review purge of this managed profile")).clicked(){self.deployment.confirmation=Some(ManagementAction::Purge);}
+                if ui.add_enabled(mutable && !inventory.manifests.is_empty(),egui::Button::new("Review purge of this managed profile")).on_disabled_hover_text(if inventory.manifests.is_empty(){"No deployed components are recorded for this managed profile."}else{"Refresh inventory for the current roots and resolve any inventory warnings first."}).clicked(){self.deployment.confirmation=Some(ManagementAction::Purge);}
             }
             if let Some(pending)=self.deployment.confirmation.clone(){ui.group(|ui|{
                 ui.strong(format!("Confirm {pending:?}"));ui.label("Only recorded ownership is removed/restored. Modified files may be skipped. Errors can leave partial changes and will stop the action; cancellation waits for the active component to settle.");
-                if ui.add_enabled(available && current,egui::Button::new("Confirm managed mutation")).clicked(){action=Some(pending);}
+                if ui.add_enabled(available && current,egui::Button::new("Confirm managed mutation")).on_disabled_hover_text("Wait for active work to finish, or refresh inventory if roots changed.").clicked(){action=Some(pending);}
                 if ui.button("Cancel confirmation").clicked(){self.deployment.confirmation=None;}
             });}
             if let Some(receipt)=&self.deployment.receipt {

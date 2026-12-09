@@ -7,6 +7,19 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import xml.etree.ElementTree as ET
+
+
+def extract_manifest(template_text):
+    start_marker = "/* @MANIFEST_BEGIN@\n"
+    end_marker = "\n@MANIFEST_END@ */"
+    start = template_text.find(start_marker)
+    end = template_text.find(end_marker)
+    if start < 0 or end < start:
+        raise ValueError("Resource template is missing embedded RT_MANIFEST payload")
+    xml_text = template_text[start + len(start_marker):end]
+    ET.fromstring(xml_text)
+    return xml_text
 
 
 def main():
@@ -36,8 +49,10 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".modsync-resources-", dir=args.output.parent) as directory:
         directory = Path(directory)
+        template_text = template.decode("utf-8")
         (directory / "icon.ico").write_bytes(icon)
-        rendered = template.decode().replace("@ICON@", "icon.ico").replace("@VERSION_NUMERIC@", ",".join(components)).replace("@VERSION_TEXT@", args.version)
+        (directory / "app.manifest").write_text(extract_manifest(template_text), encoding="utf-8", newline="\n")
+        rendered = template_text.replace("@ICON@", "icon.ico").replace("@VERSION_NUMERIC@", ",".join(components)).replace("@VERSION_TEXT@", args.version)
         (directory / "resources.rc").write_text(rendered, encoding="utf-8")
         if args.kind == "windres":
             coff = {"x86": "pe-i386", "x86_64": "pe-x86-64", "aarch64": "pe-aarch64-little"}[matrix[args.target]["architecture"]]

@@ -74,9 +74,8 @@
 </section>
 
 <section id="desktop">
-<h2>The desktop apps</h2>
-<p>The <a href="desktop.html">desktop app</a> for players lives in <code>desktop/tauri</code>. It follows the KOTOR Mod Manager design and runs every check, download and install through the ModSync engine. For community builds whose guides only describe the steps in prose, it ships install steps for the KOTOR 1 Full Build and works out the rest from each mod's download, then checks each one before it is used.</p>
-<p>The built-in ModSync window (<code>modsync gui</code>) stays available. A desktop app built with Qt is also being developed, mainly for guide authoring.</p>
+<h2>The desktop app</h2>
+<p>The <a href="desktop.html">desktop app</a> and command-line tool are built together from the same Rust codebase (<code>cargo build --release</code>), producing <code>modsync</code> (and the window-subsystem launcher <code>modsync-gui.exe</code> on Windows). Running <code>modsync</code> with no arguments or <code>modsync gui</code> opens the desktop window and runs every check, download and install through the shared ModSync engine.</p>
 </section>
 
 <section id="more">
@@ -89,7 +88,7 @@
 </section>
 <nav class="pager" aria-label="Previous and next page"><a class="prev" href="api.html"><small>Previous</small>Library API</a></nav>
 </main>
-<nav class="docs-outline" aria-label="On this page"><h2>On this page</h2><a href="#summary">At a glance</a><a href="#works">What works today</a><a href="#tested">What has been tested</a><a href="#desktop">The desktop apps</a><a href="#more">Read more</a></nav>
+<nav class="docs-outline" aria-label="On this page"><h2>On this page</h2><a href="#summary">At a glance</a><a href="#works">What works today</a><a href="#tested">What has been tested</a><a href="#desktop">The desktop app</a><a href="#more">Read more</a></nav>
 <footer class="docs-foot"><span>ModSync. Built for the KotOR modding community.</span><span><a data-repo="/issues" href="https://github.com/bodencrouch/ModSync.rs/issues">Report a problem</a></span></footer>
 </div>
 </div>

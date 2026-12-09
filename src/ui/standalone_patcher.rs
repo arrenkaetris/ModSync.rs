@@ -232,7 +232,7 @@ impl App {
                 });
                 if changed { self.standalone.trusted = false; }
                 ui.checkbox(&mut self.standalone.trusted, "I trust this backend and these arguments to run with my user permissions.");
-                if ui.add_enabled(self.standalone.trusted, egui::Button::new("Run trusted backend")).clicked() { run = true; }
+                if ui.add_enabled(self.standalone.trusted, egui::Button::new("Run trusted backend")).on_disabled_hover_text("Confirm that you trust this backend and arguments before running.").clicked() { run = true; }
             });
             if matches!(self.sharing_continuation, Some(SharingContinuation::Standalone(_)))
                 && ui.button("Cancel queued standalone operation").clicked() {

@@ -31,7 +31,7 @@ def quoted(value):
     text = str(value)
     require(not any(ord(c) < 32 or ord(c) == 127 for c in text), "Control characters in launcher path")
     escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("`", "\\`").replace("$", "\\$").replace("%", "%%")
-    return '"' + escaped.replace("\\", "\\\\") + '"'
+    return '"' + escaped + '"'
 
 
 def directory(path, private=False):

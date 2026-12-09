@@ -11,6 +11,20 @@ pub fn normalize_args(arguments: Vec<OsString>) -> Result<Vec<OsString>> {
         !arguments.is_empty(),
         "Command line is missing its executable name"
     );
+    let mut cleaned = Vec::with_capacity(arguments.len());
+    cleaned.push(arguments[0].clone());
+    let mut literal = false;
+    for arg in arguments.into_iter().skip(1) {
+        if !literal && arg == "--" {
+            literal = true;
+        }
+        // macOS LaunchServices passes a process serial number (-psn_<hi>_<lo>) when opening .app bundles.
+        if !literal && arg.to_str().is_some_and(|s| s.starts_with("-psn_")) {
+            continue;
+        }
+        cleaned.push(arg);
+    }
+    let arguments = cleaned;
     let Some(first) = arguments.get(1) else {
         return Ok(arguments);
     };

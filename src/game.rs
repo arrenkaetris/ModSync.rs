@@ -94,14 +94,53 @@ const ASPYR: &[&str] = &[
     "override/lbl_miscroll_op",
 ];
 
+fn find_ci(root: &Path, relative: &str) -> Option<PathBuf> {
+    let mut current = root.to_path_buf();
+    for segment in relative.split('/').filter(|s| !s.is_empty()) {
+        let exact = current.join(segment);
+        if exact.exists() {
+            current = exact;
+            continue;
+        }
+        let entries = std::fs::read_dir(&current).ok()?;
+        let mut matched: Option<std::ffi::OsString> = None;
+        for entry in entries.take(100_000).flatten() {
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .is_some_and(|text| text.eq_ignore_ascii_case(segment))
+                && matched.as_ref().is_none_or(|prev| &name < prev)
+            {
+                matched = Some(name);
+            }
+        }
+        current.push(matched?);
+    }
+    Some(current)
+}
+
+fn has_dir_ci(root: &Path, relative: &str) -> bool {
+    find_ci(root, relative).is_some_and(|path| path.is_dir())
+}
+
+fn has_file_ci(root: &Path, relative: &str) -> bool {
+    find_ci(root, relative).is_some_and(|path| path.is_file())
+}
+
+fn is_asset_root(root: &Path) -> bool {
+    root.is_dir() && (has_file_ci(root, "dialog.tlk") || has_file_ci(root, "chitin.key"))
+}
+
 fn score(root: &Path, checks: &[&str]) -> usize {
     checks
         .iter()
-        .filter(|relative| root.join(relative).exists())
+        .filter(|relative| find_ci(root, relative).is_some())
         .count()
 }
 
 pub fn detect(root: &Path) -> Detected {
+    let resolved = resolve_install_root(root);
+    let root = resolved.as_path();
     if !root.is_dir() {
         return Detected::Unknown;
     }
@@ -113,7 +152,7 @@ pub fn detect(root: &Path) -> Detected {
     if kotor2 == 0 {
         return Detected::Unknown;
     }
-    if !root.join("override").is_dir() {
+    if !has_dir_ci(root, "override") {
         return Detected::Kotor2Legacy;
     }
     if score(root, ASPYR) * 10 >= ASPYR.len() * 7 {
@@ -124,14 +163,49 @@ pub fn detect(root: &Path) -> Detected {
 }
 
 pub fn resolve_install_root(root: &Path) -> PathBuf {
-    let steamassets = root.join("steamassets");
-    if steamassets.join("override").is_dir()
-        && (steamassets.join("dialog.tlk").is_file() || steamassets.join("chitin.key").is_file())
+    if let Some(steamassets) = find_ci(root, "steamassets")
+        && is_asset_root(&steamassets)
     {
-        steamassets
-    } else {
-        root.to_path_buf()
+        return steamassets;
     }
+    if let Some(bundle_assets) = find_ci(root, "Contents/Assets")
+        && is_asset_root(&bundle_assets)
+    {
+        return bundle_assets;
+    }
+    if root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("Contents"))
+        && let Some(assets) = find_ci(root, "Assets")
+        && is_asset_root(&assets)
+    {
+        return assets;
+    }
+    if !is_asset_root(root)
+        && let Ok(entries) = std::fs::read_dir(root)
+    {
+        let mut candidates = Vec::new();
+        for entry in entries.take(1_024).flatten() {
+            let path = entry.path();
+            if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+                && let Some(bundle_assets) = find_ci(&path, "Contents/Assets")
+                && is_asset_root(&bundle_assets)
+            {
+                candidates.push(bundle_assets);
+                if candidates.len() > 1 {
+                    break;
+                }
+            }
+        }
+        if candidates.len() == 1 {
+            return candidates.pop().unwrap();
+        }
+    }
+    root.to_path_buf()
 }
 
 pub fn aspyr_exclusive(component: &crate::Component) -> bool {

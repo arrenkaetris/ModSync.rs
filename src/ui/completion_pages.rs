@@ -604,24 +604,6 @@ impl App {
                             wrapped(ui, RichText::new(step));
                         }
                     });
-                    capped(ui, 500.0, card(8, 14, 12), |ui| {
-                        ui.spacing_mut().item_spacing.y = 6.0;
-                        ui.vertical_centered(|ui| {
-                            ui.spacing_mut().item_spacing.y = 6.0;
-                            wrapped(ui, RichText::new("💝 Support the Project"));
-                            wrapped(
-                                ui,
-                                RichText::new(
-                                    "If you found ModSync helpful, consider supporting the project!",
-                                ),
-                            );
-                            let color = faded(ui, 0.8);
-                            wrapped(
-                                ui,
-                                RichText::new("Visit our sponsor page to learn more.").color(color),
-                            );
-                        });
-                    });
                     // Added content: C# parses the epilogue but never shows it.
                     if let Some(text) = epilogue {
                         let width = ui.available_width().min(600.0);
@@ -639,7 +621,11 @@ impl App {
                                         .max_height(240.0)
                                         .auto_shrink([false, true])
                                         .show(ui, |ui| {
-                                            super::rich_content::show(ui, "finished-epilogue", &text);
+                                            super::rich_content::show(
+                                                ui,
+                                                "finished-epilogue",
+                                                &text,
+                                            );
                                         });
                                 });
                             },
@@ -660,8 +646,8 @@ impl App {
 fn open_dir(ctx: &egui::Context, label: &str, path: &Path) -> String {
     match std::fs::canonicalize(path) {
         Ok(path) if path.is_dir() => {
-            ctx.open_url(egui::OpenUrl::new_tab(format!("file://{}", path.display())));
-            format!("Asked the system to open the {label}: {}", path.display())
+            let shown = super::launch_directory(ctx, &path);
+            format!("Asked the system to open the {label}: {}", shown.display())
         }
         Ok(path) => format!(
             "Could not open the {label}: {} is not a folder.",

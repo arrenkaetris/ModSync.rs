@@ -415,7 +415,7 @@ impl App {
         let mut close = false;
         egui::Modal::new(egui::Id::new("maintenance_dialog")).show(ctx, |ui| {
             ui.set_max_width(760.0);
-            ui.heading(if self.maintenance.permissions { "Fix file/folder permissions" } else { "Fix iOS case sensitivity" });
+            ui.heading(if self.maintenance.permissions { "Fix file/folder permissions" } else { "Fix filesystem case sensitivity" });
             ui.label(if self.maintenance.permissions {
                 "Make the selected subtree usable by its current owner. Ownership takeover and unsupported ACL repairs are refused; no Everyone Full Control or chmod 777 is applied."
             } else {

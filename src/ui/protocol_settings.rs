@@ -95,6 +95,19 @@ fn execute(
             return Ok(());
         }
         let executable = std::env::current_exe()?;
+        #[cfg(windows)]
+        let executable = match executable.parent().map(|dir| dir.join("modsync-gui.exe")) {
+            Some(launcher)
+                if executable
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.eq_ignore_ascii_case("modsync.exe"))
+                    && launcher.is_file() =>
+            {
+                launcher
+            }
+            _ => executable,
+        };
         let identity = protocol_registration::package_identity(&executable)?;
         let mut request = Request {
             executable,

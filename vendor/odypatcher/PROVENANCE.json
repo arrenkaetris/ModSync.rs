@@ -4,7 +4,7 @@
   "crate": "odypatcher",
   "policy_version": 1,
   "reviewed_manifest_sha256": "53198e17543a8cabcd3ddec51ed645aa8e74c927e1873d46c5526cbadf625771",
-  "vendored_manifest_sha256": "4c4316469bf6bd6f7b955cd8878769f93c3ba13196ae4a7b6924d196b51152ac",
+  "vendored_manifest_sha256": "4817c48593abbfc6bff404f48b2b39407e4144ecb178e25c1fa13eb8ba05343a",
   "source_files": [
     {
       "path": "src/cli/direct.rs",

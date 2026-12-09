@@ -283,6 +283,11 @@ impl App {
                         !busy && selected > 0,
                         egui::Button::new("🔍 Run Validation"),
                     )
+                    .on_disabled_hover_text(if busy {
+                        "Wait for the active operation or FOMOD prompt to finish."
+                    } else {
+                        "Select at least one mod before running validation."
+                    })
                     .on_hover_text("Check for compatibility issues and missing files")
                     .clicked();
                 // The direct action uses the wizard's InstallStart review and

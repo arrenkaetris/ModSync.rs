@@ -36,6 +36,102 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(windows)]
+fn clean_windows_dir_path(path: &Path) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let verbatim = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    if let Some(rest) = wide.strip_prefix(&verbatim) {
+        let unc = [b'U' as u16, b'N' as u16, b'C' as u16, b'\\' as u16];
+        if let Some(tail) = rest.strip_prefix(&unc) {
+            let mut net = vec![b'\\' as u16, b'\\' as u16];
+            net.extend_from_slice(tail);
+            return std::ffi::OsString::from_wide(&net).into();
+        }
+        return std::ffi::OsString::from_wide(rest).into();
+    }
+    path.to_path_buf()
+}
+
+fn launch_directory(ctx: &egui::Context, canonical: &Path) -> PathBuf {
+    #[cfg(windows)]
+    let target = clean_windows_dir_path(canonical);
+    #[cfg(not(windows))]
+    let target = canonical.to_path_buf();
+
+    #[cfg(windows)]
+    let launcher = Some("explorer.exe");
+    #[cfg(target_os = "macos")]
+    let launcher = Some("open");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let launcher = Some("xdg-open");
+    #[cfg(not(any(windows, unix)))]
+    let launcher: Option<&str> = None;
+
+    if let Some(program) = launcher {
+        use std::process::{Command, Stdio};
+        if let Ok(mut child) = Command::new(program)
+            .arg(&target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return target;
+        }
+    }
+    if let Ok(url) = reqwest::Url::from_directory_path(&target)
+        .or_else(|()| reqwest::Url::from_file_path(&target))
+    {
+        ctx.open_url(egui::OpenUrl::new_tab(url.as_str()));
+    }
+    target
+}
+
+fn app_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../packaging/assets/modsync.ico");
+    if bytes.len() < 22 || bytes.get(..4) != Some(&[0, 0, 1, 0]) {
+        return None;
+    }
+    let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+    if count == 0 || bytes.len() < 6 + count * 16 {
+        return None;
+    }
+    let width = match bytes[6] {
+        0 => 256u32,
+        w => u32::from(w),
+    };
+    let height = match bytes[7] {
+        0 => 256u32,
+        h => u32::from(h),
+    };
+    let offset = u32::from_le_bytes(bytes[18..22].try_into().ok()?) as usize;
+    let header = bytes.get(offset..offset.checked_add(40)?)?;
+    let dib_size = u32::from_le_bytes(header[0..4].try_into().ok()?) as usize;
+    let bpp = u16::from_le_bytes(header[14..16].try_into().ok()?);
+    let compression = u32::from_le_bytes(header[16..20].try_into().ok()?);
+    if dib_size != 40 || bpp != 32 || compression != 0 {
+        return None;
+    }
+    let row_bytes = (width as usize).checked_mul(4)?;
+    let pixel_bytes = row_bytes.checked_mul(height as usize)?;
+    let bgra = bytes.get(offset + 40..offset.checked_add(40)?.checked_add(pixel_bytes)?)?;
+    let mut rgba = Vec::with_capacity(pixel_bytes);
+    for row in (0..height as usize).rev() {
+        for px in bgra[row * row_bytes..(row + 1) * row_bytes].chunks_exact(4) {
+            rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+        }
+    }
+    Some(egui::IconData {
+        rgba,
+        width,
+        height,
+    })
+}
+
 struct Sha256Writer(Sha256);
 
 impl std::io::Write for Sha256Writer {
@@ -1652,7 +1748,13 @@ impl App {
 
     fn open_folder(&mut self, ctx: &egui::Context, folder: &str) {
         match std::fs::canonicalize(folder) {
-            Ok(path) => ctx.open_url(egui::OpenUrl::new_tab(format!("file://{}", path.display()))),
+            Ok(path) if path.is_dir() => {
+                launch_directory(ctx, &path);
+            }
+            Ok(path) => self.logs.push(format!(
+                "Open folder failed: {} is not a folder",
+                path.display()
+            )),
             Err(error) => self.logs.push(format!("Open folder failed: {error}")),
         }
     }
@@ -5124,10 +5226,14 @@ pub fn launch(
     }
     #[cfg(target_os = "macos")]
     let (native_protocol_receiver, _native_url_guard) = modsync::native_url::install()?;
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1280.0, 800.0])
+        .with_min_inner_size([600.0, 400.0]);
+    if let Some(icon) = app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let native = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([600.0, 400.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(

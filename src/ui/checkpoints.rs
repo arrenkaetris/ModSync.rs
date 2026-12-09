@@ -331,7 +331,7 @@ impl App {
                 ui.collapsing("Installation mode", |ui| {
                     ui.checkbox(&mut state.config.enabled, "Retain a checkpoint after every component");
                     ui.label("Default: whole-run recovery. Component checkpoints retain successful boundaries for ordered restore and resume.");
-                    ui.add_enabled_ui(state.config.enabled, |ui| { ui.checkbox(&mut state.config.managed, "Track managed deployment"); });
+                    ui.add_enabled(state.config.enabled, egui::Checkbox::new(&mut state.config.managed, "Track managed deployment")).on_disabled_hover_text("Enable component checkpoints above to track managed deployment.");
                     if !state.config.enabled { state.config.managed = false; }
                     if state.config.managed {
                         ui.horizontal(|ui| { ui.label("Settings directory"); ui.text_edit_singleline(&mut self.profile_directory); });
@@ -343,9 +343,9 @@ impl App {
                 });
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Refresh sessions").clicked() { action = Some(Action::List); }
-                    if ui.add_enabled(state.context == stamp && state.pending == Some(0), egui::Button::new("Capture baseline…")).clicked() { state.confirm = Some((Action::Capture, stamp.clone())); }
+                    if ui.add_enabled(state.context == stamp && state.pending == Some(0), egui::Button::new("Capture baseline…")).on_disabled_hover_text("Refresh sessions for the current folders and resolve any pending operations first.").clicked() { state.confirm = Some((Action::Capture, stamp.clone())); }
                     if ui.button("Recover pending work…").clicked() { state.confirm = Some((Action::Recover(None), stamp.clone())); }
-                    if ui.add_enabled(state.context == stamp && state.pending == Some(0), egui::Button::new("Garbage collect…")).clicked() { state.confirm = Some((Action::Gc, stamp.clone())); }
+                    if ui.add_enabled(state.context == stamp && state.pending == Some(0), egui::Button::new("Garbage collect…")).on_disabled_hover_text("Refresh sessions for the current folders and resolve any pending operations first.").clicked() { state.confirm = Some((Action::Gc, stamp.clone())); }
                 });
                 if let Some(list) = &state.list {
                     egui::ScrollArea::vertical().id_salt("checkpoint_sessions").max_height(130.0).show(ui, |ui| {
@@ -373,9 +373,9 @@ impl App {
                         ui.horizontal_wrapped(|ui| {
                             if ui.button("Repair stored objects…").clicked() { state.confirm = Some((Action::Repair(id.clone(), state.selected.clone()), stamp.clone())); }
                             if ui.button("Inspect").clicked() { action = Some(Action::Inspect(id.clone(), state.selected.clone())); }
-                            if ui.add_enabled(clean, egui::Button::new("Verify objects")).clicked() { action = Some(Action::Verify(id.clone(), state.selected.clone())); }
+                            if ui.add_enabled(clean, egui::Button::new("Verify objects")).on_disabled_hover_text("Refresh sessions and resolve any pending operations before verifying objects.").clicked() { action = Some(Action::Verify(id.clone(), state.selected.clone())); }
                             if ui.button("Use as diff origin").clicked() { state.from = state.selected.clone(); }
-                            if ui.add_enabled(!state.from.is_empty(), egui::Button::new("Diff origin → selected")).clicked() { action = Some(Action::Diff(id.clone(), state.from.clone(), state.selected.clone())); }
+                            if ui.add_enabled(!state.from.is_empty(), egui::Button::new("Diff origin → selected")).on_disabled_hover_text("Choose a checkpoint and click 'Use as diff origin' first.").clicked() { action = Some(Action::Diff(id.clone(), state.from.clone(), state.selected.clone())); }
                         });
                         ui.horizontal_wrapped(|ui| {
                             ui.checkbox(&mut state.source_tree, "Source tree");
@@ -384,10 +384,10 @@ impl App {
                         });
                         let expected = ExpectedHead { session_id: id.clone(), checkpoint_id: history.checkpoint_id.clone(), generation: history.generation };
                         ui.horizontal_wrapped(|ui| {
-                            if ui.add_enabled(clean, egui::Button::new("Delete session…")).clicked() { state.confirm = Some((Action::Delete(expected.clone()), stamp.clone())); }
+                            if ui.add_enabled(clean, egui::Button::new("Delete session…")).on_disabled_hover_text("Refresh sessions and resolve any pending operations before deleting.").clicked() { state.confirm = Some((Action::Delete(expected.clone()), stamp.clone())); }
                             if ui.button("Recover this session…").clicked() { state.confirm = Some((Action::Recover(Some(id.clone())), stamp.clone())); }
-                            if ui.add_enabled(clean && history.status != "Detached", egui::Button::new("Restore selected…")).clicked() { state.confirm = Some((Action::Restore(expected.clone(), state.selected.clone()), stamp.clone())); }
-                            if ui.add_enabled(clean && matches!(history.status.as_str(), "Ready" | "Restored" | "Complete") && state.selected == history.checkpoint_id, egui::Button::new("Resume from HEAD…")).clicked() { state.confirm = Some((Action::Resume(ResumeRequest { expected, accept_source_changes: state.accept_sources }), stamp.clone())); }
+                            if ui.add_enabled(clean && history.status != "Detached", egui::Button::new("Restore selected…")).on_disabled_hover_text("Requires a clean non-detached session with no pending operations.").clicked() { state.confirm = Some((Action::Restore(expected.clone(), state.selected.clone()), stamp.clone())); }
+                            if ui.add_enabled(clean && matches!(history.status.as_str(), "Ready" | "Restored" | "Complete") && state.selected == history.checkpoint_id, egui::Button::new("Resume from HEAD…")).on_disabled_hover_text("Select the session HEAD checkpoint on a clean Ready, Restored, or Complete session to resume.").clicked() { state.confirm = Some((Action::Resume(ResumeRequest { expected, accept_source_changes: state.accept_sources }), stamp.clone())); }
                         });
                         ui.checkbox(&mut state.accept_sources, "Accept changed source files after a successful restore");
                         ui.label("Resume uses every selected component, including widescreen components. The engine verifies the saved prefix and runs only its remaining suffix.");

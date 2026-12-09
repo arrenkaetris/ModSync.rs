@@ -17,6 +17,31 @@ use std::{
     time::Instant,
 };
 
+const MAX_SOCKET_PATH_BYTES: usize = 96;
+
+fn endpoint_paths(base: &Path, namespace: &str, uid: libc::uid_t) -> (PathBuf, PathBuf) {
+    let directory = base.join(format!("modsync-rs-{namespace}-{uid}"));
+    let socket = directory.join("handoff.sock");
+    if socket.as_os_str().as_bytes().len() <= MAX_SOCKET_PATH_BYTES {
+        return (directory, socket);
+    }
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(base.as_os_str().as_bytes());
+    hasher.update([0]);
+    hasher.update(namespace.as_bytes());
+    let digest = format!("{:x}", hasher.finalize());
+    let short = &digest[..12];
+    let directory = base.join(format!("ms-{uid}-{short}"));
+    let socket = directory.join("h.sock");
+    if socket.as_os_str().as_bytes().len() <= MAX_SOCKET_PATH_BYTES {
+        return (directory, socket);
+    }
+    let directory = PathBuf::from(format!("/tmp/ms-{uid}-{short}"));
+    let socket = directory.join("h.sock");
+    (directory, socket)
+}
+
 pub(super) fn claim_or_forward(
     protocol: Option<&str>,
     namespace: &str,
@@ -25,14 +50,14 @@ pub(super) fn claim_or_forward(
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let directory = base.join(format!("modsync-rs-{namespace}-{uid}"));
+    let (directory, socket) = endpoint_paths(&base, namespace, uid);
     match fs::DirBuilder::new().mode(0o700).create(&directory) {
         Ok(()) => (),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
         Err(error) => return Err(error.into()),
     }
     private_directory(&directory)?;
-    claim_at(directory.join("handoff.sock"), protocol)
+    claim_at(socket, protocol)
 }
 
 fn private_directory(path: &Path) -> Result<()> {

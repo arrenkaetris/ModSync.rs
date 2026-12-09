@@ -4,7 +4,7 @@
   "crate": "bionsscomp",
   "policy_version": 2,
   "reviewed_manifest_sha256": "c488c91f7935311ac8b7da4f9efee515ceeec970929a9cfa5bad474484c32209",
-  "vendored_manifest_sha256": "defef58ccd4fb80f40f74ea22a71e910434a64d1ad0969599e5914a1b43a5240",
+  "vendored_manifest_sha256": "52211aaa9aeb6ac1b30cc4c3f50854d4b9f3697c4ac0c658b58a047600f8aa82",
   "source_files": [
     {
       "path": "src/ast.rs",

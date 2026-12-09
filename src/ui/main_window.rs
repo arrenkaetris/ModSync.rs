@@ -411,7 +411,7 @@ impl App {
                     if ui.add_enabled(available,egui::Button::new("Editor Mode")).clicked(){self.utility=true;self.page=3;ui.close();}
                     for(label,open)in[("Manage Checkpoints",&mut self.checkpoints.open),("Settings",&mut self.desktop.open),("Managed Deployment Status / Purge",&mut self.deployment.open),("Show Output Log",&mut self.shell.log_open),("Merge guides",&mut self.merge.open),("Conflict analysis",&mut self.tools.conflicts_open),("Provider updates",&mut self.tools.updates_open)]{if ui.button(label).clicked(){*open=true;ui.close();}}
                     if ui.add_enabled(available, egui::Button::new("Run standalone HoloPatcher")).clicked() { self.standalone.open = true; }
-                    if ui.add_enabled(available, egui::Button::new("Fix iOS case sensitivity")).clicked() { self.maintenance_open(false); ui.close(); }
+                    if ui.add_enabled(available, egui::Button::new("Fix filesystem case sensitivity")).clicked() { self.maintenance_open(false); ui.close(); }
                     if ui.add_enabled(available, egui::Button::new("Fix file/folder permissions")).clicked() { self.maintenance_open(true); ui.close(); }
                 });
                 ui.menu_button("Help", |ui| {
